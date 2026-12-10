@@ -17,6 +17,9 @@ export interface BotConfig {
   max_attack_sec: string;
   enable_wander: boolean;
   enable_respawn: boolean;
+  enable_survival_craft: boolean;
+  roam_distance: string;
+  enable_mob_combat: boolean;
 }
 
 export interface BotLogEntry {

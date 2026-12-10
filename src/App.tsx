@@ -184,6 +184,12 @@ export default function App() {
         return 'Độ trễ vung tay tối đa phải lớn hơn hoặc bằng độ trễ tối thiểu.';
       }
     }
+    if (botConfig.enable_survival_craft) {
+      const roamDist = Number(botConfig.roam_distance);
+      if (!Number.isFinite(roamDist) || roamDist < 20 || roamDist > 300) {
+        return 'Khoảng cách chạy xa khỏi spawn phải từ 20 đến 300 block.';
+      }
+    }
     return null;
   };
 
@@ -705,6 +711,42 @@ export default function App() {
                   description="Quét đa tia 3D theo độ cao (leo bậc, xuống dốc, né tường/hàng rào/hố sâu/lava), đi vòng tròn tránh lặp ô cũ, xoay đầu mượt, liếc nhìn người chơi gần đó, tự tìm bờ khi xuống nước và tự thoát kẹt."
                   checked={botConfig.enable_wander}
                   onChange={(val) => updateBotField('enable_wander', val)}
+                />
+
+                <ToggleRow
+                  id="toggle-survival-craft"
+                  label="Tự chạy xa, chặt gỗ, đào đá & chế tạo bộ đá"
+                  description="Chạy ra xa điểm spawn, tìm chặt nguyên cây gỗ sồi, xẻ ván, đặt bàn chế tạo, làm cúp gỗ rồi tự tìm đào đá để chế đủ bộ kiếm, cúp, rìu, xẻng bằng đá."
+                  checked={botConfig.enable_survival_craft}
+                  onChange={(val) => updateBotField('enable_survival_craft', val)}
+                >
+                  {botConfig.enable_survival_craft ? (
+                    <div className="rounded-lg bg-[#142019] p-3.5">
+                      <label
+                        htmlFor="roam-distance"
+                        className="mb-1 block text-[12px] font-medium text-[#9cb0a5]"
+                      >
+                        Khoảng cách chạy xa khỏi spawn (block)
+                      </label>
+                      <input
+                        id="roam-distance"
+                        type="number"
+                        min={20}
+                        max={300}
+                        value={botConfig.roam_distance}
+                        onChange={(e) => updateBotField('roam_distance', e.target.value)}
+                        className="min-h-[42px] w-full rounded-md border border-[#24372d] bg-[#0d1511] px-3 py-2 font-mono tabular-nums text-[14px] text-[#e8f1ec] focus:border-[#27d884]"
+                      />
+                    </div>
+                  ) : null}
+                </ToggleRow>
+
+                <ToggleRow
+                  id="toggle-mob-combat"
+                  label="Tự đánh quái tự nhiên & ăn thịt thối khi đói"
+                  description="Sau khi có đồ (đặc biệt buổi tối hoặc lúc đói), tự đi từ từ tới đánh quái theo nhịp người thật (xoay đầu chậm, né Creeper, không khóa tâm), nhặt thịt thối và tự ăn khi đói."
+                  checked={botConfig.enable_mob_combat}
+                  onChange={(val) => updateBotField('enable_mob_combat', val)}
                 />
 
                 <ToggleRow

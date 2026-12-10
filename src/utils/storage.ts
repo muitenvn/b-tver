@@ -22,6 +22,9 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
   max_attack_sec: '30',
   enable_wander: true,
   enable_respawn: true,
+  enable_survival_craft: true,
+  roam_distance: '100',
+  enable_mob_combat: true,
 };
 
 export function loadGitHubConfig(): GitHubConfig {
@@ -99,6 +102,18 @@ export function loadBotConfig(): BotConfig {
         typeof parsed.enable_respawn === 'boolean'
           ? parsed.enable_respawn
           : DEFAULT_BOT_CONFIG.enable_respawn,
+      enable_survival_craft:
+        typeof parsed.enable_survival_craft === 'boolean'
+          ? parsed.enable_survival_craft
+          : DEFAULT_BOT_CONFIG.enable_survival_craft,
+      roam_distance:
+        typeof parsed.roam_distance === 'string' && parsed.roam_distance.trim()
+          ? parsed.roam_distance
+          : DEFAULT_BOT_CONFIG.roam_distance,
+      enable_mob_combat:
+        typeof parsed.enable_mob_combat === 'boolean'
+          ? parsed.enable_mob_combat
+          : DEFAULT_BOT_CONFIG.enable_mob_combat,
     };
   } catch {
     return { ...DEFAULT_BOT_CONFIG };

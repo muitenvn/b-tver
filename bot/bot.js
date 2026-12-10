@@ -3,6 +3,7 @@
 const mineflayer = require('mineflayer');
 const mc = require('minecraft-protocol');
 const { Vec3 } = require('vec3');
+const { createSurvivalController } = require('./survival');
 
 // =============================================================================
 // 1. Cấu hình từ biến môi trường (GitHub Actions workflow_dispatch inputs)
@@ -30,6 +31,9 @@ const CONFIG = {
   maxAttackSec: parseNumber(process.env.MAX_ATTACK_SEC, 30, 0.2, 600),
   enableWander: parseBool(process.env.ENABLE_WANDER, true),
   enableRespawn: parseBool(process.env.ENABLE_RESPAWN, true),
+  enableSurvivalCraft: parseBool(process.env.ENABLE_SURVIVAL_CRAFT, true),
+  roamDistance: Math.round(parseNumber(process.env.ROAM_DISTANCE, 100, 20, 300)),
+  enableMobCombat: parseBool(process.env.ENABLE_MOB_COMBAT, true),
 };
 
 if (CONFIG.maxAttackSec < CONFIG.minAttackSec) {
@@ -603,6 +607,9 @@ function attachSmartBehaviors(bot) {
   }
 
   function stopAllBehaviors() {
+    if (survivalController) {
+      survivalController.stop();
+    }
     if (wanderInterval) {
       clearInterval(wanderInterval);
       wanderInterval = null;
@@ -625,6 +632,28 @@ function attachSmartBehaviors(bot) {
     }
     clearMovementControls();
   }
+
+  const survivalController = createSurvivalController(bot, {
+    config: CONFIG,
+    log,
+    isAlive: () => alive,
+    isShuttingDown: () => shuttingDown || fatalExit,
+    normalizeAngle,
+    probeColumn3D,
+    getBlockSafe,
+    isHazardBlock,
+    isWaterBlock,
+    isSolidBlock,
+    isPassableBlock,
+    triggerShortJump,
+    setLookTarget: (yaw, pitch) => {
+      targetYaw = normalizeAngle(yaw);
+      targetPitch = Math.max(-1.1, Math.min(1.1, pitch));
+    },
+    setHomePos: (newHome) => {
+      homePos = newHome;
+    },
+  });
 
   /**
    * Chấm điểm một tia 3D theo nhiều bước (1.0 -> 2.0 -> 3.0 block),
@@ -858,6 +887,17 @@ function attachSmartBehaviors(bot) {
       return;
     }
 
+    // 1.5. Bộ điều phối sinh tồn (tự ăn thịt thối/thức ăn, đánh quái tự nhiên, chạy xa 100 block, chặt gỗ, đào đá, chế tạo bộ đá)
+    if (survivalController.tick()) {
+      return;
+    }
+
+    if (!CONFIG.enableWander) {
+      bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
+      return;
+    }
+
     // 2. Xử lý pha thoát kẹt (unstuck)
     if (phase === 'unstuck') {
       if (now < unstuckUntil) {
@@ -1030,16 +1070,18 @@ function attachSmartBehaviors(bot) {
       if (!alive || shuttingDown) return;
 
       try {
-        bot.swingArm('right');
-        // Thỉnh thoảng nhảy nhẹ khi vung tay (nếu đang đứng trên mặt đất và không đang ngồi)
-        if (
-          bot.entity &&
-          bot.entity.onGround &&
-          !bot.entity.isInWater &&
-          phase !== 'rest' &&
-          Math.random() < 0.35
-        ) {
-          triggerShortJump(220);
+        if (!survivalController.isBusy()) {
+          bot.swingArm('right');
+          // Thỉnh thoảng nhảy nhẹ khi vung tay (nếu đang đứng trên mặt đất và không đang ngồi)
+          if (
+            bot.entity &&
+            bot.entity.onGround &&
+            !bot.entity.isInWater &&
+            phase !== 'rest' &&
+            Math.random() < 0.35
+          ) {
+            triggerShortJump(220);
+          }
         }
       } catch {
         // ignore
@@ -1061,7 +1103,9 @@ function attachSmartBehaviors(bot) {
       lastProgressCheckAt = Date.now();
     }
 
-    if (CONFIG.enableWander) {
+    survivalController.resetOnSpawn();
+
+    if (CONFIG.enableWander || CONFIG.enableSurvivalCraft || CONFIG.enableMobCombat) {
       phase = 'walk';
       phaseEndAt = Date.now() + randomInt(4000, 8500);
       wanderInterval = setInterval(tickWanderSensor, 350);
@@ -1198,7 +1242,7 @@ async function main() {
   log('CONFIG', `Host: ${CONFIG.host}:${CONFIG.port} | Version: ${CONFIG.version} | Thời gian: ${CONFIG.playMinutes} phút`);
   log(
     'CONFIG',
-    `Username: ${sessionUsername} (${CONFIG.randomUsername ? 'ngẫu nhiên' : 'tùy chỉnh'}) | Attack: ${CONFIG.enableAttack} (${CONFIG.minAttackSec}s-${CONFIG.maxAttackSec}s) | Wander: ${CONFIG.enableWander} | Respawn: ${CONFIG.enableRespawn}`
+    `Username: ${sessionUsername} (${CONFIG.randomUsername ? 'ngẫu nhiên' : 'tùy chỉnh'}) | Attack: ${CONFIG.enableAttack} (${CONFIG.minAttackSec}s-${CONFIG.maxAttackSec}s) | Wander3D: ${CONFIG.enableWander} | SurvivalCraft: ${CONFIG.enableSurvivalCraft} (${CONFIG.roamDistance}b) | MobCombat: ${CONFIG.enableMobCombat} | Respawn: ${CONFIG.enableRespawn}`
   );
 
   while (!shuttingDown && !fatalExit) {
