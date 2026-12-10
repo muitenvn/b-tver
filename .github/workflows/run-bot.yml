@@ -1,0 +1,95 @@
+name: Run Minecraft AFK Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: 'Địa chỉ máy chủ Minecraft (Host)'
+        required: true
+        default: 'crossplayvn.seedloaf.gg'
+        type: string
+      port:
+        description: 'Cổng máy chủ (Port)'
+        required: true
+        default: '25565'
+        type: string
+      version:
+        description: 'Phiên bản Minecraft'
+        required: true
+        default: '1.20.4'
+        type: string
+      play_minutes:
+        description: 'Thời gian treo tối đa (phút)'
+        required: true
+        default: '60'
+        type: string
+      random_username:
+        description: 'Tạo tên ngẫu nhiên mỗi phiên (true/false)'
+        required: true
+        default: 'true'
+        type: string
+      custom_username:
+        description: 'Tên tùy chỉnh khi tắt random_username'
+        required: false
+        default: 'MinhKhoi_09'
+        type: string
+      enable_attack:
+        description: 'Bật tự động vung tay & nhảy (true/false)'
+        required: true
+        default: 'true'
+        type: string
+      min_attack_sec:
+        description: 'Độ trễ vung tay tối thiểu (giây)'
+        required: true
+        default: '0.5'
+        type: string
+      max_attack_sec:
+        description: 'Độ trễ vung tay tối đa (giây)'
+        required: true
+        default: '30'
+        type: string
+      enable_wander:
+        description: 'Bật tự động đi dạo & né tường (true/false)'
+        required: true
+        default: 'true'
+        type: string
+      enable_respawn:
+        description: 'Bật tự động hồi sinh khi chết (true/false)'
+        required: true
+        default: 'true'
+        type: string
+
+jobs:
+  afk-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    defaults:
+      run:
+        working-directory: bot
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install bot dependencies
+        run: npm install
+
+      - name: Start Minecraft AFK Bot
+        env:
+          HOST: ${{ inputs.host }}
+          PORT: ${{ inputs.port }}
+          MC_VERSION: ${{ inputs.version }}
+          PLAY_MINUTES: ${{ inputs.play_minutes }}
+          RANDOM_USERNAME: ${{ inputs.random_username }}
+          CUSTOM_USERNAME: ${{ inputs.custom_username }}
+          ENABLE_ATTACK: ${{ inputs.enable_attack }}
+          MIN_ATTACK_SEC: ${{ inputs.min_attack_sec }}
+          MAX_ATTACK_SEC: ${{ inputs.max_attack_sec }}
+          ENABLE_WANDER: ${{ inputs.enable_wander }}
+          ENABLE_RESPAWN: ${{ inputs.enable_respawn }}
+        run: node bot.js

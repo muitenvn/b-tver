@@ -1,0 +1,6 @@
+{
+  "name": "Minecraft AFK Bot Controller",
+  "description": "Trang web điều khiển và giám sát bot Minecraft AFK chạy trực tiếp qua GitHub Actions và triển khai trên GitHub Pages.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
