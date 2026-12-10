@@ -376,7 +376,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 // =============================================================================
-// 5. Cảm biến block & hành vi thông minh siêu nhẹ (KHÔNG dùng pathfinder)
+// 5. Cảm biến không gian 3D siêu nhẹ & hành vi di chuyển tự nhiên (512MB / 0.1 vCPU)
 // =============================================================================
 const HAZARD_NAMES = new Set([
   'lava',
@@ -390,6 +390,7 @@ const HAZARD_NAMES = new Set([
   'sweet_berry_bush',
   'wither_rose',
   'powder_snow',
+  'cobweb',
 ]);
 
 const WATER_NAMES = new Set(['water', 'flowing_water', 'bubble_column']);
@@ -402,6 +403,18 @@ function isHazardBlock(block) {
 function isWaterBlock(block) {
   if (!block || !block.name) return false;
   return WATER_NAMES.has(block.name);
+}
+
+function isTallObstacle(block) {
+  if (!block || !block.name) return false;
+  const n = block.name;
+  return (
+    n.includes('fence') ||
+    n.includes('_wall') ||
+    n.includes('iron_bars') ||
+    n.includes('glass_pane') ||
+    n.includes('bamboo')
+  );
 }
 
 function isPassableBlock(block) {
@@ -423,17 +436,124 @@ function getBlockSafe(bot, x, y, z) {
   }
 }
 
+function normalizeAngle(angle) {
+  let a = angle;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+/**
+ * Quét một cột 3D từ (baseY - 3) tới (baseY + 2) để phân loại địa hình có thể bước tới.
+ */
+function probeColumn3D(bot, x, baseY, z) {
+  const bBelow3 = getBlockSafe(bot, x, baseY - 3, z);
+  const bBelow2 = getBlockSafe(bot, x, baseY - 2, z);
+  const bBelow1 = getBlockSafe(bot, x, baseY - 1, z);
+  const bFeet = getBlockSafe(bot, x, baseY, z);
+  const bHead = getBlockSafe(bot, x, baseY + 1, z);
+  const bAbove = getBlockSafe(bot, x, baseY + 2, z);
+
+  // Nguy hiểm ở bất kỳ tầng nào quanh thân/chân
+  if (
+    isHazardBlock(bBelow2) ||
+    isHazardBlock(bBelow1) ||
+    isHazardBlock(bFeet) ||
+    isHazardBlock(bHead)
+  ) {
+    return { kind: 'hazard', nextY: baseY };
+  }
+
+  // Nước
+  if (isWaterBlock(bFeet) || isWaterBlock(bHead)) {
+    return { kind: 'water', nextY: baseY };
+  }
+
+  // Trần thấp hoặc tường cao >= 2 block
+  if (isSolidBlock(bHead) || isTallObstacle(bFeet)) {
+    return { kind: 'blocked', nextY: baseY };
+  }
+
+  // Bậc 1 block có thể nhảy lên (phía trên phải thoáng 2 tầng)
+  if (isSolidBlock(bFeet)) {
+    if (isPassableBlock(bHead) && isPassableBlock(bAbove)) {
+      return { kind: 'step_up', nextY: baseY + 1 };
+    }
+    return { kind: 'blocked', nextY: baseY };
+  }
+
+  // Nước ngay dưới chân
+  if (isWaterBlock(bBelow1)) {
+    return { kind: 'water', nextY: baseY - 1 };
+  }
+
+  // Mặt phẳng đi bộ chuẩn
+  if (isSolidBlock(bBelow1)) {
+    return { kind: 'flat', nextY: baseY };
+  }
+
+  // Bậc đi xuống 1 block an toàn
+  if (isPassableBlock(bBelow1) && isSolidBlock(bBelow2)) {
+    return { kind: 'step_down', nextY: baseY - 1 };
+  }
+
+  // Bậc đi xuống 2 block an toàn
+  if (isPassableBlock(bBelow1) && isPassableBlock(bBelow2) && isSolidBlock(bBelow3)) {
+    return { kind: 'step_down', nextY: baseY - 2 };
+  }
+
+  // Hố sâu >= 3 block -> tránh xa
+  return { kind: 'deep_drop', nextY: baseY };
+}
+
 function attachSmartBehaviors(bot) {
   let alive = false;
   let wanderInterval = null;
+  let lookInterval = null;
   let attackTimeout = null;
   let respawnTimeout = null;
   let jumpReleaseTimeout = null;
+  let strafeTimeout = null;
 
-  // Trạng thái đi dạo xen kẽ nghỉ / ngồi (sneak)
-  let phase = 'rest'; // 'walk' | 'rest'
-  let phaseEndAt = Date.now() + randomInt(1500, 3000);
-  let turnCooldownUntil = 0;
+  // Vòng đệm cố định 28 ô 2x2 đã đi qua (<1KB RAM) để bot tự đi vòng tròn khám phá
+  const VISITED_LIMIT = 28;
+  const visitedZones = [];
+
+  // Neo vùng tuần tra an toàn quanh vị trí spawn
+  let homePos = null;
+  let orbitSign = Math.random() < 0.5 ? 1 : -1;
+
+  // Máy trạng thái hành vi tự nhiên
+  let phase = 'rest'; // 'walk' | 'rest' | 'unstuck'
+  let phaseEndAt = Date.now() + randomInt(1500, 3200);
+  let targetYaw = 0;
+  let targetPitch = 0;
+  let sprintUntil = 0;
+  let nextGlanceAt = 0;
+  let unstuckUntil = 0;
+
+  // Theo dõi chống kẹt vị trí 3D
+  let lastProgressCheckAt = 0;
+  let lastCheckX = 0;
+  let lastCheckZ = 0;
+
+  function recordVisitedZone(x, z) {
+    const key = `${Math.floor(x / 2)},${Math.floor(z / 2)}`;
+    if (visitedZones[visitedZones.length - 1] === key) return;
+    visitedZones.push(key);
+    if (visitedZones.length > VISITED_LIMIT) {
+      visitedZones.shift();
+    }
+  }
+
+  function countRecentVisits(x, z) {
+    const key = `${Math.floor(x / 2)},${Math.floor(z / 2)}`;
+    let count = 0;
+    for (let i = 0; i < visitedZones.length; i++) {
+      if (visitedZones[i] === key) count++;
+    }
+    return count;
+  }
 
   function clearMovementControls() {
     try {
@@ -462,10 +582,34 @@ function attachSmartBehaviors(bot) {
     }
   }
 
+  function triggerBriefStrafe() {
+    if (!alive || shuttingDown || phase !== 'walk') return;
+    const dir = Math.random() < 0.5 ? 'left' : 'right';
+    try {
+      bot.setControlState('left', dir === 'left');
+      bot.setControlState('right', dir === 'right');
+      if (strafeTimeout) clearTimeout(strafeTimeout);
+      strafeTimeout = setTimeout(() => {
+        try {
+          bot.setControlState('left', false);
+          bot.setControlState('right', false);
+        } catch {
+          // ignore
+        }
+      }, randomInt(380, 780));
+    } catch {
+      // ignore
+    }
+  }
+
   function stopAllBehaviors() {
     if (wanderInterval) {
       clearInterval(wanderInterval);
       wanderInterval = null;
+    }
+    if (lookInterval) {
+      clearInterval(lookInterval);
+      lookInterval = null;
     }
     if (attackTimeout) {
       clearTimeout(attackTimeout);
@@ -475,155 +619,405 @@ function attachSmartBehaviors(bot) {
       clearTimeout(jumpReleaseTimeout);
       jumpReleaseTimeout = null;
     }
+    if (strafeTimeout) {
+      clearTimeout(strafeTimeout);
+      strafeTimeout = null;
+    }
     clearMovementControls();
   }
 
-  function rotateAwayFromObstacle() {
-    if (!bot.entity) return;
-    const deg = randomBetween(90, 210);
-    const direction = Math.random() < 0.5 ? 1 : -1;
-    const newYaw = bot.entity.yaw + direction * ((deg * Math.PI) / 180);
-    const newPitch = randomBetween(-0.18, 0.12);
-    bot.look(newYaw, newPitch, false).catch(() => {});
-    turnCooldownUntil = Date.now() + 550;
+  /**
+   * Chấm điểm một tia 3D theo nhiều bước (1.0 -> 2.0 -> 3.0 block),
+   * tự bám theo độ cao Y khi leo dốc/xuống dốc, né ô vừa đi và giữ quỹ đạo vòng tròn tự nhiên.
+   */
+  function evaluateRay3D(pos, candidateYaw, currentYaw) {
+    const fx = -Math.sin(candidateYaw);
+    const fz = -Math.cos(candidateYaw);
+
+    let simY = Math.floor(pos.y);
+    let score = 0;
+    let firstStepKind = 'flat';
+    let clearSteps = 0;
+
+    // Kiểm tra vai trái/phải ở bước đầu để không cạ góc cửa/cột
+    const sideOffset = 0.34;
+    const lx = pos.x + fx * 0.9 - fz * sideOffset;
+    const lz = pos.z + fz * 0.9 + fx * sideOffset;
+    const rx = pos.x + fx * 0.9 + fz * sideOffset;
+    const rz = pos.z + fz * 0.9 - fx * sideOffset;
+    const leftHead = getBlockSafe(bot, lx, simY + 1, lz);
+    const rightHead = getBlockSafe(bot, rx, simY + 1, rz);
+    if (isSolidBlock(leftHead) || isSolidBlock(rightHead)) {
+      score -= 12;
+    }
+
+    const stepDistances = [0.95, 1.95, 2.95];
+    for (let i = 0; i < stepDistances.length; i++) {
+      const dist = stepDistances[i];
+      const tx = pos.x + fx * dist;
+      const tz = pos.z + fz * dist;
+      const col = probeColumn3D(bot, tx, simY, tz);
+
+      if (i === 0) firstStepKind = col.kind;
+
+      if (col.kind === 'hazard') {
+        return { walkable: false, score: -1000, firstStepKind, clearSteps };
+      }
+
+      if (col.kind === 'blocked' || col.kind === 'deep_drop') {
+        if (i === 0) {
+          return { walkable: false, score: -500, firstStepKind, clearSteps };
+        }
+        score -= (stepDistances.length - i) * 14;
+        break;
+      }
+
+      if (col.kind === 'water') {
+        if (i === 0) {
+          return { walkable: false, score: -260, firstStepKind, clearSteps };
+        }
+        score -= 28;
+        break;
+      }
+
+      clearSteps++;
+      score += 24;
+
+      if (col.kind === 'step_up') score -= 4;
+      if (col.kind === 'step_down') score -= 6;
+
+      // Phạt ô vừa đi qua để tạo đường đi vòng vòng tự nhiên
+      const visits = countRecentVisits(tx, tz);
+      if (visits > 0) {
+        score -= visits * 13;
+      }
+
+      simY = col.nextY;
+    }
+
+    // Ưu tiên đổi hướng mượt (không giật ngược đột ngột khi phía trước vẫn thoáng)
+    const turnDiff = Math.abs(normalizeAngle(candidateYaw - currentYaw));
+    score -= turnDiff * 9;
+
+    // Giữ quỹ đạo vòng tròn mềm quanh điểm spawn (homePos)
+    if (homePos) {
+      const targetX = pos.x + fx * 2.5;
+      const targetZ = pos.z + fz * 2.5;
+      const dxHome = homePos.x - pos.x;
+      const dzHome = homePos.z - pos.z;
+      const distHome = Math.hypot(dxHome, dzHome);
+
+      if (distHome > 22) {
+        const nextDistHome = Math.hypot(homePos.x - targetX, homePos.z - targetZ);
+        score += (distHome - nextDistHome) * 14;
+      } else if (distHome > 4) {
+        // Hướng tiếp tuyến nhẹ tạo quỹ đạo đi vòng vòng tự nhiên
+        const angleToHome = Math.atan2(-dxHome, -dzHome);
+        const tangentYaw = normalizeAngle(angleToHome + orbitSign * (Math.PI / 2));
+        const tangentDiff = Math.abs(normalizeAngle(candidateYaw - tangentYaw));
+        score += (Math.PI - tangentDiff) * 3.2;
+      }
+    }
+
+    // Nhiễu nhỏ tự nhiên giống người chơi
+    score += randomBetween(-3.5, 3.5);
+
+    return {
+      walkable: clearSteps > 0,
+      score,
+      firstStepKind,
+      clearSteps,
+    };
+  }
+
+  /**
+   * Quét quạt 3D (7 tia phía trước hoặc 12 tia 360 độ khi cần tìm lối thoát).
+   */
+  function findBestDirection3D(pos, baseYaw, fullCircle = false) {
+    const offsetsDeg = fullCircle
+      ? [0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180]
+      : [0, 22, -22, 48, -48, 78, -78];
+
+    let best = null;
+    for (let i = 0; i < offsetsDeg.length; i++) {
+      const yaw = normalizeAngle(baseYaw + (offsetsDeg[i] * Math.PI) / 180);
+      const res = evaluateRay3D(pos, yaw, baseYaw);
+      if (!best || res.score > best.score) {
+        best = { yaw, ...res };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Khi rơi xuống nước: quét 8 hướng tìm bờ cạn hoặc lối lên gần nhất.
+   */
+  function findShoreDirection(pos, currentYaw) {
+    let bestYaw = currentYaw;
+    let bestScore = -999;
+
+    for (let deg = 0; deg < 360; deg += 45) {
+      const yaw = normalizeAngle((deg * Math.PI) / 180);
+      const fx = -Math.sin(yaw);
+      const fz = -Math.cos(yaw);
+      let score = -Math.abs(normalizeAngle(yaw - currentYaw)) * 3;
+
+      for (let d = 1; d <= 3; d++) {
+        const tx = pos.x + fx * d;
+        const tz = pos.z + fz * d;
+        const feet = getBlockSafe(bot, tx, pos.y, tz);
+        const head = getBlockSafe(bot, tx, pos.y + 1, tz);
+        const above = getBlockSafe(bot, tx, pos.y + 2, tz);
+
+        if (isHazardBlock(feet) || isHazardBlock(head)) {
+          score -= 200;
+          break;
+        }
+        // Bờ đất có thể leo lên
+        if (isSolidBlock(feet) && isPassableBlock(head) && isPassableBlock(above)) {
+          score += 65 - d * 10;
+          break;
+        }
+        // Tường chắn cao
+        if (isSolidBlock(head)) {
+          score -= 40;
+          break;
+        }
+        if (!isWaterBlock(feet) && isPassableBlock(feet)) {
+          score += 20;
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestYaw = yaw;
+      }
+    }
+
+    return bestYaw;
+  }
+
+  /**
+   * Tìm người chơi hoặc sinh vật thân thiện gần đó để liếc nhìn tự nhiên khi nghỉ.
+   */
+  function findNearbyLookTarget() {
+    if (!bot.entity) return null;
+    try {
+      const entity = bot.nearestEntity((e) => {
+        if (!e || e === bot.entity || !e.position) return false;
+        const dist = e.position.distanceTo(bot.entity.position);
+        if (dist > 10 || dist < 1.2) return false;
+        return e.type === 'player' || e.type === 'mob' || e.type === 'animal';
+      });
+      return entity || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Xoay đầu mượt theo từng nhịp 120ms (chỉ tính lượng giác, không gọi blockAt -> siêu nhẹ CPU).
+   */
+  function tickSmoothLook() {
+    if (!alive || shuttingDown || !bot.entity) return;
+
+    const currentYaw = bot.entity.yaw;
+    const currentPitch = bot.entity.pitch;
+    const dyaw = normalizeAngle(targetYaw - currentYaw);
+    const dpitch = targetPitch - currentPitch;
+
+    if (Math.abs(dyaw) < 0.015 && Math.abs(dpitch) < 0.015) return;
+
+    const stepFactor = phase === 'rest' ? 0.28 : 0.42;
+    const nextYaw = normalizeAngle(currentYaw + dyaw * stepFactor);
+    const nextPitch = Math.max(-1.1, Math.min(1.1, currentPitch + dpitch * stepFactor));
+
+    bot.look(nextYaw, nextPitch, true).catch(() => {});
   }
 
   function tickWanderSensor() {
     if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
 
     const pos = bot.entity.position;
+    const now = Date.now();
+    recordVisitedZone(pos.x, pos.z);
+
+    // 1. Tự bơi và tìm bờ an toàn khi xuống nước
     const feetBlock = getBlockSafe(bot, pos.x, pos.y, pos.z);
     const headBlock = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
     const inWater = Boolean(bot.entity.isInWater || isWaterBlock(feetBlock) || isWaterBlock(headBlock));
 
-    // 1. Ưu tiên tự bơi khi xuống nước
     if (inWater) {
       bot.setControlState('sneak', false);
+      bot.setControlState('sprint', false);
+      bot.setControlState('back', false);
       bot.setControlState('jump', true);
       bot.setControlState('forward', true);
-
-      const yaw = bot.entity.yaw;
-      const fx = -Math.sin(yaw);
-      const fz = -Math.cos(yaw);
-      const wallAhead = getBlockSafe(bot, pos.x + fx * 1.1, pos.y + 1, pos.z + fz * 1.1);
-      if (isSolidBlock(wallAhead) && Date.now() > turnCooldownUntil) {
-        rotateAwayFromObstacle();
-      }
+      targetYaw = findShoreDirection(pos, bot.entity.yaw);
+      targetPitch = -0.15;
       return;
     }
 
-    // 2. Chuyển đổi pha đi bộ <-> đứng nghỉ/ngồi
-    const now = Date.now();
+    // 2. Xử lý pha thoát kẹt (unstuck)
+    if (phase === 'unstuck') {
+      if (now < unstuckUntil) {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('back', true);
+        return;
+      }
+      bot.setControlState('back', false);
+      phase = 'walk';
+      phaseEndAt = now + randomInt(4000, 8500);
+      lastProgressCheckAt = now;
+      lastCheckX = pos.x;
+      lastCheckZ = pos.z;
+    }
+
+    // 3. Chuyển pha đi dạo <-> đứng nghỉ/quan sát tự nhiên
     if (now >= phaseEndAt) {
       if (phase === 'walk') {
         phase = 'rest';
-        phaseEndAt = now + randomInt(2500, 6500);
+        phaseEndAt = now + randomInt(2600, 6800);
         bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
         bot.setControlState('jump', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
 
-        const shouldSneak = Math.random() < 0.45;
+        // Ngồi nhẹ ngẫu nhiên hoặc chào sneak nếu có người chơi gần
+        const nearby = findNearbyLookTarget();
+        const shouldSneak = nearby?.type === 'player' ? Math.random() < 0.55 : Math.random() < 0.35;
         bot.setControlState('sneak', shouldSneak);
 
-        // Xoay nhẹ tầm nhìn tự nhiên khi nghỉ
-        const subtleYaw = bot.entity.yaw + randomBetween(-0.9, 0.9);
-        const subtlePitch = randomBetween(-0.25, 0.2);
-        bot.look(subtleYaw, subtlePitch, false).catch(() => {});
+        if (nearby && nearby.position) {
+          const dx = nearby.position.x - pos.x;
+          const dz = nearby.position.z - pos.z;
+          const dy = nearby.position.y + (nearby.height || 1.5) * 0.7 - (pos.y + 1.62);
+          targetYaw = Math.atan2(-dx, -dz);
+          targetPitch = Math.atan2(dy, Math.hypot(dx, dz));
+        } else {
+          targetYaw = normalizeAngle(bot.entity.yaw + randomBetween(-1.2, 1.2));
+          targetPitch = randomBetween(-0.32, 0.22);
+        }
+        nextGlanceAt = now + randomInt(1600, 3200);
       } else {
         phase = 'walk';
-        phaseEndAt = now + randomInt(3500, 8500);
+        phaseEndAt = now + randomInt(4500, 10500);
         bot.setControlState('sneak', false);
+        if (Math.random() < 0.25) {
+          orbitSign = -orbitSign;
+        }
+        lastProgressCheckAt = now;
+        lastCheckX = pos.x;
+        lastCheckZ = pos.z;
 
-        // Hơi đổi hướng tự nhiên khi bắt đầu đi
-        const walkYaw = bot.entity.yaw + randomBetween(-0.6, 0.6);
-        bot.look(walkYaw, randomBetween(-0.1, 0.1), false).catch(() => {});
+        const bestStart = findBestDirection3D(pos, bot.entity.yaw, true);
+        if (bestStart && bestStart.walkable) {
+          targetYaw = bestStart.yaw;
+          targetPitch = randomBetween(-0.12, 0.08);
+        }
       }
     }
 
+    // Trong lúc nghỉ: thỉnh thoảng liếc nhìn xung quanh hoặc theo dõi người chơi gần đó
     if (phase === 'rest') {
       bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
+      if (now >= nextGlanceAt) {
+        const nearby = findNearbyLookTarget();
+        if (nearby && nearby.position && Math.random() < 0.65) {
+          const dx = nearby.position.x - pos.x;
+          const dz = nearby.position.z - pos.z;
+          const dy = nearby.position.y + (nearby.height || 1.5) * 0.7 - (pos.y + 1.62);
+          targetYaw = Math.atan2(-dx, -dz);
+          targetPitch = Math.atan2(dy, Math.hypot(dx, dz));
+        } else {
+          targetYaw = normalizeAngle(bot.entity.yaw + randomBetween(-0.95, 0.95));
+          targetPitch = randomBetween(-0.28, 0.22);
+        }
+        nextGlanceAt = now + randomInt(1700, 3400);
+      }
       return;
     }
 
-    if (now < turnCooldownUntil) {
+    // 4. Phát hiện kẹt vị trí 3D khi đang đi bộ
+    if (now - lastProgressCheckAt >= 1750) {
+      const movedDist = Math.hypot(pos.x - lastCheckX, pos.z - lastCheckZ);
+      lastProgressCheckAt = now;
+      lastCheckX = pos.x;
+      lastCheckZ = pos.z;
+
+      if (movedDist < 0.28) {
+        const escape = findBestDirection3D(pos, normalizeAngle(bot.entity.yaw + Math.PI), true);
+        targetYaw = escape ? escape.yaw : normalizeAngle(bot.entity.yaw + randomBetween(1.8, 3.6));
+        targetPitch = randomBetween(-0.12, 0.08);
+        phase = 'unstuck';
+        unstuckUntil = now + 750;
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        if (bot.entity.onGround) {
+          triggerShortJump(240);
+        }
+        return;
+      }
+    }
+
+    // 5. Quét quạt 3D phía trước và lái hướng mượt
+    const forwardBest = findBestDirection3D(pos, bot.entity.yaw, false);
+
+    if (!forwardBest || !forwardBest.walkable) {
+      // Phía trước bị chặn toàn bộ -> quét đủ 360 độ 12 tia tìm lối thoáng nhất
       bot.setControlState('forward', false);
-      return;
-    }
-
-    // 3. Quét block phía trước theo hướng yaw hiện tại
-    const yaw = bot.entity.yaw;
-    const fx = -Math.sin(yaw);
-    const fz = -Math.cos(yaw);
-
-    const probes = [0.85, 1.4];
-    let mustTurn = false;
-    let shouldStepJump = false;
-
-    for (const dist of probes) {
-      const tx = pos.x + fx * dist;
-      const tz = pos.z + fz * dist;
-
-      const blockBelow3 = getBlockSafe(bot, tx, pos.y - 3, tz);
-      const blockBelow2 = getBlockSafe(bot, tx, pos.y - 2, tz);
-      const blockBelow1 = getBlockSafe(bot, tx, pos.y - 1, tz);
-      const blockFeet = getBlockSafe(bot, tx, pos.y, tz);
-      const blockHead = getBlockSafe(bot, tx, pos.y + 1, tz);
-      const blockAboveHead = getBlockSafe(bot, tx, pos.y + 2, tz);
-
-      // Phát hiện lava / lửa / xương rồng / nguy hiểm
-      if (
-        isHazardBlock(blockBelow2) ||
-        isHazardBlock(blockBelow1) ||
-        isHazardBlock(blockFeet) ||
-        isHazardBlock(blockHead)
-      ) {
-        mustTurn = true;
-        break;
-      }
-
-      // Phát hiện tường cao >= 2 block hoặc trần thấp
-      if (isSolidBlock(blockHead)) {
-        mustTurn = true;
-        break;
-      }
-
-      if (isSolidBlock(blockFeet)) {
-        // Nếu phía trên bậc 1 block bị chắn -> tường/cản không thể nhảy qua
-        if (!isPassableBlock(blockHead) || !isPassableBlock(blockAboveHead)) {
-          mustTurn = true;
-          break;
-        }
-        // Bậc 1 block hợp lệ -> nhảy lên
-        if (dist <= 1.0) {
-          shouldStepJump = true;
-        }
+      bot.setControlState('sprint', false);
+      const escapeBest = findBestDirection3D(pos, bot.entity.yaw, true);
+      if (escapeBest && escapeBest.walkable) {
+        targetYaw = escapeBest.yaw;
       } else {
-        // Phát hiện hố sâu (>= 3 block trống không phải nước)
-        const isDeepDrop =
-          isPassableBlock(blockBelow1) &&
-          !isWaterBlock(blockBelow1) &&
-          isPassableBlock(blockBelow2) &&
-          !isWaterBlock(blockBelow2) &&
-          isPassableBlock(blockBelow3) &&
-          !isWaterBlock(blockBelow3);
-
-        if (isDeepDrop) {
-          mustTurn = true;
-          break;
-        }
+        targetYaw = normalizeAngle(bot.entity.yaw + (randomBetween(110, 210) * Math.PI) / 180);
       }
+      targetPitch = randomBetween(-0.15, 0.1);
+      return;
     }
 
-    if (mustTurn) {
+    targetYaw = forwardBest.yaw;
+    targetPitch =
+      forwardBest.firstStepKind === 'step_up'
+        ? -0.18
+        : forwardBest.firstStepKind === 'step_down'
+          ? 0.16
+          : randomBetween(-0.1, 0.08);
+
+    const yawError = Math.abs(normalizeAngle(targetYaw - bot.entity.yaw));
+
+    // Nếu góc cua lớn, giảm tốc 1 nhịp để xoay tự nhiên rồi đi tiếp
+    if (yawError > 1.15) {
       bot.setControlState('forward', false);
-      bot.setControlState('jump', false);
-      rotateAwayFromObstacle();
+      bot.setControlState('sprint', false);
       return;
     }
 
     bot.setControlState('sneak', false);
     bot.setControlState('forward', true);
 
-    if (shouldStepJump && bot.entity.onGround) {
+    // Chạy nhanh ngắn (sprint) tự nhiên khi đường phía trước thẳng và thoáng cả 3 block
+    const canSprint =
+      forwardBest.clearSteps >= 3 &&
+      forwardBest.firstStepKind === 'flat' &&
+      yawError < 0.35;
+
+    if (canSprint && now > sprintUntil && Math.random() < 0.12) {
+      sprintUntil = now + randomInt(1400, 3200);
+    }
+    bot.setControlState('sprint', canSprint && now < sprintUntil);
+
+    // Thỉnh thoảng lách ngang nhẹ khi ôm cua
+    if (yawError > 0.35 && yawError < 0.95 && Math.random() < 0.14) {
+      triggerBriefStrafe();
+    }
+
+    // Tự nhảy bậc 1 block mượt mà
+    if (forwardBest.firstStepKind === 'step_up' && bot.entity.onGround) {
       triggerShortJump(260);
     }
   }
@@ -658,10 +1052,20 @@ function attachSmartBehaviors(bot) {
   function startBehaviors() {
     stopAllBehaviors();
 
+    if (bot.entity && bot.entity.position) {
+      homePos = bot.entity.position.clone();
+      targetYaw = bot.entity.yaw;
+      targetPitch = 0;
+      lastCheckX = bot.entity.position.x;
+      lastCheckZ = bot.entity.position.z;
+      lastProgressCheckAt = Date.now();
+    }
+
     if (CONFIG.enableWander) {
       phase = 'walk';
-      phaseEndAt = Date.now() + randomInt(3000, 7000);
+      phaseEndAt = Date.now() + randomInt(4000, 8500);
       wanderInterval = setInterval(tickWanderSensor, 350);
+      lookInterval = setInterval(tickSmoothLook, 120);
     }
 
     if (CONFIG.enableAttack) {
@@ -674,7 +1078,7 @@ function attachSmartBehaviors(bot) {
     startSessionCountdownIfNeeded();
     log(
       'BOT',
-      `Đã vào game với tên "${bot.username}" tại vị trí (${Math.floor(bot.entity.position.x)}, ${Math.floor(bot.entity.position.y)}, ${Math.floor(bot.entity.position.z)}).`
+      `Đã vào game với tên "${bot.username}" tại vị trí (${Math.floor(bot.entity.position.x)}, ${Math.floor(bot.entity.position.y)}, ${Math.floor(bot.entity.position.z)}) — bật cảm biến không gian 3D.`
     );
     startBehaviors();
   });

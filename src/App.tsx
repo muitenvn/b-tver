@@ -701,8 +701,8 @@ export default function App() {
 
                 <ToggleRow
                   id="toggle-wander"
-                  label="Tự động đi dạo & né tường thông minh"
-                  description="Cảm biến quét block mỗi 350ms: tự nhảy bậc 1 block, xoay 90°–210° khi gặp tường cao, hố sâu hoặc lava, tự bơi khi xuống nước và xen kẽ nghỉ/ngồi."
+                  label="Tự động đi dạo 3D & né chướng ngại thông minh"
+                  description="Quét đa tia 3D theo độ cao (leo bậc, xuống dốc, né tường/hàng rào/hố sâu/lava), đi vòng tròn tránh lặp ô cũ, xoay đầu mượt, liếc nhìn người chơi gần đó, tự tìm bờ khi xuống nước và tự thoát kẹt."
                   checked={botConfig.enable_wander}
                   onChange={(val) => updateBotField('enable_wander', val)}
                 />

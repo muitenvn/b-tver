@@ -246,11 +246,12 @@ async function createServer() {
 
     pushLog('system', `Khởi chạy phiên #${sessionId} tới ${cfg.host}:${cfg.port} (MC ${cfg.version})...`);
 
-    const child = spawn(process.execPath, [botScriptPath], {
+    const child = spawn(process.execPath, ['--max-old-space-size=256', botScriptPath], {
       cwd: path.resolve(__dirname, 'bot'),
       shell: false,
       env: {
         ...process.env,
+        NODE_OPTIONS: '',
         HOST: cfg.host,
         PORT: cfg.port,
         MC_VERSION: cfg.version,
