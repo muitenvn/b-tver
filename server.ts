@@ -19,8 +19,6 @@ interface BotConfigPayload {
   max_attack_sec: string;
   enable_wander: boolean;
   enable_respawn: boolean;
-  enable_survival_craft: boolean;
-  roam_distance: string;
   enable_mob_combat: boolean;
 }
 
@@ -134,11 +132,6 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
 
   const enableWander = Boolean(raw.enable_wander ?? true);
   const enableRespawn = Boolean(raw.enable_respawn ?? true);
-  const enableSurvivalCraft = Boolean(raw.enable_survival_craft ?? true);
-  const roamDistance = Number(raw.roam_distance ?? 100);
-  if (enableSurvivalCraft && (!Number.isFinite(roamDistance) || roamDistance < 20 || roamDistance > 300)) {
-    return { ok: false, error: 'Khoảng cách chạy xa phải từ 20 đến 300 block.' };
-  }
   const enableMobCombat = Boolean(raw.enable_mob_combat ?? true);
 
   return {
@@ -155,8 +148,6 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
       max_attack_sec: String(maxAttackSec),
       enable_wander: enableWander,
       enable_respawn: enableRespawn,
-      enable_survival_craft: enableSurvivalCraft,
-      roam_distance: String(Math.round(Number.isFinite(roamDistance) ? roamDistance : 100)),
       enable_mob_combat: enableMobCombat,
     },
   };
@@ -275,8 +266,6 @@ async function createServer() {
         MAX_ATTACK_SEC: cfg.max_attack_sec,
         ENABLE_WANDER: cfg.enable_wander ? 'true' : 'false',
         ENABLE_RESPAWN: cfg.enable_respawn ? 'true' : 'false',
-        ENABLE_SURVIVAL_CRAFT: cfg.enable_survival_craft ? 'true' : 'false',
-        ROAM_DISTANCE: cfg.roam_distance,
         ENABLE_MOB_COMBAT: cfg.enable_mob_combat ? 'true' : 'false',
       },
     });

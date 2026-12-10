@@ -31,8 +31,6 @@ const CONFIG = {
   maxAttackSec: parseNumber(process.env.MAX_ATTACK_SEC, 30, 0.2, 600),
   enableWander: parseBool(process.env.ENABLE_WANDER, true),
   enableRespawn: parseBool(process.env.ENABLE_RESPAWN, true),
-  enableSurvivalCraft: parseBool(process.env.ENABLE_SURVIVAL_CRAFT, true),
-  roamDistance: Math.round(parseNumber(process.env.ROAM_DISTANCE, 100, 20, 300)),
   enableMobCombat: parseBool(process.env.ENABLE_MOB_COMBAT, true),
 };
 
@@ -510,6 +508,142 @@ function probeColumn3D(bot, x, baseY, z) {
   return { kind: 'deep_drop', nextY: baseY };
 }
 
+function isFoliageBlock(block) {
+  if (!block || !block.name) return false;
+  const n = block.name;
+  return (
+    n.includes('leaves') ||
+    n === 'vine' ||
+    n === 'snow' ||
+    n === 'moss_carpet' ||
+    n.includes('azalea')
+  );
+}
+
+/**
+ * Quét tia dọc lên trời (tối đa maxCheck block):
+ * Trả về true nếu phía trên thoáng trời (bỏ qua lá cây), false nếu có mái hang/đá/đất che kín.
+ */
+function isOpenToSky(bot, x, baseY, z, maxCheck = 14) {
+  const bx = Math.floor(x);
+  const by = Math.floor(baseY);
+  const bz = Math.floor(z);
+  for (let dy = 2; dy <= maxCheck; dy++) {
+    const b = getBlockSafe(bot, bx, by + dy, bz);
+    if (!b) continue;
+    if (isPassableBlock(b) || isFoliageBlock(b) || isWaterBlock(b)) continue;
+    if (isSolidBlock(b)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const UNSAFE_OR_PROTECTED_DIG_KEYWORDS = [
+  'bedrock',
+  'obsidian',
+  'barrier',
+  'command_block',
+  'spawner',
+  'portal',
+  'chest',
+  'barrel',
+  'shulker',
+  'furnace',
+  'smoker',
+  'crafting_table',
+  'enchanting_table',
+  'anvil',
+  'bed',
+  'door',
+  'sign',
+  'banner',
+  'beacon',
+  'reinforced_deepslate',
+];
+
+function isSafeToDigTerrain(bot, block) {
+  if (!block || !block.name || isPassableBlock(block) || isWaterBlock(block) || isHazardBlock(block)) {
+    return false;
+  }
+  const n = block.name;
+  for (let i = 0; i < UNSAFE_OR_PROTECTED_DIG_KEYWORDS.length; i++) {
+    if (n.includes(UNSAFE_OR_PROTECTED_DIG_KEYWORDS[i])) return false;
+  }
+  try {
+    return bot.canDigBlock(block);
+  } catch {
+    return false;
+  }
+}
+
+function hasFluidOrHazardAdjacent(bot, pos) {
+  const offsets = [
+    [0, 1, 0],
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ];
+  for (let i = 0; i < offsets.length; i++) {
+    const [ox, oy, oz] = offsets[i];
+    const nb = getBlockSafe(bot, pos.x + ox, pos.y + oy, pos.z + oz);
+    if (isHazardBlock(nb) || isWaterBlock(nb)) return true;
+  }
+  return false;
+}
+
+async function equipBestToolForBlock(bot, block) {
+  if (!block || !block.name) return;
+  const n = block.name;
+  let priority = null;
+  if (
+    n.includes('stone') ||
+    n.includes('deepslate') ||
+    n.includes('cobble') ||
+    n.includes('ore') ||
+    n.includes('granite') ||
+    n.includes('diorite') ||
+    n.includes('andesite') ||
+    n.includes('tuff') ||
+    n.includes('terracotta') ||
+    n.includes('calcite') ||
+    n.includes('coal') ||
+    n.includes('brick')
+  ) {
+    priority = ['netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe', 'wooden_pickaxe'];
+  } else if (
+    n.includes('dirt') ||
+    n.includes('grass') ||
+    n.includes('sand') ||
+    n.includes('gravel') ||
+    n.includes('clay') ||
+    n.includes('snow') ||
+    n.includes('mud') ||
+    n.includes('podzol')
+  ) {
+    priority = ['netherite_shovel', 'diamond_shovel', 'iron_shovel', 'stone_shovel', 'wooden_shovel'];
+  } else if (n.includes('log') || n.includes('wood') || n.includes('plank')) {
+    priority = ['netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe'];
+  }
+
+  if (!priority) return;
+  try {
+    const items = bot.inventory.items();
+    for (let i = 0; i < priority.length; i++) {
+      const found = items.find((it) => it.name === priority[i]);
+      if (found) {
+        if (!bot.heldItem || bot.heldItem.name !== found.name) {
+          await bot.equip(found, 'hand');
+        }
+        return;
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
 function attachSmartBehaviors(bot) {
   let alive = false;
   let wanderInterval = null;
@@ -633,6 +767,145 @@ function attachSmartBehaviors(bot) {
     clearMovementControls();
   }
 
+  // Trạng thái theo dõi hang / hố và đào bậc thang 3D thoát lên mặt đất
+  let undergroundSince = 0;
+  let caveEscapeBestY = -999;
+  let caveEscapeProgressAt = 0;
+  let consecutiveStuckCount = 0;
+  let carvingBusy = false;
+  let lastCarveAt = 0;
+  let caveEscapeYaw = null;
+
+  /**
+   * Tự đập khối tạo bậc thang 3D đi lên (hướng 4 trục chính N/S/E/W để không bị cạ góc)
+   * khi bot lọt hang, hố sâu hoặc vướng địa hình cao không leo chân được.
+   */
+  async function carveEscapeStep3D(preferredYaw, reasonLabel = 'thoát vật cản') {
+    if (carvingBusy || !alive || shuttingDown || !bot.entity || !bot.entity.position) return false;
+    carvingBusy = true;
+
+    try {
+      bot.clearControlStates();
+      const pos = bot.entity.position;
+      const bx = Math.floor(pos.x);
+      const by = Math.floor(pos.y);
+      const bz = Math.floor(pos.z);
+
+      // 4 hướng trục chính (dx, dz, yaw) được sắp xếp gần với preferredYaw nhất
+      const cardinals = [
+        { dx: 0, dz: -1, yaw: 0 },
+        { dx: 0, dz: 1, yaw: Math.PI },
+        { dx: -1, dz: 0, yaw: Math.PI / 2 },
+        { dx: 1, dz: 0, yaw: -Math.PI / 2 },
+      ].sort(
+        (a, b) =>
+          Math.abs(normalizeAngle(a.yaw - preferredYaw)) -
+          Math.abs(normalizeAngle(b.yaw - preferredYaw))
+      );
+
+      for (let i = 0; i < cardinals.length; i++) {
+        const dir = cardinals[i];
+        const nx = bx + dir.dx;
+        const nz = bz + dir.dz;
+
+        const baseStep = getBlockSafe(bot, nx, by, nz);
+        const belowStep = getBlockSafe(bot, nx, by - 1, nz);
+        const headAboveSelf = getBlockSafe(bot, bx, by + 2, bz);
+        const frontMid = getBlockSafe(bot, nx, by + 1, nz);
+        const frontHigh = getBlockSafe(bot, nx, by + 2, nz);
+        const frontTop = getBlockSafe(bot, nx, by + 3, nz);
+
+        // Chế độ leo bậc lên 1 tầng (baseStep là đất/đá chắc chắn)
+        const canStepUp =
+          baseStep &&
+          isSolidBlock(baseStep) &&
+          !isTallObstacle(baseStep) &&
+          !isHazardBlock(baseStep);
+
+        // Chế độ phá khối ngang qua (baseStep trống, dưới chân chắc chắn, chỉ vướng phần đầu/lá cây)
+        const canPassFlat =
+          isPassableBlock(baseStep) &&
+          !isWaterBlock(baseStep) &&
+          belowStep &&
+          isSolidBlock(belowStep) &&
+          !isHazardBlock(belowStep);
+
+        if (!canStepUp && !canPassFlat) continue;
+
+        const targetsToClear = canStepUp
+          ? [headAboveSelf, frontMid, frontHigh, frontTop]
+          : [frontMid, headAboveSelf];
+
+        // Kiểm tra tất cả khối cần đập đều an toàn (không gặp bedrock/rương/lava/nước)
+        let directionSafe = true;
+        const digList = [];
+        for (let k = 0; k < targetsToClear.length; k++) {
+          const blk = targetsToClear[k];
+          if (!blk || isPassableBlock(blk)) continue;
+          if (!isSafeToDigTerrain(bot, blk) || hasFluidOrHazardAdjacent(bot, blk.position)) {
+            directionSafe = false;
+            break;
+          }
+          digList.push(blk);
+        }
+
+        if (!directionSafe) continue;
+
+        if (digList.length > 0) {
+          log('ESCAPE3D', `Đang đập ${digList.length} khối tạo đường 3D (${reasonLabel})...`);
+        }
+
+        let digFailed = false;
+        for (let k = 0; k < digList.length; k++) {
+          if (!alive || shuttingDown) return false;
+          const b = getBlockSafe(bot, digList[k].position.x, digList[k].position.y, digList[k].position.z);
+          if (!b || isPassableBlock(b)) continue;
+          if (!isSafeToDigTerrain(bot, b)) {
+            digFailed = true;
+            break;
+          }
+          try {
+            await equipBestToolForBlock(bot, b);
+            targetYaw = dir.yaw;
+            await bot.lookAt(b.position.offset(0.5, 0.5, 0.5), false);
+            await bot.dig(b, true);
+            await sleep(randomInt(120, 220));
+          } catch {
+            digFailed = true;
+            break;
+          }
+        }
+
+        if (digFailed) continue;
+
+        // Bước lên bậc thang vừa đào
+        caveEscapeYaw = dir.yaw;
+        targetYaw = dir.yaw;
+        targetPitch = canStepUp ? -0.18 : 0;
+        await bot.look(dir.yaw, targetPitch, true).catch(() => {});
+
+        bot.setControlState('sneak', false);
+        bot.setControlState('back', false);
+        bot.setControlState('forward', true);
+        if (canStepUp) {
+          bot.setControlState('jump', true);
+        }
+
+        await sleep(canStepUp ? 560 : 420);
+        bot.setControlState('jump', false);
+        bot.setControlState('forward', false);
+        lastCarveAt = Date.now();
+        consecutiveStuckCount = 0;
+        return true;
+      }
+
+      lastCarveAt = Date.now();
+      return false;
+    } finally {
+      carvingBusy = false;
+    }
+  }
+
   const survivalController = createSurvivalController(bot, {
     config: CONFIG,
     log,
@@ -640,6 +913,8 @@ function attachSmartBehaviors(bot) {
     isShuttingDown: () => shuttingDown || fatalExit,
     normalizeAngle,
     probeColumn3D,
+    isOpenToSky,
+    carveEscapeStep3D,
     getBlockSafe,
     isHazardBlock,
     isWaterBlock,
@@ -664,9 +939,11 @@ function attachSmartBehaviors(bot) {
     const fz = -Math.cos(candidateYaw);
 
     let simY = Math.floor(pos.y);
+    const currentlyUnderSky = isOpenToSky(bot, pos.x, simY, pos.z, 12);
     let score = 0;
     let firstStepKind = 'flat';
     let clearSteps = 0;
+    let leadsToSky = false;
 
     // Kiểm tra vai trái/phải ở bước đầu để không cạ góc cửa/cột
     const sideOffset = 0.34;
@@ -690,12 +967,12 @@ function attachSmartBehaviors(bot) {
       if (i === 0) firstStepKind = col.kind;
 
       if (col.kind === 'hazard') {
-        return { walkable: false, score: -1000, firstStepKind, clearSteps };
+        return { walkable: false, score: -1000, firstStepKind, clearSteps, leadsToSky };
       }
 
       if (col.kind === 'blocked' || col.kind === 'deep_drop') {
         if (i === 0) {
-          return { walkable: false, score: -500, firstStepKind, clearSteps };
+          return { walkable: false, score: -500, firstStepKind, clearSteps, leadsToSky };
         }
         score -= (stepDistances.length - i) * 14;
         break;
@@ -703,7 +980,7 @@ function attachSmartBehaviors(bot) {
 
       if (col.kind === 'water') {
         if (i === 0) {
-          return { walkable: false, score: -260, firstStepKind, clearSteps };
+          return { walkable: false, score: -260, firstStepKind, clearSteps, leadsToSky };
         }
         score -= 28;
         break;
@@ -712,8 +989,28 @@ function attachSmartBehaviors(bot) {
       clearSteps++;
       score += 24;
 
-      if (col.kind === 'step_up') score -= 4;
-      if (col.kind === 'step_down') score -= 6;
+      // Cảm biến bầu trời 3D: tránh tuyệt đối việc tự đi chui vào hang/mái đá, và ưu tiên leo ngược ra trời sáng
+      const stepOpenSky = isOpenToSky(bot, tx, col.nextY, tz, 12);
+      if (stepOpenSky) {
+        leadsToSky = true;
+      }
+
+      if (currentlyUnderSky && !stepOpenSky) {
+        // Đang ngoài trời mà bước tới bị che mái hang -> phạt cực nặng để quay đầu né hang
+        score -= i === 0 ? 64 : i === 1 ? 46 : 30;
+      } else if (!currentlyUnderSky && stepOpenSky) {
+        // Đang trong hang mà thấy ánh sáng trời -> thưởng cực lớn để đi thẳng ra cửa hang
+        score += 75;
+      }
+
+      if (!currentlyUnderSky) {
+        // Trong hang: ưu tiên leo dốc đi lên, phạt mạnh việc đi tụt sâu xuống hang
+        if (col.kind === 'step_up') score += 24;
+        if (col.kind === 'step_down') score -= 28;
+      } else {
+        if (col.kind === 'step_up') score -= 3;
+        if (col.kind === 'step_down') score -= 8;
+      }
 
       // Phạt ô vừa đi qua để tạo đường đi vòng vòng tự nhiên
       const visits = countRecentVisits(tx, tz);
@@ -756,6 +1053,7 @@ function attachSmartBehaviors(bot) {
       score,
       firstStepKind,
       clearSteps,
+      leadsToSky,
     };
   }
 
@@ -866,6 +1164,7 @@ function attachSmartBehaviors(bot) {
 
   function tickWanderSensor() {
     if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
+    if (carvingBusy) return;
 
     const pos = bot.entity.position;
     const now = Date.now();
@@ -885,6 +1184,51 @@ function attachSmartBehaviors(bot) {
       targetYaw = findShoreDirection(pos, bot.entity.yaw);
       targetPitch = -0.15;
       return;
+    }
+
+    // 1.2. Phát hiện lọt vào hang / mái đá kín -> tự đi ra cửa sáng hoặc đập khối đào bậc thang 3D lên mặt đất!
+    const openSkyHere = isOpenToSky(bot, pos.x, Math.floor(pos.y), pos.z, 14);
+    if (!openSkyHere) {
+      if (undergroundSince === 0) {
+        undergroundSince = now;
+        caveEscapeBestY = pos.y;
+        caveEscapeProgressAt = now;
+      } else if (pos.y > caveEscapeBestY + 0.5) {
+        caveEscapeBestY = pos.y;
+        caveEscapeProgressAt = now;
+      }
+
+      // Ở trong hang/mái kín quá 3.5 giây -> kích hoạt thoát hang chủ động
+      if (now - undergroundSince >= 3500 && !survivalController.isBusy()) {
+        const bestExit = findBestDirection3D(pos, caveEscapeYaw ?? bot.entity.yaw, true);
+        if (bestExit && bestExit.walkable && (bestExit.leadsToSky || bestExit.firstStepKind === 'step_up') && now - caveEscapeProgressAt < 3500) {
+          targetYaw = bestExit.yaw;
+          targetPitch = bestExit.firstStepKind === 'step_up' ? -0.18 : 0;
+          bot.setControlState('sneak', false);
+          bot.setControlState('forward', true);
+          if (bestExit.firstStepKind === 'step_up' && bot.entity.onGround) {
+            triggerShortJump(260);
+          }
+          return;
+        }
+
+        // Không tự leo chân ra được -> đập khối đào bậc thang 3D thẳng lên mặt đất!
+        if (now - lastCarveAt >= 400) {
+          const escapeBearing =
+            caveEscapeYaw ??
+            (homePos
+              ? Math.atan2(-(homePos.x - pos.x), -(homePos.z - pos.z))
+              : bot.entity.yaw);
+          void carveEscapeStep3D(escapeBearing, 'đào bậc thang thoát hang');
+        }
+        return;
+      }
+    } else {
+      if (undergroundSince > 0 && now - undergroundSince >= 5000) {
+        log('ESCAPE3D', `Đã thoát lên mặt đất thoáng trời tại Y=${Math.floor(pos.y)}!`);
+      }
+      undergroundSince = 0;
+      caveEscapeYaw = null;
     }
 
     // 1.5. Bộ điều phối sinh tồn (tự ăn thịt thối/thức ăn, đánh quái tự nhiên, chạy xa 100 block, chặt gỗ, đào đá, chế tạo bộ đá)
@@ -981,7 +1325,7 @@ function attachSmartBehaviors(bot) {
       return;
     }
 
-    // 4. Phát hiện kẹt vị trí 3D khi đang đi bộ
+    // 4. Phát hiện kẹt vị trí 3D khi đang đi bộ (kẹt hố / vách cao -> đập khối mở đường)
     if (now - lastProgressCheckAt >= 1750) {
       const movedDist = Math.hypot(pos.x - lastCheckX, pos.z - lastCheckZ);
       lastProgressCheckAt = now;
@@ -989,6 +1333,11 @@ function attachSmartBehaviors(bot) {
       lastCheckZ = pos.z;
 
       if (movedDist < 0.28) {
+        consecutiveStuckCount++;
+        if (consecutiveStuckCount >= 2 && now - lastCarveAt >= 1000) {
+          void carveEscapeStep3D(bot.entity.yaw, 'đập khối thoát hố/vật cản');
+          return;
+        }
         const escape = findBestDirection3D(pos, normalizeAngle(bot.entity.yaw + Math.PI), true);
         targetYaw = escape ? escape.yaw : normalizeAngle(bot.entity.yaw + randomBetween(1.8, 3.6));
         targetPitch = randomBetween(-0.12, 0.08);
@@ -1000,6 +1349,8 @@ function attachSmartBehaviors(bot) {
           triggerShortJump(240);
         }
         return;
+      } else {
+        consecutiveStuckCount = 0;
       }
     }
 
@@ -1013,6 +1364,9 @@ function attachSmartBehaviors(bot) {
       const escapeBest = findBestDirection3D(pos, bot.entity.yaw, true);
       if (escapeBest && escapeBest.walkable) {
         targetYaw = escapeBest.yaw;
+      } else if (now - lastCarveAt >= 1200) {
+        // Bị vây kín 360 độ (lọt hố sâu >= 2 block) -> tự đập khối đào bậc thang leo lên!
+        void carveEscapeStep3D(bot.entity.yaw, 'lọt hố kín 360 độ');
       } else {
         targetYaw = normalizeAngle(bot.entity.yaw + (randomBetween(110, 210) * Math.PI) / 180);
       }
@@ -1105,7 +1459,7 @@ function attachSmartBehaviors(bot) {
 
     survivalController.resetOnSpawn();
 
-    if (CONFIG.enableWander || CONFIG.enableSurvivalCraft || CONFIG.enableMobCombat) {
+    if (CONFIG.enableWander || CONFIG.enableMobCombat) {
       phase = 'walk';
       phaseEndAt = Date.now() + randomInt(4000, 8500);
       wanderInterval = setInterval(tickWanderSensor, 350);
@@ -1242,7 +1596,7 @@ async function main() {
   log('CONFIG', `Host: ${CONFIG.host}:${CONFIG.port} | Version: ${CONFIG.version} | Thời gian: ${CONFIG.playMinutes} phút`);
   log(
     'CONFIG',
-    `Username: ${sessionUsername} (${CONFIG.randomUsername ? 'ngẫu nhiên' : 'tùy chỉnh'}) | Attack: ${CONFIG.enableAttack} (${CONFIG.minAttackSec}s-${CONFIG.maxAttackSec}s) | Wander3D: ${CONFIG.enableWander} | SurvivalCraft: ${CONFIG.enableSurvivalCraft} (${CONFIG.roamDistance}b) | MobCombat: ${CONFIG.enableMobCombat} | Respawn: ${CONFIG.enableRespawn}`
+    `Username: ${sessionUsername} (${CONFIG.randomUsername ? 'ngẫu nhiên' : 'tùy chỉnh'}) | Attack: ${CONFIG.enableAttack} (${CONFIG.minAttackSec}s-${CONFIG.maxAttackSec}s) | Wander3D+Escape: ${CONFIG.enableWander} | Zombie20x4x20: ${CONFIG.enableMobCombat} | Respawn: ${CONFIG.enableRespawn}`
   );
 
   while (!shuttingDown && !fatalExit) {
