@@ -1,5 +1,12 @@
 import type { BotConfig, BotStatusResponse } from '../types';
 
+function formatApiError(status: number, fallbackMessage: string): string {
+  if (status === 405 || status === 404) {
+    return `Trang hiện tại không có máy chủ điều khiển bot (${status}). Hãy mở đúng đường dẫn Web Service trên Render thay vì GitHub Pages.`;
+  }
+  return fallbackMessage;
+}
+
 export async function fetchBotStatus(signal?: AbortSignal): Promise<BotStatusResponse> {
   const res = await fetch('/api/bot/status', {
     method: 'GET',
@@ -9,7 +16,10 @@ export async function fetchBotStatus(signal?: AbortSignal): Promise<BotStatusRes
 
   if (!res.ok) {
     throw new Error(
-      `Không kết nối được máy chủ điều khiển bot (${res.status}). Hãy đảm bảo ứng dụng đang chạy ở chế độ máy chủ Node.js.`
+      formatApiError(
+        res.status,
+        `Không kết nối được máy chủ điều khiển bot (${res.status}). Hãy đảm bảo dịch vụ Render đang hoạt động.`
+      )
     );
   }
 
@@ -29,7 +39,9 @@ export async function startLocalBot(config: BotConfig): Promise<{ session_id: nu
   };
 
   if (!res.ok) {
-    throw new Error(data.error || `Không thể khởi chạy bot (${res.status}).`);
+    throw new Error(
+      data.error || formatApiError(res.status, `Không thể khởi chạy bot (${res.status}).`)
+    );
   }
 
   return { session_id: data.session_id ?? 0 };
@@ -47,7 +59,9 @@ export async function stopLocalBot(): Promise<{ stopped: boolean; message: strin
   };
 
   if (!res.ok) {
-    throw new Error(data.error || `Không thể dừng bot (${res.status}).`);
+    throw new Error(
+      data.error || formatApiError(res.status, `Không thể dừng bot (${res.status}).`)
+    );
   }
 
   return {
@@ -61,6 +75,6 @@ export async function clearLocalBotLogs(): Promise<void> {
     method: 'POST',
   });
   if (!res.ok) {
-    throw new Error('Không thể xoá nhật ký tạm thời.');
+    throw new Error(formatApiError(res.status, 'Không thể xoá nhật ký tạm thời.'));
   }
 }

@@ -180,6 +180,14 @@ async function createServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      status: runtimeStatus,
+      uptime_sec: Math.floor(process.uptime()),
+    });
+  });
+
   app.get('/api/bot/status', (_req: Request, res: Response) => {
     res.json({
       status: runtimeStatus,
@@ -353,7 +361,10 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isProduction =
+    process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
+
+  if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -363,8 +374,12 @@ async function createServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.use((req: Request, res: Response, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+        res.sendFile(path.join(distPath, 'index.html'));
+        return;
+      }
+      next();
     });
   }
 
