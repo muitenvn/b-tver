@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Clock,
   Dices,
-  ExternalLink,
   Loader2,
   Play,
   RotateCcw,
@@ -13,45 +12,47 @@ import {
   SlidersHorizontal,
   Square,
 } from 'lucide-react';
-import type { BotConfig, BotStatusKind, FeedbackNotice, GitHubConfig, WorkflowRun } from './types';
+import type {
+  BotConfig,
+  BotLogEntry,
+  BotSessionRecord,
+  BotStatusKind,
+  FeedbackNotice,
+} from './types';
 import {
-  dispatchBotWorkflow,
-  fetchWorkflowRuns,
-  isGitHubConfigured,
-  isRunActive,
-  stopActiveBotRuns,
-} from './services/githubApi';
+  clearLocalBotLogs,
+  fetchBotStatus,
+  startLocalBot,
+  stopLocalBot,
+} from './services/botApi';
 import {
-  clearGitHubToken,
   DEFAULT_BOT_CONFIG,
   formatElapsedDuration,
   generatePreviewUsername,
   loadBotConfig,
-  loadGitHubConfig,
   saveBotConfig,
-  saveGitHubConfig,
 } from './utils/storage';
-import { GitHubConfigPanel } from './components/GitHubConfigPanel';
-import { RunHistoryPanel } from './components/RunHistoryPanel';
+import { BotLogPanel } from './components/BotLogPanel';
 import { ToggleRow } from './components/ToggleRow';
 
-const POLL_INTERVAL_MS = 6000;
+const POLL_INTERVAL_MS = 2000;
 const PLAY_MINUTE_PRESETS = ['30', '45', '60', '65'];
 const MC_VERSION_PRESETS = ['1.20.4', '1.20.1', '1.21.1', '1.19.4'];
 
 export default function App() {
-  const [ghConfig, setGhConfig] = useState<GitHubConfig>(() => loadGitHubConfig());
   const [botConfig, setBotConfig] = useState<BotConfig>(() => loadBotConfig());
-  const [ghPanelExpanded, setGhPanelExpanded] = useState<boolean>(
-    () => !isGitHubConfigured(loadGitHubConfig())
-  );
 
-  const [runs, setRuns] = useState<WorkflowRun[]>([]);
-  const [runsLoading, setRunsLoading] = useState<boolean>(false);
-  const [runsError, setRunsError] = useState<string | null>(null);
+  const [statusKind, setStatusKind] = useState<BotStatusKind>('stopped');
+  const [startedAt, setStartedAt] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
+  const [logs, setLogs] = useState<BotLogEntry[]>([]);
+  const [history, setHistory] = useState<BotSessionRecord[]>([]);
+
+  const [statusLoading, setStatusLoading] = useState<boolean>(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
-  const [dispatchBusy, setDispatchBusy] = useState<boolean>(false);
+  const [startBusy, setStartBusy] = useState<boolean>(false);
   const [stopBusy, setStopBusy] = useState<boolean>(false);
   const [confirmStop, setConfirmStop] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<FeedbackNotice | null>(null);
@@ -60,14 +61,11 @@ export default function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const abortRef = useRef<AbortController | null>(null);
-  const configured = isGitHubConfigured(ghConfig);
 
-  // Tự động lưu cấu hình bot vào localStorage mỗi khi thay đổi
   useEffect(() => {
     saveBotConfig(botConfig);
   }, [botConfig]);
 
-  // Đồng hồ đếm giây chạy thực tế cho phiên đang hoạt động
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
@@ -75,52 +73,42 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const refreshRuns = useCallback(
-    async (silent = false) => {
-      if (!isGitHubConfigured(ghConfig)) {
-        setRuns([]);
-        setRunsError(null);
-        setLastSyncedAt(null);
-        return;
-      }
+  const refreshStatus = useCallback(async (silent = false) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
 
-      if (abortRef.current) {
-        abortRef.current.abort();
-      }
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      if (!silent) {
-        setRunsLoading(true);
-      }
-
-      try {
-        const fetched = await fetchWorkflowRuns(ghConfig, 5, controller.signal);
-        setRuns(fetched);
-        setRunsError(null);
-        setLastSyncedAt(Date.now());
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError') return;
-        setRunsError(err instanceof Error ? err.message : 'Không thể tải trạng thái từ GitHub API.');
-      } finally {
-        setRunsLoading(false);
-      }
-    },
-    [ghConfig]
-  );
-
-  // Tự động gọi API mỗi 6 giây khi đã cấu hình GitHub
-  useEffect(() => {
-    if (!configured) {
-      setRuns([]);
-      setRunsError(null);
-      return;
+    if (!silent) {
+      setStatusLoading(true);
     }
 
-    void refreshRuns(false);
+    try {
+      const data = await fetchBotStatus(controller.signal);
+      setStatusKind(data.status);
+      setStartedAt(data.started_at);
+      setActiveSessionId(data.active_session_id);
+      setLogs(data.logs);
+      setHistory(data.history);
+      setStatusError(null);
+      setLastSyncedAt(Date.now());
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      setStatusError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể đọc trạng thái từ máy chủ điều khiển bot.'
+      );
+    } finally {
+      setStatusLoading(false);
+    }
+  }, []);
 
+  useEffect(() => {
+    void refreshStatus(false);
     const intervalId = window.setInterval(() => {
-      void refreshRuns(true);
+      void refreshStatus(true);
     }, POLL_INTERVAL_MS);
 
     return () => {
@@ -129,58 +117,40 @@ export default function App() {
         abortRef.current.abort();
       }
     };
-  }, [configured, refreshRuns]);
+  }, [refreshStatus]);
 
-  const activeRun = useMemo(() => runs.find(isRunActive) ?? null, [runs]);
-  const latestRun = runs[0] ?? null;
-
-  const statusKind: BotStatusKind = useMemo(() => {
-    if (!configured) return 'unconfigured';
-    if (activeRun) {
-      return activeRun.status === 'in_progress' ? 'running' : 'initializing';
-    }
-    return 'stopped';
-  }, [configured, activeRun]);
+  const isRunningOrInit = statusKind === 'running' || statusKind === 'initializing';
 
   const statusDescriptor = useMemo(() => {
-    switch (statusKind) {
-      case 'running':
-        return {
-          label: 'Đang chạy',
-          detail: activeRun
-            ? `Phiên #${activeRun.run_number} đang hoạt động trên GitHub Actions`
-            : 'Bot đang hoạt động',
-          colorClass: 'text-[#27d884]',
-        };
-      case 'initializing':
-        return {
-          label: 'Đang khởi tạo',
-          detail: activeRun
-            ? `Phiên #${activeRun.run_number} đang xếp hàng hoặc cài đặt Node.js`
-            : 'Đang chờ máy chủ GitHub Actions cấp phát',
-          colorClass: 'text-[#e3b341]',
-        };
-      case 'stopped':
-        return {
-          label: 'Đã dừng',
-          detail: latestRun
-            ? `Phiên gần nhất #${latestRun.run_number} đã kết thúc`
-            : 'Sẵn sàng khởi chạy phiên treo máy mới',
-          colorClass: 'text-[#9cb0a5]',
-        };
-      default:
-        return {
-          label: 'Chưa kết nối GitHub',
-          detail: 'Nhập Owner, Repo và Token để bật/tắt bot từ trình duyệt',
-          colorClass: 'text-[#e3b341]',
-        };
+    if (statusKind === 'running') {
+      return {
+        label: 'Đang chạy',
+        detail: activeSessionId
+          ? `Phiên #${activeSessionId} đang kết nối và treo máy trên máy chủ`
+          : 'Bot đang hoạt động trong máy chủ',
+        colorClass: 'text-[#27d884]',
+      };
     }
-  }, [statusKind, activeRun, latestRun]);
+    if (statusKind === 'initializing') {
+      return {
+        label: 'Đang khởi tạo',
+        detail: activeSessionId
+          ? `Phiên #${activeSessionId} đang dò server và chuẩn bị vào game`
+          : 'Đang dò trạng thái máy chủ Minecraft',
+        colorClass: 'text-[#e3b341]',
+      };
+    }
+    return {
+      label: 'Đã dừng',
+      detail: 'Mở app là bật được ngay, không cần nhập mã bảo mật hay GitHub Token',
+      colorClass: 'text-[#9cb0a5]',
+    };
+  }, [statusKind, activeSessionId]);
 
   const activeElapsedText = useMemo(() => {
-    if (!activeRun) return '00:00';
-    return formatElapsedDuration(activeRun.run_started_at || activeRun.created_at, undefined, nowMs);
-  }, [activeRun, nowMs]);
+    if (!startedAt || !isRunningOrInit) return '00:00';
+    return formatElapsedDuration(startedAt, undefined, nowMs);
+  }, [startedAt, isRunningOrInit, nowMs]);
 
   const updateBotField = <K extends keyof BotConfig>(key: K, value: BotConfig[K]) => {
     setBotConfig((prev) => ({ ...prev, [key]: value }));
@@ -196,7 +166,7 @@ export default function App() {
     }
     const playMins = Number(botConfig.play_minutes);
     if (!Number.isFinite(playMins) || playMins < 1 || playMins > 65) {
-      return 'Thời gian treo nên nằm trong khoảng 1 đến 65 phút (workflow giới hạn tối đa 70 phút).';
+      return 'Thời gian treo nên nằm trong khoảng 1 đến 65 phút.';
     }
     if (!botConfig.random_username) {
       const cleanedName = botConfig.custom_username.trim();
@@ -218,57 +188,35 @@ export default function App() {
   };
 
   const handleStartBot = async () => {
-    if (!configured) {
-      setGhPanelExpanded(true);
-      setFeedback({
-        type: 'error',
-        message: 'Hãy nhập đầy đủ GitHub Owner, Repository Name và Token trước khi bật bot.',
-      });
-      return;
-    }
-
     const validationError = validateBotConfig();
     if (validationError) {
       setFeedback({ type: 'error', message: validationError });
       return;
     }
 
-    setDispatchBusy(true);
+    setStartBusy(true);
     setConfirmStop(false);
     setFeedback(null);
 
     try {
-      await dispatchBotWorkflow(ghConfig, botConfig);
+      const res = await startLocalBot(botConfig);
       setFeedback({
         type: 'success',
-        message:
-          'Đã gửi lệnh khởi chạy tới GitHub Actions. Trạng thái sẽ tự động chuyển sang "Đang khởi tạo" sau vài giây.',
+        message: `Đã bật bot (phiên #${res.session_id}). Xem trực tiếp trạng thái dò server ở bảng nhật ký bên dưới.`,
       });
-      window.setTimeout(() => {
-        void refreshRuns(false);
-      }, 2200);
+      await refreshStatus(true);
     } catch (err) {
       setFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Không thể gửi lệnh bật bot.',
+        message: err instanceof Error ? err.message : 'Không thể khởi chạy bot.',
       });
     } finally {
-      setDispatchBusy(false);
+      setStartBusy(false);
     }
   };
 
   const handleStopBot = async () => {
-    if (!configured) {
-      setGhPanelExpanded(true);
-      setFeedback({
-        type: 'error',
-        message: 'Chưa cấu hình kết nối GitHub API.',
-      });
-      return;
-    }
-
-    // Xác nhận 2 bước khi có phiên đang chạy để tránh bấm nhầm trên điện thoại
-    if (activeRun && !confirmStop) {
+    if (isRunningOrInit && !confirmStop) {
       setConfirmStop(true);
       return;
     }
@@ -278,49 +226,34 @@ export default function App() {
     setFeedback(null);
 
     try {
-      const result = await stopActiveBotRuns(ghConfig);
-      if (result.totalFound === 0) {
-        setFeedback({
-          type: 'info',
-          message: 'Hiện không có phiên bot nào đang chạy hoặc xếp hàng để dừng.',
-        });
-      } else {
-        setFeedback({
-          type: 'success',
-          message: `Đã gửi lệnh hủy ${result.canceledIds.length} phiên đang hoạt động. Bot sẽ tự thoát sạch trong vài giây.`,
-        });
-      }
+      const res = await stopLocalBot();
+      setFeedback({
+        type: res.stopped ? 'success' : 'info',
+        message: res.message,
+      });
       window.setTimeout(() => {
-        void refreshRuns(false);
-      }, 2000);
+        void refreshStatus(true);
+      }, 600);
     } catch (err) {
       setFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Không thể gửi lệnh dừng bot.',
+        message: err instanceof Error ? err.message : 'Không thể dừng bot.',
       });
     } finally {
       setStopBusy(false);
     }
   };
 
-  const handleSaveGitHub = (next: GitHubConfig) => {
-    saveGitHubConfig(next);
-    setGhConfig(next);
-    if (isGitHubConfigured(next)) {
-      setGhPanelExpanded(false);
+  const handleClearLogs = async () => {
+    try {
+      await clearLocalBotLogs();
+      setLogs([]);
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Không thể xoá nhật ký.',
+      });
     }
-    setFeedback(null);
-  };
-
-  const handleClearToken = () => {
-    const updated = clearGitHubToken();
-    setGhConfig(updated);
-    setRuns([]);
-    setRunsError(null);
-    setFeedback({
-      type: 'info',
-      message: 'Đã xoá Personal Access Token khỏi trình duyệt.',
-    });
   };
 
   const handleResetBotDefaults = () => {
@@ -331,19 +264,12 @@ export default function App() {
     });
   };
 
-  const openConfigSection = () => {
-    setGhPanelExpanded(true);
-    const el = document.getElementById('github-config');
+  const scrollToLogs = () => {
+    const el = document.getElementById('logs');
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
-
-  const actionsOverviewUrl = configured
-    ? `https://github.com/${encodeURIComponent(ghConfig.owner.trim())}/${encodeURIComponent(ghConfig.repo.trim())}/actions/workflows/run-bot.yml`
-    : null;
-
-  const quickLogUrl = activeRun?.html_url || latestRun?.html_url || actionsOverviewUrl;
 
   return (
     <div className="min-h-screen bg-[#070b09] text-[#e8f1ec]">
@@ -380,19 +306,19 @@ export default function App() {
               Tính năng
             </a>
             <a
-              href="#history"
+              href="#logs"
               className="whitespace-nowrap shrink-0 transition-colors hover:text-[#e8f1ec]"
             >
-              Lịch sử
+              Nhật ký
             </a>
           </nav>
 
           <button
             type="button"
-            onClick={openConfigSection}
+            onClick={scrollToLogs}
             className="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg border border-[#24372d] bg-[#0d1511] px-3.5 py-2 text-[13px] font-medium text-[#e8f1ec] transition-colors hover:border-[#27d884]"
           >
-            {configured ? 'Đổi cấu hình GitHub' : 'Cấu hình GitHub'}
+            Xem nhật ký
           </button>
         </div>
       </header>
@@ -400,7 +326,7 @@ export default function App() {
       {/* Main Content */}
       <main className="mx-auto max-w-6xl px-4 pb-12 pt-6 sm:px-6 lg:px-8">
         <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-          {/* Cột trái: Điều khiển chính + Trạng thái trực tiếp + Cấu hình GitHub */}
+          {/* Cột trái: Điều khiển trực tiếp + Nhật ký & Lịch sử */}
           <div className="space-y-6 lg:col-span-5">
             <section
               id="control"
@@ -418,13 +344,8 @@ export default function App() {
                       />
                     ) : statusKind === 'initializing' ? (
                       <Clock className="h-5 w-5 shrink-0 text-[#e3b341]" aria-hidden="true" />
-                    ) : statusKind === 'stopped' ? (
-                      <Square className="h-4 w-4 shrink-0 text-[#9cb0a5]" aria-hidden="true" />
                     ) : (
-                      <AlertTriangle
-                        className="h-5 w-5 shrink-0 text-[#e3b341]"
-                        aria-hidden="true"
-                      />
+                      <Square className="h-4 w-4 shrink-0 text-[#9cb0a5]" aria-hidden="true" />
                     )}
                     <h1
                       id="control-heading"
@@ -474,22 +395,22 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleStartBot}
-                  disabled={dispatchBusy || stopBusy}
-                  className="inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#27d884] px-5 py-3 text-[15px] font-bold text-[#05140d] transition-colors duration-150 hover:bg-[#35e491] active:translate-y-[1px] disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={startBusy || stopBusy || isRunningOrInit}
+                  className="inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#27d884] px-5 py-3 text-[15px] font-bold text-[#05140d] transition-colors duration-150 hover:bg-[#35e491] active:translate-y-[1px] disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {dispatchBusy ? (
+                  {startBusy ? (
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
                   ) : (
                     <Play className="h-4 w-4 shrink-0 fill-current" aria-hidden="true" />
                   )}
-                  <span>{dispatchBusy ? 'Đang gửi...' : 'BẬT BOT'}</span>
+                  <span>{startBusy ? 'Đang bật...' : 'BẬT BOT'}</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={handleStopBot}
-                  disabled={stopBusy || dispatchBusy}
-                  className={`inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-5 py-3 text-[15px] font-bold transition-colors duration-150 active:translate-y-[1px] disabled:cursor-not-allowed disabled:opacity-60 ${
+                  disabled={stopBusy || startBusy || !isRunningOrInit}
+                  className={`inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-5 py-3 text-[15px] font-bold transition-colors duration-150 active:translate-y-[1px] disabled:cursor-not-allowed disabled:opacity-45 ${
                     confirmStop
                       ? 'border-[#f0706b] bg-[#f0706b] text-[#1a0707] hover:bg-[#f48580]'
                       : 'border-[#f0706b]/50 bg-[#1f1212] text-[#f0706b] hover:border-[#f0706b] hover:bg-[#2b1515]'
@@ -502,7 +423,7 @@ export default function App() {
                   )}
                   <span>
                     {stopBusy
-                      ? 'Đang hủy...'
+                      ? 'Đang dừng...'
                       : confirmStop
                         ? 'XÁC NHẬN TẮT'
                         : 'TẮT BOT'}
@@ -512,7 +433,7 @@ export default function App() {
 
               {confirmStop ? (
                 <div className="mt-2.5 flex items-center justify-between gap-2 text-[12px] text-[#f0706b]">
-                  <span>Nhấn lại lần nữa để hủy phiên bot đang chạy trên GitHub Actions.</span>
+                  <span>Nhấn lại lần nữa để ngắt kết nối và dừng bot ngay lập tức.</span>
                   <button
                     type="button"
                     onClick={() => setConfirmStop(false)}
@@ -520,25 +441,6 @@ export default function App() {
                   >
                     Thôi
                   </button>
-                </div>
-              ) : null}
-
-              {/* Nút mở nhanh trang log chi tiết GitHub Actions */}
-              {quickLogUrl ? (
-                <div className="mt-3">
-                  <a
-                    href={quickLogUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-4 py-2.5 text-[13px] font-medium text-[#e8f1ec] transition-colors hover:border-[#3fd8ee] hover:text-[#3fd8ee]"
-                  >
-                    <span>
-                      {activeRun
-                        ? `Mở log trực tiếp phiên #${activeRun.run_number}`
-                        : 'Mở trang log GitHub Actions'}
-                    </span>
-                    <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  </a>
                 </div>
               ) : null}
 
@@ -572,39 +474,32 @@ export default function App() {
               ) : null}
             </section>
 
-            {/* Form kết nối GitHub API cục bộ */}
-            <GitHubConfigPanel
-              config={ghConfig}
-              expanded={ghPanelExpanded}
-              onToggleExpand={() => setGhPanelExpanded((prev) => !prev)}
-              onSave={handleSaveGitHub}
-              onClearToken={handleClearToken}
-            />
-
-            {/* Lưu ý bảo vệ tài khoản & vận hành */}
+            {/* Lưu ý vận hành an toàn */}
             <section className="rounded-xl border border-[#1e2e26] bg-[#0d1511] p-5">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 shrink-0 text-[#27d884]" aria-hidden="true" />
-                <h2 className="text-[14px] font-semibold text-[#e8f1ec]">Cơ chế an toàn của Bot</h2>
+                <h2 className="text-[14px] font-semibold text-[#e8f1ec]">
+                  Chế độ chạy trực tiếp không dùng Token
+                </h2>
               </div>
               <ul className="mt-3 space-y-2 text-[13px] leading-relaxed text-[#9cb0a5]">
                 <li>
+                  Bot chạy trực tiếp trên máy chủ của ứng dụng, không gọi GitHub API và không lưu
+                  bất kỳ mã bí mật nào trên trình duyệt.
+                </li>
+                <li>
                   Tự dò máy chủ bằng <span className="font-mono text-[#e8f1ec]">mc.ping</span> mỗi
-                  30–60 giây; chờ bên ngoài nếu server đang ngủ hoặc đang khởi động.
+                  30–60 giây; tự chờ bên ngoài khi server đang ngủ hoặc đang khởi động.
                 </li>
                 <li>
-                  Giải mã lý do kick dạng JSON/NBT; nếu có từ khóa cấm hoặc khóa tài khoản, bot
-                  thoát hẳn tiến trình ngay lập tức.
-                </li>
-                <li>
-                  Tự dừng sạch khi hết số phút treo máy và chịu giới hạn cứng 70 phút của GitHub
-                  Actions.
+                  Tự giải mã lý do kick dạng JSON/NBT; nếu phát hiện từ khóa cấm hoặc khóa tài
+                  khoản, bot lập tức thoát hẳn tiến trình.
                 </li>
               </ul>
             </section>
           </div>
 
-          {/* Cột phải: Thông số máy chủ + Bảng công tắc tính năng + Lịch sử phiên */}
+          {/* Cột phải: Thông số máy chủ + Bảng công tắc tính năng + Nhật ký trực tiếp */}
           <div className="space-y-6 lg:col-span-7">
             {/* Thông số máy chủ & phiên chơi */}
             <section
@@ -755,7 +650,6 @@ export default function App() {
               </div>
 
               <div>
-                {/* 1. Tự động vung tay & nhảy */}
                 <ToggleRow
                   id="toggle-attack"
                   label="Tự động vung tay & nhảy"
@@ -805,7 +699,6 @@ export default function App() {
                   ) : null}
                 </ToggleRow>
 
-                {/* 2. Tự động đi dạo & né tường thông minh */}
                 <ToggleRow
                   id="toggle-wander"
                   label="Tự động đi dạo & né tường thông minh"
@@ -814,7 +707,6 @@ export default function App() {
                   onChange={(val) => updateBotField('enable_wander', val)}
                 />
 
-                {/* 3. Tự động hồi sinh khi chết */}
                 <ToggleRow
                   id="toggle-respawn"
                   label="Tự động hồi sinh khi chết"
@@ -823,7 +715,6 @@ export default function App() {
                   onChange={(val) => updateBotField('enable_respawn', val)}
                 />
 
-                {/* 4. Đổi tên ngẫu nhiên mỗi phiên */}
                 <ToggleRow
                   id="toggle-random-username"
                   label="Đổi tên ngẫu nhiên mỗi phiên"
@@ -870,16 +761,16 @@ export default function App() {
               </div>
             </section>
 
-            {/* Giám sát trạng thái & lịch sử 5 phiên chạy gần nhất */}
-            <RunHistoryPanel
-              configured={configured}
-              runs={runs}
-              loading={runsLoading}
-              error={runsError}
+            {/* Nhật ký hoạt động trực tiếp & Lịch sử phiên */}
+            <BotLogPanel
+              logs={logs}
+              history={history}
+              loading={statusLoading}
+              error={statusError}
               lastSyncedAt={lastSyncedAt}
               nowMs={nowMs}
-              onRefresh={() => void refreshRuns(false)}
-              onOpenConfig={openConfigSection}
+              onRefresh={() => void refreshStatus(false)}
+              onClearLogs={() => void handleClearLogs()}
             />
           </div>
         </div>

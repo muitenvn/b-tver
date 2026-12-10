@@ -19,6 +19,36 @@ export interface BotConfig {
   enable_respawn: boolean;
 }
 
+export interface BotLogEntry {
+  id: number;
+  timestamp: string;
+  stream: 'stdout' | 'stderr' | 'system';
+  message: string;
+}
+
+export interface BotSessionRecord {
+  id: number;
+  host: string;
+  port: string;
+  version: string;
+  play_minutes: string;
+  status: 'initializing' | 'running' | 'completed' | 'stopped' | 'error';
+  started_at: string;
+  ended_at: string | null;
+  exit_code: number | null;
+}
+
+export type BotStatusKind = 'running' | 'initializing' | 'stopped';
+
+export interface BotStatusResponse {
+  status: BotStatusKind;
+  started_at: string | null;
+  active_session_id: number | null;
+  active_config: BotConfig | null;
+  logs: BotLogEntry[];
+  history: BotSessionRecord[];
+}
+
 export interface WorkflowRun {
   id: number;
   name: string;
@@ -45,8 +75,6 @@ export interface WorkflowRunsResponse {
   total_count: number;
   workflow_runs: WorkflowRun[];
 }
-
-export type BotStatusKind = 'unconfigured' | 'running' | 'initializing' | 'stopped';
 
 export interface FeedbackNotice {
   type: 'success' | 'error' | 'info';

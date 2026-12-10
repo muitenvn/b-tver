@@ -1,0 +1,391 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express, { type Request, type Response } from 'express';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+interface BotConfigPayload {
+  host: string;
+  port: string;
+  version: string;
+  play_minutes: string;
+  random_username: boolean;
+  custom_username: string;
+  enable_attack: boolean;
+  min_attack_sec: string;
+  max_attack_sec: string;
+  enable_wander: boolean;
+  enable_respawn: boolean;
+}
+
+interface BotLogEntry {
+  id: number;
+  timestamp: string;
+  stream: 'stdout' | 'stderr' | 'system';
+  message: string;
+}
+
+interface BotSessionRecord {
+  id: number;
+  host: string;
+  port: string;
+  version: string;
+  play_minutes: string;
+  status: 'initializing' | 'running' | 'completed' | 'stopped' | 'error';
+  started_at: string;
+  ended_at: string | null;
+  exit_code: number | null;
+}
+
+type RuntimeStatus = 'stopped' | 'initializing' | 'running';
+
+const MAX_LOGS = 250;
+const MAX_HISTORY = 10;
+
+let activeChild: ChildProcessWithoutNullStreams | null = null;
+let runtimeStatus: RuntimeStatus = 'stopped';
+let currentStartedAt: string | null = null;
+let activeConfig: BotConfigPayload | null = null;
+let activeSessionId: number | null = null;
+let stopRequested = false;
+let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+let nextLogId = 1;
+let nextSessionId = 1;
+const logBuffer: BotLogEntry[] = [];
+const sessionHistory: BotSessionRecord[] = [];
+
+function pushLog(stream: 'stdout' | 'stderr' | 'system', message: string): void {
+  const cleaned = message.replace(/\r/g, '').trimEnd();
+  if (!cleaned) return;
+  logBuffer.push({
+    id: nextLogId++,
+    timestamp: new Date().toISOString(),
+    stream,
+    message: cleaned,
+  });
+  if (logBuffer.length > MAX_LOGS) {
+    logBuffer.splice(0, logBuffer.length - MAX_LOGS);
+  }
+}
+
+function updateSessionRecord(
+  sessionId: number,
+  patch: Partial<Pick<BotSessionRecord, 'status' | 'ended_at' | 'exit_code'>>
+): void {
+  const found = sessionHistory.find((s) => s.id === sessionId);
+  if (found) {
+    Object.assign(found, patch);
+  }
+}
+
+function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | { ok: false; error: string } {
+  if (!body || typeof body !== 'object') {
+    return { ok: false, error: 'Dữ liệu cấu hình không hợp lệ.' };
+  }
+
+  const raw = body as Record<string, unknown>;
+  const host = String(raw.host ?? 'crossplayvn.seedloaf.gg').trim();
+  if (!host || host.length > 253 || !/^[a-zA-Z0-9.-]+$/.test(host)) {
+    return { ok: false, error: 'Địa chỉ máy chủ (Host) không hợp lệ.' };
+  }
+
+  const portNum = Number(raw.port ?? 25565);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return { ok: false, error: 'Cổng (Port) phải là số nguyên từ 1 đến 65535.' };
+  }
+
+  const version = String(raw.version ?? '1.20.4').trim();
+  if (!version || version.length > 20 || !/^[0-9a-zA-Z._-]+$/.test(version)) {
+    return { ok: false, error: 'Phiên bản Minecraft không hợp lệ.' };
+  }
+
+  const playMinutes = Number(raw.play_minutes ?? 60);
+  if (!Number.isFinite(playMinutes) || playMinutes < 1 || playMinutes > 65) {
+    return { ok: false, error: 'Thời gian treo phải từ 1 đến 65 phút.' };
+  }
+
+  const randomUsername = Boolean(raw.random_username ?? true);
+  const customUsername = String(raw.custom_username ?? 'MinhKhoi_09').trim();
+  if (!randomUsername && !/^[A-Za-z0-9_]{3,16}$/.test(customUsername)) {
+    return {
+      ok: false,
+      error: 'Tên tùy chỉnh chỉ gồm chữ cái, số, dấu gạch dưới (_) và dài 3–16 ký tự.',
+    };
+  }
+
+  const enableAttack = Boolean(raw.enable_attack ?? true);
+  const minAttackSec = Number(raw.min_attack_sec ?? 0.5);
+  const maxAttackSec = Number(raw.max_attack_sec ?? 30);
+  if (enableAttack) {
+    if (!Number.isFinite(minAttackSec) || minAttackSec < 0.2 || minAttackSec > 300) {
+      return { ok: false, error: 'Độ trễ vung tay tối thiểu phải từ 0.2 đến 300 giây.' };
+    }
+    if (!Number.isFinite(maxAttackSec) || maxAttackSec < minAttackSec || maxAttackSec > 600) {
+      return { ok: false, error: 'Độ trễ vung tay tối đa phải lớn hơn hoặc bằng tối thiểu (tối đa 600 giây).' };
+    }
+  }
+
+  const enableWander = Boolean(raw.enable_wander ?? true);
+  const enableRespawn = Boolean(raw.enable_respawn ?? true);
+
+  return {
+    ok: true,
+    data: {
+      host,
+      port: String(portNum),
+      version,
+      play_minutes: String(Math.round(playMinutes)),
+      random_username: randomUsername,
+      custom_username: customUsername || 'MinhKhoi_09',
+      enable_attack: enableAttack,
+      min_attack_sec: String(minAttackSec),
+      max_attack_sec: String(maxAttackSec),
+      enable_wander: enableWander,
+      enable_respawn: enableRespawn,
+    },
+  };
+}
+
+function stopRunningBot(): boolean {
+  if (!activeChild) return false;
+  stopRequested = true;
+  pushLog('system', 'Đang gửi tín hiệu dừng sạch tới tiến trình bot...');
+  try {
+    activeChild.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+
+  if (forceKillTimer) clearTimeout(forceKillTimer);
+  const childRef = activeChild;
+  forceKillTimer = setTimeout(() => {
+    if (activeChild === childRef) {
+      pushLog('system', 'Bot chưa thoát sau 4 giây, buộc kết thúc tiến trình.');
+      try {
+        childRef.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }, 4000);
+
+  return true;
+}
+
+async function createServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/bot/status', (_req: Request, res: Response) => {
+    res.json({
+      status: runtimeStatus,
+      started_at: currentStartedAt,
+      active_session_id: activeSessionId,
+      active_config: activeConfig,
+      logs: logBuffer,
+      history: sessionHistory,
+    });
+  });
+
+  app.post('/api/bot/start', (req: Request, res: Response) => {
+    if (activeChild) {
+      res.status(409).json({
+        error: 'Bot đang chạy hoặc đang khởi tạo. Hãy tắt phiên hiện tại trước khi bật phiên mới.',
+      });
+      return;
+    }
+
+    const validated = validateConfig(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const botScriptPath = path.resolve(__dirname, 'bot', 'bot.js');
+    if (!fs.existsSync(botScriptPath)) {
+      res.status(500).json({ error: 'Không tìm thấy tệp mã nguồn bot/bot.js trên máy chủ.' });
+      return;
+    }
+
+    const cfg = validated.data;
+    const sessionId = nextSessionId++;
+    const startedAt = new Date().toISOString();
+
+    stopRequested = false;
+    runtimeStatus = 'initializing';
+    currentStartedAt = startedAt;
+    activeConfig = cfg;
+    activeSessionId = sessionId;
+
+    sessionHistory.unshift({
+      id: sessionId,
+      host: cfg.host,
+      port: cfg.port,
+      version: cfg.version,
+      play_minutes: cfg.play_minutes,
+      status: 'initializing',
+      started_at: startedAt,
+      ended_at: null,
+      exit_code: null,
+    });
+    if (sessionHistory.length > MAX_HISTORY) {
+      sessionHistory.length = MAX_HISTORY;
+    }
+
+    pushLog('system', `Khởi chạy phiên #${sessionId} tới ${cfg.host}:${cfg.port} (MC ${cfg.version})...`);
+
+    const child = spawn(process.execPath, [botScriptPath], {
+      cwd: path.resolve(__dirname, 'bot'),
+      shell: false,
+      env: {
+        ...process.env,
+        HOST: cfg.host,
+        PORT: cfg.port,
+        MC_VERSION: cfg.version,
+        PLAY_MINUTES: cfg.play_minutes,
+        RANDOM_USERNAME: cfg.random_username ? 'true' : 'false',
+        CUSTOM_USERNAME: cfg.custom_username,
+        ENABLE_ATTACK: cfg.enable_attack ? 'true' : 'false',
+        MIN_ATTACK_SEC: cfg.min_attack_sec,
+        MAX_ATTACK_SEC: cfg.max_attack_sec,
+        ENABLE_WANDER: cfg.enable_wander ? 'true' : 'false',
+        ENABLE_RESPAWN: cfg.enable_respawn ? 'true' : 'false',
+      },
+    });
+
+    activeChild = child;
+
+    let stdoutRemainder = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutRemainder += chunk.toString('utf8');
+      const lines = stdoutRemainder.split('\n');
+      stdoutRemainder = lines.pop() ?? '';
+      for (const line of lines) {
+        pushLog('stdout', line);
+        if (
+          runtimeStatus === 'initializing' &&
+          (line.includes('[BOT] Đã vào game') || line.includes('[CONNECT]'))
+        ) {
+          runtimeStatus = 'running';
+          updateSessionRecord(sessionId, { status: 'running' });
+        }
+      }
+    });
+
+    let stderrRemainder = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrRemainder += chunk.toString('utf8');
+      const lines = stderrRemainder.split('\n');
+      stderrRemainder = lines.pop() ?? '';
+      for (const line of lines) {
+        pushLog('stderr', line);
+      }
+    });
+
+    child.on('error', (err) => {
+      pushLog('stderr', `Lỗi khởi chạy tiến trình bot: ${err.message}`);
+    });
+
+    child.on('close', (code) => {
+      if (stdoutRemainder) pushLog('stdout', stdoutRemainder);
+      if (stderrRemainder) pushLog('stderr', stderrRemainder);
+
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+
+      const endedAt = new Date().toISOString();
+      const finalStatus = stopRequested
+        ? 'stopped'
+        : code === 0
+          ? 'completed'
+          : 'error';
+
+      updateSessionRecord(sessionId, {
+        status: finalStatus,
+        ended_at: endedAt,
+        exit_code: code,
+      });
+
+      pushLog(
+        'system',
+        `Phiên #${sessionId} đã kết thúc (${finalStatus}, mã thoát: ${code ?? 'null'}).`
+      );
+
+      if (activeChild === child) {
+        activeChild = null;
+        runtimeStatus = 'stopped';
+        currentStartedAt = null;
+        activeSessionId = null;
+        stopRequested = false;
+      }
+    });
+
+    res.status(202).json({
+      ok: true,
+      session_id: sessionId,
+      status: runtimeStatus,
+    });
+  });
+
+  app.post('/api/bot/stop', (_req: Request, res: Response) => {
+    if (!activeChild) {
+      res.json({
+        stopped: false,
+        message: 'Hiện không có phiên bot nào đang chạy.',
+      });
+      return;
+    }
+    stopRunningBot();
+    res.json({
+      stopped: true,
+      message: 'Đã gửi lệnh dừng bot. Bot sẽ thoát sạch trong vài giây.',
+    });
+  });
+
+  app.post('/api/bot/logs/clear', (_req: Request, res: Response) => {
+    logBuffer.length = 0;
+    res.json({ ok: true });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`Minecraft AFK Bot Console server listening on http://0.0.0.0:${port}`);
+  });
+
+  const handleExit = () => {
+    stopRunningBot();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000);
+  };
+
+  process.on('SIGINT', handleExit);
+  process.on('SIGTERM', handleExit);
+}
+
+createServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
