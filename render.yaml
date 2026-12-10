@@ -12,6 +12,6 @@ services:
       - key: NODE_ENV
         value: production
       - key: NODE_VERSION
-        value: 22.14.0
+        value: "22"
       - key: NODE_OPTIONS
         value: --max-old-space-size=160
