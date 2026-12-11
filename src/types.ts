@@ -18,6 +18,8 @@ export interface BotConfig {
   enable_wander: boolean;
   enable_respawn: boolean;
   enable_mob_combat: boolean;
+  enable_chat_commands: boolean;
+  command_owners: string;
 }
 
 export interface BotLogEntry {
@@ -65,6 +67,20 @@ export interface BotMapTerrain {
   cells: string;
 }
 
+export interface BotActiveTask {
+  id: number;
+  type: string;
+  state: string;
+  summary: string;
+  blockName: string | null;
+  collected: number;
+  targetCount: number | null;
+  requester: string | null;
+  waitingOffline: boolean;
+  targetPos: { x: number; y: number; z: number } | null;
+  startedAt: number;
+}
+
 export interface BotMapSnapshot {
   username: string;
   x: number;
@@ -77,6 +93,7 @@ export interface BotMapSnapshot {
   inWater: boolean;
   home: { x: number; y: number; z: number } | null;
   goal: BotMapGoal | null;
+  task?: BotActiveTask | null;
   path: Array<[number, number]>;
   entities: BotMapEntity[];
   terrain: BotMapTerrain | null;

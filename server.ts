@@ -20,6 +20,8 @@ interface BotConfigPayload {
   enable_wander: boolean;
   enable_respawn: boolean;
   enable_mob_combat: boolean;
+  enable_chat_commands: boolean;
+  command_owners: string;
 }
 
 interface BotLogEntry {
@@ -65,6 +67,20 @@ interface BotMapTerrain {
   cells: string;
 }
 
+interface BotActiveTask {
+  id: number;
+  type: string;
+  state: string;
+  summary: string;
+  blockName: string | null;
+  collected: number;
+  targetCount: number | null;
+  requester: string | null;
+  waitingOffline: boolean;
+  targetPos: { x: number; y: number; z: number } | null;
+  startedAt: number;
+}
+
 interface BotMapSnapshot {
   username: string;
   x: number;
@@ -77,6 +93,7 @@ interface BotMapSnapshot {
   inWater: boolean;
   home: { x: number; y: number; z: number } | null;
   goal: BotMapGoal | null;
+  task: BotActiveTask | null;
   path: Array<[number, number]>;
   entities: BotMapEntity[];
   terrain: BotMapTerrain | null;
@@ -209,6 +226,24 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
   const enableWander = Boolean(raw.enable_wander ?? true);
   const enableRespawn = Boolean(raw.enable_respawn ?? true);
   const enableMobCombat = Boolean(raw.enable_mob_combat ?? true);
+  const enableChatCommands = Boolean(raw.enable_chat_commands ?? true);
+
+  const rawOwners = String(raw.command_owners ?? '').trim();
+  const parsedOwners = rawOwners
+    ? rawOwners
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  for (const owner of parsedOwners) {
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(owner)) {
+      return {
+        ok: false,
+        error: `Tên người được phép ra lệnh "${owner}" không hợp lệ (3–16 ký tự chữ, số hoặc _).`,
+      };
+    }
+  }
+  const commandOwners = parsedOwners.slice(0, 12).join(', ');
 
   return {
     ok: true,
@@ -225,6 +260,8 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
       enable_wander: enableWander,
       enable_respawn: enableRespawn,
       enable_mob_combat: enableMobCombat,
+      enable_chat_commands: enableChatCommands,
+      command_owners: commandOwners,
     },
   };
 }
@@ -345,6 +382,8 @@ async function createServer() {
         ENABLE_WANDER: cfg.enable_wander ? 'true' : 'false',
         ENABLE_RESPAWN: cfg.enable_respawn ? 'true' : 'false',
         ENABLE_MOB_COMBAT: cfg.enable_mob_combat ? 'true' : 'false',
+        ENABLE_CHAT_COMMANDS: cfg.enable_chat_commands ? 'true' : 'false',
+        COMMAND_OWNERS: cfg.command_owners,
       },
     });
 
@@ -451,6 +490,48 @@ async function createServer() {
       stopped: true,
       message: 'Đã gửi lệnh dừng bot. Bot sẽ thoát sạch trong vài giây.',
     });
+  });
+
+  app.post('/api/bot/command', (req: Request, res: Response) => {
+    if (!activeChild || !activeChild.stdin || !activeChild.stdin.writable) {
+      res.status(409).json({
+        error: 'Bot hiện chưa chạy. Hãy bấm BẬT BOT trước khi gửi lệnh.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawCommand = typeof body.command === 'string' ? body.command : '';
+    // Loại bỏ mọi ký tự xuống dòng/điều khiển để chống chèn khung stdin
+    const cleanedCommand = rawCommand.replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
+    if (!cleanedCommand || cleanedCommand.length > 160) {
+      res.status(400).json({
+        error: 'Lệnh không hợp lệ hoặc quá dài (tối đa 160 ký tự).',
+      });
+      return;
+    }
+
+    const rawSender = typeof body.sender === 'string' ? body.sender.trim() : '';
+    if (rawSender && !/^[A-Za-z0-9_]{3,16}$/.test(rawSender)) {
+      res.status(400).json({
+        error: 'Tên người yêu cầu không hợp lệ (chỉ gồm 3–16 ký tự chữ, số, dấu gạch dưới).',
+      });
+      return;
+    }
+
+    try {
+      const frame = `__CMD__:${JSON.stringify({
+        command: cleanedCommand,
+        sender: rawSender || null,
+      })}\n`;
+      activeChild.stdin.write(frame);
+      pushLog('system', `Đã gửi lệnh từ bảng web: ${cleanedCommand}${rawSender ? ` (người yêu cầu: ${rawSender})` : ''}`);
+      res.json({ ok: true, command: cleanedCommand });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể chuyển lệnh tới tiến trình bot.',
+      });
+    }
   });
 
   app.post('/api/bot/logs/clear', (_req: Request, res: Response) => {

@@ -23,6 +23,8 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
   enable_wander: true,
   enable_respawn: true,
   enable_mob_combat: true,
+  enable_chat_commands: true,
+  command_owners: '',
 };
 
 export function loadGitHubConfig(): GitHubConfig {
@@ -104,6 +106,14 @@ export function loadBotConfig(): BotConfig {
         typeof parsed.enable_mob_combat === 'boolean'
           ? parsed.enable_mob_combat
           : DEFAULT_BOT_CONFIG.enable_mob_combat,
+      enable_chat_commands:
+        typeof parsed.enable_chat_commands === 'boolean'
+          ? parsed.enable_chat_commands
+          : DEFAULT_BOT_CONFIG.enable_chat_commands,
+      command_owners:
+        typeof parsed.command_owners === 'string'
+          ? parsed.command_owners
+          : DEFAULT_BOT_CONFIG.command_owners,
     };
   } catch {
     return { ...DEFAULT_BOT_CONFIG };

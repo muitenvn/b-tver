@@ -78,3 +78,34 @@ export async function clearLocalBotLogs(): Promise<void> {
     throw new Error(formatApiError(res.status, 'Không thể xoá nhật ký tạm thời.'));
   }
 }
+
+export async function sendBotCommand(
+  command: string,
+  sender?: string
+): Promise<{ ok: boolean; command: string }> {
+  const res = await fetch('/api/bot/command', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      command,
+      sender: sender?.trim() || undefined,
+    }),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    command?: string;
+    error?: string;
+  };
+
+  if (!res.ok) {
+    throw new Error(
+      data.error || formatApiError(res.status, `Không thể gửi lệnh tới bot (${res.status}).`)
+    );
+  }
+
+  return {
+    ok: Boolean(data.ok),
+    command: data.command || command,
+  };
+}

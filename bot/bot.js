@@ -3,6 +3,8 @@
 const mineflayer = require('mineflayer');
 const mc = require('minecraft-protocol');
 const { createSurvivalController } = require('./survival');
+const { createHumanizer } = require('./humanizer');
+const { createCommandEngine } = require('./commandEngine');
 const {
   createBlockPlacer,
   detectBridgeOpportunity,
@@ -43,6 +45,14 @@ function parseNumber(value, defaultValue, min, max) {
   return Math.min(max, Math.max(min, n));
 }
 
+function parseOwnerList(raw) {
+  return String(raw || '')
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^[A-Za-z0-9_]{3,16}$/.test(s))
+    .slice(0, 12);
+}
+
 const CONFIG = {
   host: (process.env.HOST || 'crossplayvn.seedloaf.gg').trim(),
   port: Math.round(parseNumber(process.env.PORT, 25565, 1, 65535)),
@@ -56,6 +66,8 @@ const CONFIG = {
   enableWander: parseBool(process.env.ENABLE_WANDER, true),
   enableRespawn: parseBool(process.env.ENABLE_RESPAWN, true),
   enableMobCombat: parseBool(process.env.ENABLE_MOB_COMBAT, true),
+  enableChatCommands: parseBool(process.env.ENABLE_CHAT_COMMANDS, true),
+  commandOwners: parseOwnerList(process.env.COMMAND_OWNERS || ''),
 };
 
 if (CONFIG.maxAttackSec < CONFIG.minAttackSec) {
@@ -401,6 +413,38 @@ process.on('unhandledRejection', (err) => {
   log('ERROR', `Unhandled rejection: ${err?.message || err}`);
 });
 
+// Kênh nhận lệnh trực tiếp từ Web Console qua stdin (__CMD__:<JSON>)
+const CMD_STDIN_PREFIX = '__CMD__:';
+let activeCommandDispatcher = null;
+let stdinRemainder = '';
+
+if (process.stdin) {
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    stdinRemainder += String(chunk || '');
+    const lines = stdinRemainder.split('\n');
+    stdinRemainder = lines.pop() ?? '';
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].replace(/\r/g, '').trim();
+      if (!line.startsWith(CMD_STDIN_PREFIX)) continue;
+      try {
+        const payload = JSON.parse(line.slice(CMD_STDIN_PREFIX.length));
+        const cmdText = typeof payload?.command === 'string' ? payload.command : '';
+        const sender = typeof payload?.sender === 'string' ? payload.sender : null;
+        if (!cmdText) continue;
+        if (typeof activeCommandDispatcher === 'function') {
+          activeCommandDispatcher(cmdText, { source: 'web', fromChat: false, sender });
+        } else {
+          log('CMD', 'Bot chưa vào thế giới game — vui lòng đợi bot kết nối xong rồi gửi lại lệnh.');
+        }
+      } catch {
+        // Bỏ qua khung JSON lỗi
+      }
+    }
+  });
+  process.stdin.resume();
+}
+
 // =============================================================================
 // 5. Cảm biến không gian 3D Micro-A* & hành vi di chuyển tự nhiên (512MB / 0.1 vCPU)
 // =============================================================================
@@ -595,15 +639,60 @@ function attachSmartBehaviors(bot) {
     setLookTarget: setLookTargetSafe,
   });
 
+  const humanizer = createHumanizer(bot);
+
   const goalEngine = createGoalEngine(bot, {
     log,
     countRecentVisits,
     setLookTarget: setLookTargetSafe,
   });
 
+  const commandEngine = createCommandEngine(bot, {
+    log,
+    isAlive: () => alive,
+    isShuttingDown: () => shuttingDown || fatalExit,
+    equipBestToolForBlock,
+    blockPlacer,
+    setManualLookLock: (locked) => {
+      manualLookLock = Boolean(locked);
+      if (manualLookLock) {
+        yawVelocity = 0;
+        pitchVelocity = 0;
+      }
+    },
+    setLookTarget: setLookTargetSafe,
+    triggerShortJump,
+    getHomePos: () => homePos,
+    allowedChatOwners: CONFIG.commandOwners,
+    onCommandStateChanged: () => {
+      emitMapSnapshot2D();
+    },
+  });
+
+  activeCommandDispatcher = (cmdText, meta) => commandEngine.executeCommand(cmdText, meta);
+
+  bot.on('chat', (username, message) => {
+    if (!CONFIG.enableChatCommands || !alive || shuttingDown) return;
+    if (!username || username === bot.username) return;
+    commandEngine.executeCommand(message, {
+      source: 'chat',
+      fromChat: true,
+      sender: username,
+    });
+  });
+
+  bot.on('playerJoined', (player) => {
+    commandEngine.onPlayerJoined(player);
+  });
+
+  bot.on('playerLeft', (player) => {
+    commandEngine.onPlayerLeft(player);
+  });
+
   function stopAllBehaviors() {
     clearActivePath();
     goalEngine.clearGoal();
+    humanizer.cleanup();
     manualLookLock = false;
     yawVelocity = 0;
     pitchVelocity = 0;
@@ -1102,9 +1191,9 @@ function attachSmartBehaviors(bot) {
     }
 
     const inspecting = goalEngine.getActiveGoal()?.state === 'inspecting';
-    const maxYawVel = inspecting ? 0.14 : 0.27;
-    const maxPitchVel = inspecting ? 0.09 : 0.16;
-    const stiffness = inspecting ? 0.16 : 0.24;
+    const maxYawVel = inspecting ? 0.14 : 0.25;
+    const maxPitchVel = inspecting ? 0.09 : 0.15;
+    const stiffness = inspecting ? 0.16 : 0.23;
     const damping = inspecting ? 0.56 : 0.52;
 
     const desiredYawVel = Math.max(-maxYawVel, Math.min(maxYawVel, dyaw * stiffness));
@@ -1119,19 +1208,32 @@ function attachSmartBehaviors(bot) {
     let pitchStep = pitchVelocity;
     if (Math.abs(pitchStep) > Math.abs(dpitch)) pitchStep = dpitch;
 
-    const nextYaw = normalizeAngle(currentYaw + yawStep);
-    const nextPitch = Math.max(-1.15, Math.min(1.15, currentPitch + pitchStep));
+    // Lượng tử hóa góc quay theo đúng lưới GCD chuột Minecraft thật để chống phát hiện Aim/GCD
+    const quantized = humanizer.stepLookQuantized(currentYaw, currentPitch, yawStep, pitchStep);
+    if (!quantized.moved) return;
 
-    bot.look(nextYaw, nextPitch, true).catch(() => {});
+    bot.look(quantized.yaw, quantized.pitch, false).catch(() => {});
   }
 
   function tickWanderSensor() {
     if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
+    humanizer.enforcePhysicsSanity();
     if (carvingBusy || blockPlacer.isBusy()) return;
 
     const pos = bot.entity.position;
     const now = Date.now();
     recordVisitedZone(pos.x, pos.z);
+
+    // 0. Thời gian làm quen tự nhiên sau khi vào server (đứng nhìn xung quanh 1.8 - 3.6 giây thay vì chạy ngay tick 0)
+    if (humanizer.isInWarmup(now)) {
+      if (Math.random() < 0.12) {
+        targetYaw = normalizeAngle(bot.entity.yaw + randomBetween(-0.55, 0.55));
+        targetPitch = randomBetween(-0.14, 0.12);
+      }
+      bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
+      return;
+    }
 
     // 1. Tự bơi và tìm bờ thoáng trời gần nhất (quét xa 7 block 12 hướng) khi xuống nước
     const feetBlock = getBlockSafe(bot, pos.x, pos.y, pos.z);
@@ -1147,6 +1249,15 @@ function attachSmartBehaviors(bot) {
       bot.setControlState('forward', true);
       targetYaw = findBestShoreDirection(bot, pos, bot.entity.yaw);
       targetPitch = -0.14;
+      return;
+    }
+
+    // 1.1. Ưu tiên thực thi lệnh tường minh từ người dùng (vẫn tự ăn khi đói & né Creeper khẩn cấp!)
+    if (commandEngine.isBusy()) {
+      if (survivalController.tick({ emergencyOnly: true })) {
+        return;
+      }
+      commandEngine.tick(pos, now);
       return;
     }
 
@@ -1485,26 +1596,25 @@ function attachSmartBehaviors(bot) {
   function scheduleNextAttack() {
     if (!CONFIG.enableAttack || !alive || shuttingDown) return;
 
-    const delayMs = Math.round(randomBetween(CONFIG.minAttackSec, CONFIG.maxAttackSec) * 1000);
+    // Dùng khoảng thời gian bất quy tắc tự nhiên hơn thay vì nhịp đều dễ bị anti-AFK đánh dấu
+    const minMs = Math.max(2500, CONFIG.minAttackSec * 1000);
+    const maxMs = Math.max(minMs + 2500, CONFIG.maxAttackSec * 1000);
+    const delayMs = Math.round(randomBetween(minMs, maxMs));
     attackTimeout = setTimeout(() => {
       if (!alive || shuttingDown) return;
 
-      try {
-        const inspectingNow = goalEngine.getActiveGoal()?.state === 'inspecting';
-        if (!survivalController.isBusy() && !blockPlacer.isBusy() && !carvingBusy && !inspectingNow) {
-          bot.swingArm('right');
-          if (
-            bot.entity &&
-            bot.entity.onGround &&
-            !bot.entity.isInWater &&
-            Math.random() < 0.28
-          ) {
-            triggerShortJump(220);
-          }
-        }
-      } catch {
-        // ignore
-      }
+      const isCurrentlyBusy = () =>
+        survivalController.isBusy() ||
+        blockPlacer.isBusy() ||
+        carvingBusy ||
+        commandEngine.isBusy() ||
+        goalEngine.getActiveGoal()?.state === 'inspecting';
+
+      humanizer.performNaturalIdleMicroAction({
+        busy: isCurrentlyBusy(),
+        isBusyNow: isCurrentlyBusy,
+        triggerShortJump,
+      });
 
       scheduleNextAttack();
     }, delayMs);
@@ -1650,9 +1760,11 @@ function attachSmartBehaviors(bot) {
         z,
       }));
 
+      const cmdGoal = commandEngine.getActiveGoalForMap();
       const goalObj = goalEngine.getActiveGoal();
-      const goalPayload =
-        goalObj && goalObj.targetPos
+      const goalPayload = cmdGoal
+        ? cmdGoal
+        : goalObj && goalObj.targetPos
           ? {
               type: goalObj.type,
               label: goalObj.label,
@@ -1663,8 +1775,9 @@ function attachSmartBehaviors(bot) {
             }
           : null;
 
-      const pathPayload = [];
-      if (activePath && pathIndex < activePath.length) {
+      const cmdPath = commandEngine.getActivePathForMap();
+      const pathPayload = cmdPath.length > 0 ? cmdPath : [];
+      if (pathPayload.length === 0 && activePath && pathIndex < activePath.length) {
         const maxPts = Math.min(activePath.length, pathIndex + 14);
         for (let i = pathIndex; i < maxPts; i++) {
           pathPayload.push([round1(activePath[i].x), round1(activePath[i].z)]);
@@ -1685,6 +1798,7 @@ function attachSmartBehaviors(bot) {
           ? { x: round1(homePos.x), y: round1(homePos.y), z: round1(homePos.z) }
           : null,
         goal: goalPayload,
+        task: commandEngine.getPublicState(),
         path: pathPayload,
         entities: compactEntities,
         terrain: sampleTerrainGrid2D(pos, now),
@@ -1716,12 +1830,10 @@ function attachSmartBehaviors(bot) {
     cachedGridX = null;
     cachedGridZ = null;
 
-    if (CONFIG.enableWander || CONFIG.enableMobCombat) {
-      phase = 'walk';
-      // 160ms phản xạ di chuyển + 60ms động học xoay nhìn mượt S-Curve (chỉ tính lượng giác, cực nhẹ CPU)
-      wanderInterval = setInterval(tickWanderSensor, 160);
-      lookInterval = setInterval(tickSmoothLook, 60);
-    }
+    phase = 'walk';
+    // Luôn chạy vòng lặp điều khiển 160ms + xoay mượt 60ms (GCD chuột thật) để lệnh người dùng hoạt động kể cả khi tắt tự đi dạo
+    wanderInterval = setInterval(tickWanderSensor, 160);
+    lookInterval = setInterval(tickSmoothLook, 60);
 
     if (CONFIG.enableAttack) {
       scheduleNextAttack();
@@ -1734,16 +1846,18 @@ function attachSmartBehaviors(bot) {
 
   bot.on('spawn', () => {
     alive = true;
+    humanizer.onSpawn();
     startSessionCountdownIfNeeded();
     log(
       'BOT',
-      `Đã vào game với tên "${bot.username}" tại vị trí (${Math.floor(bot.entity.position.x)}, ${Math.floor(bot.entity.position.y)}, ${Math.floor(bot.entity.position.z)}) — bật cảm biến không gian 3D.`
+      `Đã vào game với tên "${bot.username}" tại vị trí (${Math.floor(bot.entity.position.x)}, ${Math.floor(bot.entity.position.y)}, ${Math.floor(bot.entity.position.z)}) — bật lớp giả lập người thật & nhận lệnh.`
     );
     startBehaviors();
   });
 
   bot.on('death', () => {
     alive = false;
+    commandEngine.resetOnDeath();
     log('BOT', 'Nhân vật đã chết — dừng toàn bộ phím điều khiển để giữ kết nối ổn định.');
     stopAllBehaviors();
 
@@ -1763,6 +1877,7 @@ function attachSmartBehaviors(bot) {
 
   return () => {
     alive = false;
+    activeCommandDispatcher = null;
     if (respawnTimeout) {
       clearTimeout(respawnTimeout);
       respawnTimeout = null;
@@ -1784,7 +1899,8 @@ function runBotSession(username) {
       username,
       version: CONFIG.version,
       auth: 'offline',
-      viewDistance: 'tiny',
+      brand: 'vanilla',
+      viewDistance: 'short',
       respawn: false,
       checkTimeoutInterval: 30000,
     });

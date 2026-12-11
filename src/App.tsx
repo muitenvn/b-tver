@@ -23,6 +23,7 @@ import type {
 import {
   clearLocalBotLogs,
   fetchBotStatus,
+  sendBotCommand,
   startLocalBot,
   stopLocalBot,
 } from './services/botApi';
@@ -33,6 +34,7 @@ import {
   loadBotConfig,
   saveBotConfig,
 } from './utils/storage';
+import { BotCommandPanel } from './components/BotCommandPanel';
 import { BotLogPanel } from './components/BotLogPanel';
 import { BotMap2D } from './components/BotMap2D';
 import { ToggleRow } from './components/ToggleRow';
@@ -261,6 +263,13 @@ export default function App() {
     }
   };
 
+  const handleSendCommand = async (command: string, sender?: string) => {
+    await sendBotCommand(command, sender);
+    window.setTimeout(() => {
+      void refreshStatus(true);
+    }, 350);
+  };
+
   const handleResetBotDefaults = () => {
     setBotConfig({ ...DEFAULT_BOT_CONFIG });
     setFeedback({
@@ -305,16 +314,16 @@ export default function App() {
               Bản đồ 2D
             </a>
             <a
+              href="#commands"
+              className="whitespace-nowrap shrink-0 transition-colors hover:text-[#e8f1ec]"
+            >
+              Ra lệnh
+            </a>
+            <a
               href="#server"
               className="whitespace-nowrap shrink-0 transition-colors hover:text-[#e8f1ec]"
             >
               Máy chủ
-            </a>
-            <a
-              href="#features"
-              className="whitespace-nowrap shrink-0 transition-colors hover:text-[#e8f1ec]"
-            >
-              Tính năng
             </a>
             <a
               href="#logs"
@@ -513,8 +522,15 @@ export default function App() {
             </section>
           </div>
 
-          {/* Cột phải: Thông số máy chủ + Bảng công tắc tính năng + Nhật ký trực tiếp */}
+          {/* Cột phải: Ra lệnh trực tiếp + Thông số máy chủ + Bảng công tắc tính năng + Nhật ký trực tiếp */}
           <div className="space-y-6 lg:col-span-7">
+            <BotCommandPanel
+              statusKind={statusKind}
+              activeTask={mapData?.task ?? null}
+              defaultOwner={botConfig.command_owners}
+              onSendCommand={handleSendCommand}
+            />
+
             {/* Thông số máy chủ & phiên chơi */}
             <section
               id="server"
@@ -666,8 +682,8 @@ export default function App() {
               <div>
                 <ToggleRow
                   id="toggle-attack"
-                  label="Tự động vung tay & nhảy"
-                  description="Vung tay và thỉnh thoảng nhảy nhẹ với độ trễ ngẫu nhiên để giữ hoạt động tự nhiên."
+                  label="Cử chỉ tự nhiên chống AFK (thay vung tay lặp)"
+                  description="Thỉnh thoảng đổi nhanh ô hotbar, cúi người ngắn hoặc nhảy nhẹ theo nhịp bất quy tắc giống người thật (kèm lượng tử hóa chuột GCD Minecraft), tránh vung tay vào hư không."
                   checked={botConfig.enable_attack}
                   onChange={(val) => updateBotField('enable_attack', val)}
                 >
@@ -723,8 +739,8 @@ export default function App() {
 
                 <ToggleRow
                   id="toggle-mob-combat"
-                  label="Chỉ giết Zombie trên mặt đất (20×4×20) & ăn thịt thối"
-                  description="Chỉ đánh Zombie ở trên mặt đất nằm trong vùng 20 × 4 (độ cao) × 20 quanh bot theo nhịp người thật (né Creeper, không chui hang), nhặt thịt thối và tự ăn khi đói."
+                  label="Đánh Zombie thông minh trên mặt đất (20×4×20) & ăn an toàn"
+                  description="Chỉ săn Zombie trên mặt đất trong hộp 20×4×20: canh đúng hồi chiêu kiếm/rìu, kiểm tra tầm nhìn không đánh xuyên tường, giữ khoảng cách, thả diều khi bị vây, lùi hồi máu/ăn an toàn, tự dùng khiên nếu sẵn có và nhặt thịt thối."
                   checked={botConfig.enable_mob_combat}
                   onChange={(val) => updateBotField('enable_mob_combat', val)}
                 />
@@ -736,6 +752,33 @@ export default function App() {
                   checked={botConfig.enable_respawn}
                   onChange={(val) => updateBotField('enable_respawn', val)}
                 />
+
+                <ToggleRow
+                  id="toggle-chat-commands"
+                  label="Nhận lệnh điều khiển từ chat Minecraft (!di, !den, !goto, !dao, !ve)"
+                  description="Cho phép gõ lệnh trực tiếp trong chat game. Bot chỉ thực thi lặng lẽ, không trả lời spam ra chat công cộng."
+                  checked={botConfig.enable_chat_commands}
+                  onChange={(val) => updateBotField('enable_chat_commands', val)}
+                >
+                  {botConfig.enable_chat_commands ? (
+                    <div className="rounded-lg bg-[#142019] p-3.5">
+                      <label
+                        htmlFor="command-owners"
+                        className="mb-1.5 block text-[12px] font-medium text-[#9cb0a5]"
+                      >
+                        Tên người chơi được phép ra lệnh qua chat (cách nhau bằng dấu phẩy; để trống = ai cũng dùng được)
+                      </label>
+                      <input
+                        id="command-owners"
+                        type="text"
+                        value={botConfig.command_owners}
+                        onChange={(e) => updateBotField('command_owners', e.target.value)}
+                        placeholder="TenCuaBan, BanCungChoi"
+                        className="min-h-[42px] w-full rounded-md border border-[#24372d] bg-[#0d1511] px-3 py-2 font-mono text-[13px] text-[#e8f1ec] placeholder-[#5b7166] focus:border-[#27d884]"
+                      />
+                    </div>
+                  ) : null}
+                </ToggleRow>
 
                 <ToggleRow
                   id="toggle-random-username"
