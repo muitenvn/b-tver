@@ -73,13 +73,27 @@ export function BotLogPanel({
   onRefresh,
   onClearLogs,
 }: BotLogPanelProps) {
-  const logEndRef = useRef<HTMLDivElement | null>(null);
+  const logContainerRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
+  const lastLogId = logs.length > 0 ? logs[logs.length - 1].id : null;
+
+  const handleLogScroll = () => {
+    const el = logContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom <= 36;
+  };
 
   useEffect(() => {
-    if (logEndRef.current) {
-      logEndRef.current.scrollIntoView({ block: 'nearest' });
+    if (logs.length === 0) {
+      shouldAutoScrollRef.current = true;
+      return;
     }
-  }, [logs.length]);
+    const el = logContainerRef.current;
+    if (el && shouldAutoScrollRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [lastLogId, logs.length]);
 
   return (
     <div className="space-y-6">
@@ -153,6 +167,8 @@ export function BotLogPanel({
           </div>
         ) : (
           <div
+            ref={logContainerRef}
+            onScroll={handleLogScroll}
             className="mt-4 max-h-[300px] overflow-y-auto rounded-lg border border-[#1e2e26] bg-[#070b09] p-3.5 font-mono text-[12px] leading-relaxed"
             role="log"
             aria-live="polite"
@@ -171,7 +187,6 @@ export function BotLogPanel({
                 {entry.message}
               </div>
             ))}
-            <div ref={logEndRef} />
           </div>
         )}
       </section>
