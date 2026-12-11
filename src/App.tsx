@@ -15,6 +15,7 @@ import {
 import type {
   BotConfig,
   BotLogEntry,
+  BotMapSnapshot,
   BotSessionRecord,
   BotStatusKind,
   FeedbackNotice,
@@ -33,9 +34,11 @@ import {
   saveBotConfig,
 } from './utils/storage';
 import { BotLogPanel } from './components/BotLogPanel';
+import { BotMap2D } from './components/BotMap2D';
 import { ToggleRow } from './components/ToggleRow';
 
-const POLL_INTERVAL_MS = 2000;
+const POLL_ACTIVE_MS = 1500;
+const POLL_IDLE_MS = 2500;
 const PLAY_MINUTE_PRESETS = ['30', '45', '60', '65'];
 const MC_VERSION_PRESETS = ['1.20.4', '1.20.1', '1.21.1', '1.19.4'];
 
@@ -47,6 +50,7 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
   const [logs, setLogs] = useState<BotLogEntry[]>([]);
   const [history, setHistory] = useState<BotSessionRecord[]>([]);
+  const [mapData, setMapData] = useState<BotMapSnapshot | null>(null);
 
   const [statusLoading, setStatusLoading] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -91,6 +95,7 @@ export default function App() {
       setActiveSessionId(data.active_session_id);
       setLogs(data.logs);
       setHistory(data.history);
+      setMapData(data.map ?? null);
       setStatusError(null);
       setLastSyncedAt(Date.now());
     } catch (err) {
@@ -105,11 +110,13 @@ export default function App() {
     }
   }, []);
 
+  const isRunningOrInit = statusKind === 'running' || statusKind === 'initializing';
+
   useEffect(() => {
     void refreshStatus(false);
     const intervalId = window.setInterval(() => {
       void refreshStatus(true);
-    }, POLL_INTERVAL_MS);
+    }, isRunningOrInit ? POLL_ACTIVE_MS : POLL_IDLE_MS);
 
     return () => {
       window.clearInterval(intervalId);
@@ -117,9 +124,7 @@ export default function App() {
         abortRef.current.abort();
       }
     };
-  }, [refreshStatus]);
-
-  const isRunningOrInit = statusKind === 'running' || statusKind === 'initializing';
+  }, [refreshStatus, isRunningOrInit]);
 
   const statusDescriptor = useMemo(() => {
     if (statusKind === 'running') {
@@ -292,6 +297,12 @@ export default function App() {
               className="whitespace-nowrap shrink-0 transition-colors hover:text-[#e8f1ec]"
             >
               Điều khiển
+            </a>
+            <a
+              href="#map2d"
+              className="whitespace-nowrap shrink-0 transition-colors hover:text-[#e8f1ec]"
+            >
+              Bản đồ 2D
             </a>
             <a
               href="#server"
@@ -473,6 +484,9 @@ export default function App() {
                 </div>
               ) : null}
             </section>
+
+            {/* Bản đồ 2D trực tiếp vị trí, hướng nhìn, địa hình và mục tiêu của Bot */}
+            <BotMap2D map={mapData} statusKind={statusKind} />
 
             {/* Lưu ý vận hành an toàn */}
             <section className="rounded-xl border border-[#1e2e26] bg-[#0d1511] p-5">

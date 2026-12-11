@@ -41,10 +41,55 @@ interface BotSessionRecord {
   exit_code: number | null;
 }
 
+interface BotMapEntity {
+  kind: 'zombie' | 'creeper' | 'player' | 'animal' | 'hostile';
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface BotMapGoal {
+  type: string;
+  label: string;
+  state: string;
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface BotMapTerrain {
+  cx: number;
+  cz: number;
+  radius: number;
+  cells: string;
+}
+
+interface BotMapSnapshot {
+  username: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  health: number;
+  food: number;
+  openSky: boolean;
+  inWater: boolean;
+  home: { x: number; y: number; z: number } | null;
+  goal: BotMapGoal | null;
+  path: Array<[number, number]>;
+  entities: BotMapEntity[];
+  terrain: BotMapTerrain | null;
+  trail: Array<[number, number]>;
+  updatedAt: number;
+}
+
 type RuntimeStatus = 'stopped' | 'initializing' | 'running';
 
 const MAX_LOGS = 250;
 const MAX_HISTORY = 10;
+const MAX_MAP_TRAIL = 75;
+const MAP_TELEMETRY_PREFIX = '__MAP2D__:';
 
 let activeChild: ChildProcessWithoutNullStreams | null = null;
 let runtimeStatus: RuntimeStatus = 'stopped';
@@ -58,6 +103,37 @@ let nextLogId = 1;
 let nextSessionId = 1;
 const logBuffer: BotLogEntry[] = [];
 const sessionHistory: BotSessionRecord[] = [];
+let latestMapSnapshot: BotMapSnapshot | null = null;
+const mapTrail: Array<[number, number]> = [];
+
+function resetMapTelemetry(): void {
+  latestMapSnapshot = null;
+  mapTrail.length = 0;
+}
+
+function ingestMapTelemetryLine(line: string): boolean {
+  if (!line.startsWith(MAP_TELEMETRY_PREFIX)) return false;
+  try {
+    const raw = JSON.parse(line.slice(MAP_TELEMETRY_PREFIX.length)) as Omit<BotMapSnapshot, 'trail'>;
+    if (typeof raw?.x !== 'number' || typeof raw?.z !== 'number') return true;
+
+    const lastPt = mapTrail[mapTrail.length - 1];
+    if (!lastPt || Math.hypot(raw.x - lastPt[0], raw.z - lastPt[1]) >= 0.7) {
+      mapTrail.push([raw.x, raw.z]);
+      if (mapTrail.length > MAX_MAP_TRAIL) {
+        mapTrail.splice(0, mapTrail.length - MAX_MAP_TRAIL);
+      }
+    }
+
+    latestMapSnapshot = {
+      ...raw,
+      trail: mapTrail.slice(),
+    };
+  } catch {
+    // ignore malformed telemetry frame
+  }
+  return true;
+}
 
 function pushLog(stream: 'stdout' | 'stderr' | 'system', message: string): void {
   const cleaned = message.replace(/\r/g, '').trimEnd();
@@ -199,6 +275,7 @@ async function createServer() {
       active_config: activeConfig,
       logs: logBuffer,
       history: sessionHistory,
+      map: latestMapSnapshot,
     });
   });
 
@@ -227,6 +304,7 @@ async function createServer() {
     const startedAt = new Date().toISOString();
 
     stopRequested = false;
+    resetMapTelemetry();
     runtimeStatus = 'initializing';
     currentStartedAt = startedAt;
     activeConfig = cfg;
@@ -278,10 +356,18 @@ async function createServer() {
       const lines = stdoutRemainder.split('\n');
       stdoutRemainder = lines.pop() ?? '';
       for (const line of lines) {
-        pushLog('stdout', line);
+        const cleanedLine = line.replace(/\r/g, '');
+        if (ingestMapTelemetryLine(cleanedLine)) {
+          if (runtimeStatus === 'initializing') {
+            runtimeStatus = 'running';
+            updateSessionRecord(sessionId, { status: 'running' });
+          }
+          continue;
+        }
+        pushLog('stdout', cleanedLine);
         if (
           runtimeStatus === 'initializing' &&
-          (line.includes('[BOT] Đã vào game') || line.includes('[CONNECT]'))
+          (cleanedLine.includes('[BOT] Đã vào game') || cleanedLine.includes('[CONNECT]'))
         ) {
           runtimeStatus = 'running';
           updateSessionRecord(sessionId, { status: 'running' });
@@ -304,7 +390,12 @@ async function createServer() {
     });
 
     child.on('close', (code) => {
-      if (stdoutRemainder) pushLog('stdout', stdoutRemainder);
+      if (stdoutRemainder) {
+        const cleanedRem = stdoutRemainder.replace(/\r/g, '');
+        if (!ingestMapTelemetryLine(cleanedRem)) {
+          pushLog('stdout', cleanedRem);
+        }
+      }
       if (stderrRemainder) pushLog('stderr', stderrRemainder);
 
       if (forceKillTimer) {
@@ -336,6 +427,7 @@ async function createServer() {
         currentStartedAt = null;
         activeSessionId = null;
         stopRequested = false;
+        resetMapTelemetry();
       }
     });
 

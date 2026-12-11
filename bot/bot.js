@@ -8,7 +8,7 @@ const {
   detectBridgeOpportunity,
   detectTwoBlockStepOpportunity,
 } = require('./blockPlacer');
-const { createGoalEngine } = require('./goalEngine');
+const { createGoalEngine, isPoiBlockName, FRIENDLY_ANIMALS } = require('./goalEngine');
 const {
   normalizeAngle,
   getBlockSafe,
@@ -459,6 +459,7 @@ function attachSmartBehaviors(bot) {
   let alive = false;
   let wanderInterval = null;
   let lookInterval = null;
+  let mapTelemetryInterval = null;
   let attackTimeout = null;
   let respawnTimeout = null;
   let jumpReleaseTimeout = null;
@@ -616,6 +617,10 @@ function attachSmartBehaviors(bot) {
     if (lookInterval) {
       clearInterval(lookInterval);
       lookInterval = null;
+    }
+    if (mapTelemetryInterval) {
+      clearInterval(mapTelemetryInterval);
+      mapTelemetryInterval = null;
     }
     if (attackTimeout) {
       clearTimeout(attackTimeout);
@@ -1505,6 +1510,193 @@ function attachSmartBehaviors(bot) {
     }, delayMs);
   }
 
+  // ---------------------------------------------------------------------------
+  // Phát dữ liệu bản đồ 2D siêu nhẹ (1 lần/giây) qua stdout để bảng web hiển thị vị trí bot
+  // ---------------------------------------------------------------------------
+  const MAP_ZOMBIE_NAMES = new Set(['zombie', 'husk', 'drowned', 'zombie_villager']);
+  const MAP_HOSTILE_NAMES = new Set([
+    'skeleton',
+    'spider',
+    'cave_spider',
+    'enderman',
+    'witch',
+    'pillager',
+    'slime',
+    'phantom',
+    'drowned',
+    'stray',
+    'blaze',
+  ]);
+  const MAP_GRID_RADIUS = 12;
+  let cachedGridStr = '';
+  let cachedGridX = null;
+  let cachedGridZ = null;
+  let cachedGridAt = 0;
+
+  function sampleTerrainGrid2D(pos, now) {
+    const cx = Math.floor(pos.x);
+    const cy = Math.floor(pos.y + 0.15);
+    const cz = Math.floor(pos.z);
+
+    if (
+      cachedGridStr &&
+      cachedGridX === cx &&
+      cachedGridZ === cz &&
+      now - cachedGridAt < 2500
+    ) {
+      return { cx: cachedGridX, cz: cachedGridZ, radius: MAP_GRID_RADIUS, cells: cachedGridStr };
+    }
+
+    const r = MAP_GRID_RADIUS;
+    const chars = [];
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const wx = cx + dx;
+        const wz = cz + dz;
+        const feet = getBlockSafe(bot, wx, cy, wz);
+        const head = getBlockSafe(bot, wx, cy + 1, wz);
+
+        if (isPoiBlockName(feet?.name) || isPoiBlockName(head?.name)) {
+          chars.push('p');
+          continue;
+        }
+
+        const col = probeColumn3D(bot, wx, cy, wz);
+        if (col.kind === 'hazard') {
+          chars.push('!');
+        } else if (col.kind === 'water') {
+          chars.push('~');
+        } else if (col.kind === 'deep_drop') {
+          chars.push('v');
+        } else if (col.kind === 'blocked') {
+          chars.push('^');
+        } else {
+          const openSky = isOpenToSky(bot, wx, col.nextY, wz, 14);
+          if (!openSky) {
+            chars.push('c');
+          } else if (col.kind === 'step_up') {
+            chars.push('+');
+          } else if (col.kind === 'step_down') {
+            chars.push('-');
+          } else {
+            chars.push('.');
+          }
+        }
+      }
+    }
+
+    cachedGridStr = chars.join('');
+    cachedGridX = cx;
+    cachedGridZ = cz;
+    cachedGridAt = now;
+    return { cx, cz, radius: r, cells: cachedGridStr };
+  }
+
+  function emitMapSnapshot2D() {
+    if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
+
+    try {
+      const pos = bot.entity.position;
+      const now = Date.now();
+      const round1 = (n) => Math.round(n * 10) / 10;
+
+      const feetBlk = getBlockSafe(bot, pos.x, pos.y, pos.z);
+      const headBlk = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
+      const inWater = Boolean(bot.entity.isInWater || isWaterBlock(feetBlk) || isWaterBlock(headBlk));
+      const openSky = isOpenToSky(bot, pos.x, Math.floor(pos.y + 0.15), pos.z, 20);
+
+      // Thực thể xung quanh trong bán kính 22 block (tối đa 24 thực thể để JSON gọn nhẹ)
+      const entities = [];
+      if (bot.entities) {
+        const ids = Object.keys(bot.entities);
+        for (let i = 0; i < ids.length; i++) {
+          const e = bot.entities[ids[i]];
+          if (!e || e === bot.entity || !e.position) continue;
+          const dx = e.position.x - pos.x;
+          const dz = e.position.z - pos.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 22) continue;
+
+          let kind = null;
+          if (e.type === 'player') {
+            kind = 'player';
+          } else if (e.name === 'creeper') {
+            kind = 'creeper';
+          } else if (MAP_ZOMBIE_NAMES.has(e.name)) {
+            kind = 'zombie';
+          } else if (FRIENDLY_ANIMALS.has(e.name)) {
+            kind = 'animal';
+          } else if (MAP_HOSTILE_NAMES.has(e.name)) {
+            kind = 'hostile';
+          }
+          if (!kind) continue;
+
+          entities.push({
+            kind,
+            name: e.type === 'player' ? (e.username || 'Player') : (e.name || 'mob'),
+            x: round1(e.position.x),
+            y: round1(e.position.y),
+            z: round1(e.position.z),
+            dist,
+          });
+        }
+      }
+      entities.sort((a, b) => a.dist - b.dist);
+      const compactEntities = entities.slice(0, 24).map(({ kind, name, x, y, z }) => ({
+        kind,
+        name,
+        x,
+        y,
+        z,
+      }));
+
+      const goalObj = goalEngine.getActiveGoal();
+      const goalPayload =
+        goalObj && goalObj.targetPos
+          ? {
+              type: goalObj.type,
+              label: goalObj.label,
+              state: goalObj.state,
+              x: round1(goalObj.targetPos.x),
+              y: round1(goalObj.targetPos.y),
+              z: round1(goalObj.targetPos.z),
+            }
+          : null;
+
+      const pathPayload = [];
+      if (activePath && pathIndex < activePath.length) {
+        const maxPts = Math.min(activePath.length, pathIndex + 14);
+        for (let i = pathIndex; i < maxPts; i++) {
+          pathPayload.push([round1(activePath[i].x), round1(activePath[i].z)]);
+        }
+      }
+
+      const snapshot = {
+        username: bot.username || '',
+        x: round1(pos.x),
+        y: round1(pos.y),
+        z: round1(pos.z),
+        yaw: Math.round(bot.entity.yaw * 100) / 100,
+        health: typeof bot.health === 'number' ? Math.round(bot.health * 10) / 10 : 20,
+        food: typeof bot.food === 'number' ? Math.round(bot.food * 10) / 10 : 20,
+        openSky,
+        inWater,
+        home: homePos
+          ? { x: round1(homePos.x), y: round1(homePos.y), z: round1(homePos.z) }
+          : null,
+        goal: goalPayload,
+        path: pathPayload,
+        entities: compactEntities,
+        terrain: sampleTerrainGrid2D(pos, now),
+        updatedAt: now,
+      };
+
+      process.stdout.write(`__MAP2D__:${JSON.stringify(snapshot)}\n`);
+    } catch {
+      // ignore telemetry formatting errors
+    }
+  }
+
   function startBehaviors() {
     stopAllBehaviors();
 
@@ -1520,6 +1712,9 @@ function attachSmartBehaviors(bot) {
     survivalController.resetOnSpawn();
     blockPlacer.reset();
     goalEngine.reset();
+    cachedGridStr = '';
+    cachedGridX = null;
+    cachedGridZ = null;
 
     if (CONFIG.enableWander || CONFIG.enableMobCombat) {
       phase = 'walk';
@@ -1531,6 +1726,10 @@ function attachSmartBehaviors(bot) {
     if (CONFIG.enableAttack) {
       scheduleNextAttack();
     }
+
+    // Phát bản đồ 2D định kỳ mỗi 1 giây để giao diện web theo dõi vị trí bot trực tiếp
+    emitMapSnapshot2D();
+    mapTelemetryInterval = setInterval(emitMapSnapshot2D, 1000);
   }
 
   bot.on('spawn', () => {

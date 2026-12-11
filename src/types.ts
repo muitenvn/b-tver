@@ -41,6 +41,49 @@ export interface BotSessionRecord {
 
 export type BotStatusKind = 'running' | 'initializing' | 'stopped';
 
+export interface BotMapEntity {
+  kind: 'zombie' | 'creeper' | 'player' | 'animal' | 'hostile';
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface BotMapGoal {
+  type: string;
+  label: string;
+  state: string;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface BotMapTerrain {
+  cx: number;
+  cz: number;
+  radius: number;
+  cells: string;
+}
+
+export interface BotMapSnapshot {
+  username: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  health: number;
+  food: number;
+  openSky: boolean;
+  inWater: boolean;
+  home: { x: number; y: number; z: number } | null;
+  goal: BotMapGoal | null;
+  path: Array<[number, number]>;
+  entities: BotMapEntity[];
+  terrain: BotMapTerrain | null;
+  trail: Array<[number, number]>;
+  updatedAt: number;
+}
+
 export interface BotStatusResponse {
   status: BotStatusKind;
   started_at: string | null;
@@ -48,6 +91,7 @@ export interface BotStatusResponse {
   active_config: BotConfig | null;
   logs: BotLogEntry[];
   history: BotSessionRecord[];
+  map: BotMapSnapshot | null;
 }
 
 export interface WorkflowRun {
