@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Compass, Minus, Plus } from 'lucide-react';
 import type { BotMapSnapshot, BotStatusKind } from '../types';
 
@@ -39,7 +39,7 @@ function getCardinalLabel(yaw: number): string {
   return 'Tây Bắc';
 }
 
-export function BotMap2D({ map, statusKind }: BotMap2DProps) {
+export const BotMap2D = memo(function BotMap2D({ map, statusKind }: BotMap2DProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [zoomIdx, setZoomIdx] = useState<number>(1);
   const [showHuntBox, setShowHuntBox] = useState<boolean>(true);
@@ -62,14 +62,16 @@ export function BotMap2D({ map, statusKind }: BotMap2DProps) {
   }, [map]);
 
   useEffect(() => {
+    if (!map) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    // Dùng backing store phần mềm ổn định (willReadFrequently + alpha:false) để tránh lỗi vỡ VRAM/tile GPU trên trình duyệt mobile (Opera/Android)
+    const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
     if (!ctx) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = canvas.clientWidth || 360;
-    const height = canvas.clientHeight || 320;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const width = canvas.clientWidth || 340;
+    const height = canvas.clientHeight || 300;
     const targetW = Math.round(width * dpr);
     const targetH = Math.round(height * dpr);
 
@@ -480,27 +482,38 @@ export function BotMap2D({ map, statusKind }: BotMap2DProps) {
         )}
       </div>
 
-      {/* Khung Canvas 2D */}
+      {/* Khung Canvas 2D — chỉ gắn canvas khi đã có tọa độ thật để tránh tạo lớp đồ họa trống trên trình duyệt di động */}
       <div className="relative mt-3 overflow-hidden rounded-lg border border-[#1e2e26] bg-[#070b09]">
-        <canvas
-          ref={canvasRef}
-          onMouseMove={handlePointerMove}
-          onMouseLeave={() => setHoverCoord(null)}
-          className="block h-[300px] w-full cursor-crosshair select-none"
-          aria-label="Bản đồ 2D hiển thị vị trí và hướng di chuyển của bot"
-        />
-
-        {hoverCoord ? (
-          <div className="pointer-events-none absolute bottom-2 left-2 rounded border border-[#24372d] bg-[#0d1511]/95 px-2 py-1 font-mono text-[11px] tabular-nums text-[#b9cbc1]">
-            Con trỏ: X {hoverCoord.x}, Z {hoverCoord.z}
-          </div>
-        ) : null}
-
         {map ? (
-          <div className="pointer-events-none absolute bottom-2 right-2 rounded border border-[#24372d] bg-[#0d1511]/95 px-2 py-1 font-mono text-[11px] tabular-nums text-[#9cb0a5]">
-            HP {map.health.toFixed(0)}/20 · No {map.food.toFixed(0)}/20
+          <>
+            <canvas
+              ref={canvasRef}
+              onMouseMove={handlePointerMove}
+              onMouseLeave={() => setHoverCoord(null)}
+              className="block h-[300px] w-full cursor-crosshair select-none"
+              aria-label="Bản đồ 2D hiển thị vị trí và hướng di chuyển của bot"
+            />
+
+            {hoverCoord ? (
+              <div className="pointer-events-none absolute bottom-2 left-2 rounded border border-[#24372d] bg-[#0d1511] px-2 py-1 font-mono text-[11px] tabular-nums text-[#b9cbc1]">
+                Con trỏ: X {hoverCoord.x}, Z {hoverCoord.z}
+              </div>
+            ) : null}
+
+            <div className="pointer-events-none absolute bottom-2 right-2 rounded border border-[#24372d] bg-[#0d1511] px-2 py-1 font-mono text-[11px] tabular-nums text-[#9cb0a5]">
+              HP {map.health.toFixed(0)}/20 · No {map.food.toFixed(0)}/20
+            </div>
+          </>
+        ) : (
+          <div className="flex h-[220px] flex-col items-center justify-center gap-2 px-4 text-center">
+            <Compass className="h-6 w-6 text-[#3a5447]" aria-hidden="true" />
+            <p className="max-w-[260px] text-[12px] leading-relaxed text-[#7c9487]">
+              {statusKind === 'initializing'
+                ? 'Bản đồ 2D sẽ tự hiện ngay khi bot vào được thế giới Minecraft.'
+                : 'Bấm BẬT BOT để kích hoạt bản đồ 2D trực tiếp.'}
+            </p>
           </div>
-        ) : null}
+        )}
       </div>
 
       {/* Mục tiêu hiện tại & đếm thực thể quanh bot */}
@@ -552,4 +565,4 @@ export function BotMap2D({ map, statusKind }: BotMap2DProps) {
       </div>
     </section>
   );
-}
+});

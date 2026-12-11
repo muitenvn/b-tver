@@ -3,7 +3,6 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
-  Loader2,
   RefreshCw,
   Square,
   Terminal,
@@ -51,7 +50,7 @@ function SessionStatusIcon({
 }) {
   switch (status) {
     case 'running':
-      return <Loader2 className={`${className} animate-spin`} aria-hidden="true" />;
+      return <CheckCircle2 className={className} aria-hidden="true" />;
     case 'initializing':
       return <Clock className={className} aria-hidden="true" />;
     case 'completed':
@@ -144,7 +143,7 @@ export function BotLogPanel({
               className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-3 py-2 text-[13px] font-medium text-[#e8f1ec] transition-colors hover:border-[#27d884]/60 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RefreshCw
-                className={`h-3.5 w-3.5 shrink-0 ${loading ? 'animate-spin' : ''}`}
+                className="h-3.5 w-3.5 shrink-0"
                 aria-hidden="true"
               />
               <span>Làm mới</span>

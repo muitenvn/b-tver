@@ -81,11 +81,13 @@ export default function App() {
   }, [botConfig]);
 
   useEffect(() => {
+    if (statusKind === 'stopped') return;
+    setNowMs(Date.now());
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [statusKind]);
 
   const refreshStatus = useCallback(async (silent = false) => {
     if (abortRef.current) {
@@ -295,9 +297,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#070b09] text-[#e8f1ec]">
-      {/* Top Bar: 3-zone contract */}
-      <header className="sticky top-0 z-30 border-b border-[#1e2e26] bg-[#070b09]/95">
+    <div className="min-h-screen overflow-x-hidden bg-[#070b09] text-[#e8f1ec]">
+      {/* Top Bar: nền đặc 100% không mờ alpha, chỉ sticky trên màn hình rộng để tránh lỗi vỡ tile trên trình duyệt di động */}
+      <header className="relative z-20 border-b border-[#1e2e26] bg-[#070b09] md:sticky md:top-0">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
           <a
             href="#control"
@@ -367,8 +369,8 @@ export default function App() {
                   <p className="text-[13px] font-medium text-[#9cb0a5]">Trạng thái Bot</p>
                   <div className="mt-1 flex items-center gap-2">
                     {statusKind === 'running' ? (
-                      <Loader2
-                        className="h-5 w-5 shrink-0 animate-spin text-[#27d884]"
+                      <CheckCircle2
+                        className="h-5 w-5 shrink-0 text-[#27d884]"
                         aria-hidden="true"
                       />
                     ) : statusKind === 'initializing' ? (
@@ -419,16 +421,16 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Hai nút thao tác chính: BẬT BOT và TẮT BOT */}
+              {/* Hai nút thao tác chính: BẬT BOT và TẮT BOT (dùng màu đặc khi vô hiệu hóa để tránh tạo lớp mờ alpha trên mobile GPU) */}
               <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <button
                   type="button"
                   onClick={handleStartBot}
                   disabled={startBusy || stopBusy || isRunningOrInit}
-                  className="inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#27d884] px-5 py-3 text-[15px] font-bold text-[#05140d] transition-colors duration-150 hover:bg-[#35e491] active:translate-y-[1px] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#27d884] px-5 py-3 text-[15px] font-bold text-[#05140d] transition-colors duration-150 hover:bg-[#35e491] disabled:cursor-not-allowed disabled:bg-[#16352a] disabled:text-[#6ea388]"
                 >
                   {startBusy ? (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+                    <Loader2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                   ) : (
                     <Play className="h-4 w-4 shrink-0 fill-current" aria-hidden="true" />
                   )}
@@ -439,14 +441,14 @@ export default function App() {
                   type="button"
                   onClick={handleStopBot}
                   disabled={stopBusy || startBusy || !isRunningOrInit}
-                  className={`inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-5 py-3 text-[15px] font-bold transition-colors duration-150 active:translate-y-[1px] disabled:cursor-not-allowed disabled:opacity-45 ${
+                  className={`inline-flex min-h-[50px] w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-5 py-3 text-[15px] font-bold transition-colors duration-150 disabled:cursor-not-allowed disabled:border-[#2a2222] disabled:bg-[#141111] disabled:text-[#7c5c5b] ${
                     confirmStop
                       ? 'border-[#f0706b] bg-[#f0706b] text-[#1a0707] hover:bg-[#f48580]'
-                      : 'border-[#f0706b]/50 bg-[#1f1212] text-[#f0706b] hover:border-[#f0706b] hover:bg-[#2b1515]'
+                      : 'border-[#5a2626] bg-[#1f1212] text-[#f0706b] hover:border-[#f0706b] hover:bg-[#2b1515]'
                   }`}
                 >
                   {stopBusy ? (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+                    <Loader2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                   ) : (
                     <Square className="h-4 w-4 shrink-0 fill-current" aria-hidden="true" />
                   )}
