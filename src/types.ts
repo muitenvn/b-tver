@@ -20,6 +20,8 @@ export interface BotConfig {
   enable_mob_combat: boolean;
   enable_chat_commands: boolean;
   command_owners: string;
+  enable_shipper: boolean;
+  enable_spawn_chest: boolean;
 }
 
 export interface BotLogEntry {
@@ -81,6 +83,41 @@ export interface BotActiveTask {
   startedAt: number;
 }
 
+export interface ShipperOrderState {
+  orderId: string;
+  sender: string;
+  recipient: string;
+  stage: string;
+  cargoSummary: string;
+  totalItems: number;
+  waitingOffline: boolean;
+  startedAt: number;
+  isHelperBot: boolean;
+}
+
+export interface QueuedShipperOrder {
+  orderId: string;
+  sender: string;
+  recipient: string;
+  queuedAt: number;
+}
+
+export interface BotShipperSummary {
+  enabled: boolean;
+  primaryOrder: ShipperOrderState | null;
+  helperRunning: boolean;
+  helperUsername: string | null;
+  helperOrder: ShipperOrderState | null;
+  queuedOrders: QueuedShipperOrder[];
+}
+
+export interface BotAreaSummary {
+  kind: string;
+  label: string;
+  dominantMaterial: string;
+  dwellScore: number;
+}
+
 export interface BotMapSnapshot {
   username: string;
   x: number;
@@ -91,9 +128,11 @@ export interface BotMapSnapshot {
   food: number;
   openSky: boolean;
   inWater: boolean;
+  area?: BotAreaSummary | null;
   home: { x: number; y: number; z: number } | null;
   goal: BotMapGoal | null;
   task?: BotActiveTask | null;
+  shipper?: ShipperOrderState | null;
   path: Array<[number, number]>;
   entities: BotMapEntity[];
   terrain: BotMapTerrain | null;
@@ -109,6 +148,7 @@ export interface BotStatusResponse {
   logs: BotLogEntry[];
   history: BotSessionRecord[];
   map: BotMapSnapshot | null;
+  shipper?: BotShipperSummary;
 }
 
 export interface WorkflowRun {

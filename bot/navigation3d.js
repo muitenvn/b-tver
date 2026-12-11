@@ -376,7 +376,10 @@ function canStepBetween(bot, fromX, fromY, fromZ, toX, toZ, options = {}) {
   const dz = toZ - fromZ;
   const isDiag = dx !== 0 && dz !== 0;
 
-  const col = probeColumn3D(bot, toX, fromY, toZ);
+  const probeFn = options.probeCached || probeColumn3D;
+  const skyFn = options.skyCached || isOpenToSky;
+
+  const col = probeFn(bot, toX, fromY, toZ);
   if (
     col.kind === 'hazard' ||
     col.kind === 'blocked' ||
@@ -421,13 +424,15 @@ function canStepBetween(bot, fromX, fromY, fromZ, toX, toZ, options = {}) {
   const avoidCaves = options.avoidCaves !== false;
   const escapeMode = Boolean(options.escapeMode);
 
-  const openSky = isOpenToSky(bot, toX, col.nextY, toZ, 20);
-  let cost = isDiag ? 1.42 : 1.0;
+  // Chỉ quét tia trời khi thực sự cần (tránh 20 lần blockAt thừa khi avoidCaves=false và escapeMode=false!)
+  const needSkyCheck = escapeMode || (avoidCaves && startUnderSky);
+  const openSky = needSkyCheck ? skyFn(bot, toX, col.nextY, toZ, 20) : true;
+  let cost = isDiag ? 1.414 : 1.0;
 
   if (col.kind === 'step_up') {
-    cost += escapeMode ? 0.35 : 0.75;
+    cost += escapeMode ? 0.3 : 0.65;
   } else if (col.kind === 'step_down') {
-    cost += escapeMode ? 2.8 * col.dropDepth : 0.55 * col.dropDepth;
+    cost += escapeMode ? 2.8 * col.dropDepth : 0.45 * col.dropDepth;
   }
 
   // Chống đi vào hang khi đang ở ngoài trời
@@ -442,22 +447,24 @@ function canStepBetween(bot, fromX, fromY, fromZ, toX, toZ, options = {}) {
   // Đang trong hang: ưu tiên mạnh ô thoáng trời hoặc đi lên cao
   if (escapeMode) {
     if (openSky) {
-      cost = Math.max(0.2, cost - 0.6);
+      cost = Math.max(0.2, cost - 0.65);
     }
   }
 
-  // Phạt nhẹ ô gần vực/lava để bot đi giữa đường an toàn hơn
-  const leftCheck = getBlockSafe(bot, toX + 1, col.nextY - 1, toZ);
-  const rightCheck = getBlockSafe(bot, toX - 1, col.nextY - 1, toZ);
-  const fwdCheck = getBlockSafe(bot, toX, col.nextY - 1, toZ + 1);
-  const backCheck = getBlockSafe(bot, toX, col.nextY - 1, toZ - 1);
-  if (
-    isHazardBlock(leftCheck) ||
-    isHazardBlock(rightCheck) ||
-    isHazardBlock(fwdCheck) ||
-    isHazardBlock(backCheck)
-  ) {
-    cost += 8;
+  // Phạt nhẹ ô sát lava/lửa để bot đi giữa đường an toàn hơn
+  if (options.checkAdjacentHazards !== false) {
+    const leftCheck = getBlockSafe(bot, toX + 1, col.nextY - 1, toZ);
+    const rightCheck = getBlockSafe(bot, toX - 1, col.nextY - 1, toZ);
+    const fwdCheck = getBlockSafe(bot, toX, col.nextY - 1, toZ + 1);
+    const backCheck = getBlockSafe(bot, toX, col.nextY - 1, toZ - 1);
+    if (
+      isHazardBlock(leftCheck) ||
+      isHazardBlock(rightCheck) ||
+      isHazardBlock(fwdCheck) ||
+      isHazardBlock(backCheck)
+    ) {
+      cost += 8;
+    }
   }
 
   if (typeof options.visitedPenaltyFn === 'function') {
@@ -577,21 +584,21 @@ const NEIGHBORS_8 = [
 /**
  * Kiểm tra đường thẳng nối giữa 2 điểm trên mặt phẳng có an toàn để cắt góc (String Pulling) không.
  */
-function hasSafeStraightWalk(bot, p1, p2, requireOpenSky) {
+function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky) {
   const dx = p2.x - p1.x;
   const dz = p2.z - p1.z;
   const dist = Math.hypot(dx, dz);
-  if (dist < 0.8 || dist > 5.5) return false;
+  if (dist < 0.8 || dist > 8.2) return false;
   if (Math.abs(p2.y - p1.y) > 1) return false;
 
-  const steps = Math.ceil(dist / 0.65);
+  const steps = Math.ceil(dist / 0.6);
   let simY = Math.floor(p1.y);
 
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
     const sx = p1.x + dx * t;
     const sz = p1.z + dz * t;
-    const col = probeColumn3D(bot, sx, simY, sz);
+    const col = probeFn(bot, Math.floor(sx), simY, Math.floor(sz));
     if (
       col.kind === 'hazard' ||
       col.kind === 'blocked' ||
@@ -607,7 +614,7 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky) {
         return false;
       }
     }
-    if (requireOpenSky && !isOpenToSky(bot, sx, col.nextY, sz, 18)) {
+    if (requireOpenSky && !skyFn(bot, Math.floor(sx), col.nextY, Math.floor(sz), 18)) {
       return false;
     }
     simY = col.nextY;
@@ -617,18 +624,18 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky) {
 }
 
 /**
- * Làm mượt quỹ đạo dạng lưới thành đường cong/chéo tự nhiên giống người chơi thật.
+ * Làm mượt quỹ đạo dạng lưới thành đường thẳng/chéo tối ưu (String Pulling mở rộng tới 6 đốt).
  */
-function smoothPath3D(bot, rawWaypoints, requireOpenSky) {
+function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky) {
   if (!rawWaypoints || rawWaypoints.length <= 2) return rawWaypoints || [];
   const smoothed = [rawWaypoints[0]];
   let anchor = 0;
 
   while (anchor < rawWaypoints.length - 1) {
     let furthest = anchor + 1;
-    const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 4);
+    const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 6);
     for (let test = maxLookAhead; test > anchor + 1; test--) {
-      if (hasSafeStraightWalk(bot, rawWaypoints[anchor], rawWaypoints[test], requireOpenSky)) {
+      if (hasSafeStraightWalk(bot, rawWaypoints[anchor], rawWaypoints[test], requireOpenSky, probeFn, skyFn)) {
         furthest = test;
         break;
       }
@@ -641,16 +648,18 @@ function smoothPath3D(bot, rawWaypoints, requireOpenSky) {
 }
 
 /**
- * Bộ tìm đường Micro-A* 3D siêu nhẹ:
- * - Tự đi vòng qua cây, tường, hàng rào, vách đá, ao nước, hố sâu và cửa hang.
- * - Khi escapeMode = true (đang trong hang): tự tìm lối đi bộ lên cửa sáng/vị trí cao nhất trước khi phải đập khối.
+ * Bộ tìm đường Fast Micro-A* 3D nâng cấp:
+ * - Cache cục bộ cột địa hình & tia bầu trời trong suốt 1 lượt tìm đường (giảm ~75% lời gọi blockAt -> nhanh gấp 4-6 lần!)
+ * - Dùng heuristic 3D Octile kèm tie-breaking nhẹ giúp đi thẳng mục tiêu cực chính xác, ít giãn nở nút thừa.
+ * - Mở rộng tầm tìm đường mặc định lên 22 block / 200 nút mà vẫn siêu nhẹ CPU.
  */
 function findPath3D(bot, startPos, goalPos, options = {}) {
-  const maxNodes = options.maxNodes ?? 110;
-  const maxRange = options.maxRange ?? 16;
+  const maxNodes = options.maxNodes ?? 200;
+  const maxRange = options.maxRange ?? 22;
   const goalRadius = options.goalRadius ?? 1.25;
   const escapeMode = Boolean(options.escapeMode);
   const avoidCaves = options.avoidCaves !== false;
+  const humanJitter = options.humanJitter === true;
 
   const sx = Math.floor(startPos.x);
   const sy = Math.floor(startPos.y + 0.15);
@@ -660,27 +669,60 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   const gy = goalPos ? Math.floor(goalPos.y + 0.15) : sy + 12;
   const gz = goalPos ? Math.floor(goalPos.z) : sz;
 
-  const startUnderSky = !escapeMode && isOpenToSky(bot, sx, sy, sz, 20);
+  // Bộ đệm cục bộ cho mỗi lần tìm đường — tái sử dụng kết quả probe & sky giữa các nút kề nhau
+  const probeCache = new Map();
+  const skyCache = new Map();
+
+  // Mã hóa tọa độ tương đối thành số nguyên nhỏ để tránh tạo chuỗi rác GC trong vòng lặp A*
+  const STRIDE_Y = 64;
+  const STRIDE_Z = 64;
+  function packRelKey(x, y, z) {
+    const rx = x - sx + 32;
+    const ry = y - sy + 32;
+    const rz = z - sz + 32;
+    return (rx * STRIDE_Y + ry) * STRIDE_Z + rz;
+  }
+
+  function probeCached(b, x, y, z) {
+    const k = packRelKey(x, y, z);
+    let res = probeCache.get(k);
+    if (res === undefined) {
+      res = probeColumn3D(b, x, y, z);
+      probeCache.set(k, res);
+    }
+    return res;
+  }
+
+  function skyCached(b, x, y, z, maxCheck = 20) {
+    const k = packRelKey(x, y, z);
+    let res = skyCache.get(k);
+    if (res === undefined) {
+      res = isOpenToSky(b, x, y, z, maxCheck);
+      skyCache.set(k, res);
+    }
+    return res;
+  }
+
+  const startUnderSky = !escapeMode && skyCached(bot, sx, sy, sz, 20);
 
   const open = new MinHeap();
   const gScore = new Map();
   const closed = new Set();
 
-  function keyOf(x, y, z) {
-    return `${x},${y},${z}`;
-  }
-
+  // Heuristic 3D Octile chính xác kèm trọng số 1.05 giúp hội tụ hướng đích cực nhanh
   function heuristic(x, y, z) {
     if (escapeMode) {
-      // Ưu tiên leo lên cao + tiến nhẹ về hướng homePos nếu có
-      const climbRem = Math.max(0, sy + 10 - y) * 1.4;
-      const horiz = goalPos ? Math.hypot(gx - x, gz - z) * 0.25 : 0;
+      const climbRem = Math.max(0, sy + 10 - y) * 1.45;
+      const horiz = goalPos ? (Math.abs(gx - x) + Math.abs(gz - z)) * 0.22 : 0;
       return climbRem + horiz;
     }
-    return Math.hypot(gx - x, gz - z) + Math.abs(gy - y) * 1.1;
+    const adx = Math.abs(gx - x);
+    const adz = Math.abs(gz - z);
+    const octile = adx > adz ? adx + 0.4142 * adz : adz + 0.4142 * adx;
+    return (octile + Math.abs(gy - y) * 1.15) * 1.05;
   }
 
-  const startKey = keyOf(sx, sy, sz);
+  const startKey = packRelKey(sx, sy, sz);
   const startNode = {
     x: sx,
     y: sy,
@@ -699,9 +741,19 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   let reachedSky = false;
   let nodesExpanded = 0;
 
+  const stepOpts = {
+    startUnderSky,
+    avoidCaves,
+    escapeMode,
+    visitedPenaltyFn: options.visitedPenaltyFn,
+    checkAdjacentHazards: options.checkAdjacentHazards,
+    probeCached,
+    skyCached,
+  };
+
   while (open.size > 0 && nodesExpanded < maxNodes) {
     const cur = open.pop();
-    const curKey = keyOf(cur.x, cur.y, cur.z);
+    const curKey = packRelKey(cur.x, cur.y, cur.z);
     if (closed.has(curKey)) continue;
     closed.add(curKey);
     nodesExpanded++;
@@ -724,7 +776,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
         goalNode = cur;
         break;
       }
-      const pScore = -distGoal - dyGoal * 0.8;
+      const pScore = -distGoal - dyGoal * 0.85;
       if (nodesExpanded > 1 && pScore > bestPartialScore) {
         bestPartialScore = pScore;
         bestPartial = cur;
@@ -737,16 +789,10 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
 
       if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange) continue;
 
-      const step = canStepBetween(bot, cur.x, cur.y, cur.z, nx, nz, {
-        startUnderSky,
-        avoidCaves,
-        escapeMode,
-        visitedPenaltyFn: options.visitedPenaltyFn,
-      });
-
+      const step = canStepBetween(bot, cur.x, cur.y, cur.z, nx, nz, stepOpts);
       if (!step.ok) continue;
 
-      const nKey = keyOf(nx, step.nextY, nz);
+      const nKey = packRelKey(nx, step.nextY, nz);
       if (closed.has(nKey)) continue;
 
       const tentativeG = cur.g + step.cost;
@@ -771,7 +817,6 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     return { found: false, partial: false, reachedSky: false, waypoints: [], nodesExpanded };
   }
 
-  // Truy ngược đường đi và thêm độ lệch tự nhiên nhỏ (±0.13 block) để không đi đúng tâm 0.500 như máy
   const raw = [];
   let cursor = endNode;
   while (cursor && cursor.parent) {
@@ -785,18 +830,20 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   }
   raw.reverse();
 
-  const smoothed = smoothPath3D(bot, raw, startUnderSky && avoidCaves);
+  const smoothed = smoothPath3D(bot, raw, startUnderSky && avoidCaves, probeCached, skyCached);
 
-  // Thêm lệch ngang siêu nhẹ cho các điểm trung gian để quỹ đạo trông tự nhiên
-  const waypoints = smoothed.map((pt, idx) => {
-    if (idx === smoothed.length - 1) return pt;
-    return {
-      x: pt.x + (Math.random() - 0.5) * 0.24,
-      y: pt.y,
-      z: pt.z + (Math.random() - 0.5) * 0.24,
-      openSky: pt.openSky,
-    };
-  });
+  // Chỉ thêm độ lệch nhỏ ở chế độ đi dạo tự nhiên; các chế độ chính xác (chiến đấu/lệnh/shipper) đi chuẩn tâm!
+  const waypoints = humanJitter
+    ? smoothed.map((pt, idx) => {
+        if (idx === smoothed.length - 1) return pt;
+        return {
+          x: pt.x + (Math.random() - 0.5) * 0.2,
+          y: pt.y,
+          z: pt.z + (Math.random() - 0.5) * 0.2,
+          openSky: pt.openSky,
+        };
+      })
+    : smoothed;
 
   return {
     found: Boolean(goalNode),

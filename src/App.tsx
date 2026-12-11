@@ -5,6 +5,7 @@ import {
   Clock,
   Dices,
   Loader2,
+  Package,
   Play,
   RotateCcw,
   Server,
@@ -17,6 +18,7 @@ import type {
   BotLogEntry,
   BotMapSnapshot,
   BotSessionRecord,
+  BotShipperSummary,
   BotStatusKind,
   FeedbackNotice,
 } from './types';
@@ -39,9 +41,14 @@ import { BotLogPanel } from './components/BotLogPanel';
 import { BotMap2D } from './components/BotMap2D';
 import { ToggleRow } from './components/ToggleRow';
 
-const POLL_ACTIVE_MS = 1500;
-const POLL_IDLE_MS = 2500;
-const PLAY_MINUTE_PRESETS = ['30', '45', '60', '65'];
+const POLL_ACTIVE_MS = 4500;
+const POLL_IDLE_MS = 5000;
+const PLAY_MINUTE_PRESETS: Array<{ value: string; label: string }> = [
+  { value: '60', label: '1h' },
+  { value: '360', label: '6h' },
+  { value: '1440', label: '24h' },
+  { value: '21600', label: '360h' },
+];
 const MC_VERSION_PRESETS = ['1.20.4', '1.20.1', '1.21.1', '1.19.4'];
 
 export default function App() {
@@ -53,6 +60,7 @@ export default function App() {
   const [logs, setLogs] = useState<BotLogEntry[]>([]);
   const [history, setHistory] = useState<BotSessionRecord[]>([]);
   const [mapData, setMapData] = useState<BotMapSnapshot | null>(null);
+  const [shipperSummary, setShipperSummary] = useState<BotShipperSummary | null>(null);
 
   const [statusLoading, setStatusLoading] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -98,6 +106,7 @@ export default function App() {
       setLogs(data.logs);
       setHistory(data.history);
       setMapData(data.map ?? null);
+      setShipperSummary(data.shipper ?? null);
       setStatusError(null);
       setLastSyncedAt(Date.now());
     } catch (err) {
@@ -172,8 +181,8 @@ export default function App() {
       return 'Cổng (Port) phải là số nguyên từ 1 đến 65535.';
     }
     const playMins = Number(botConfig.play_minutes);
-    if (!Number.isFinite(playMins) || playMins < 1 || playMins > 65) {
-      return 'Thời gian treo nên nằm trong khoảng 1 đến 65 phút.';
+    if (!Number.isFinite(playMins) || playMins < 1 || playMins > 21600) {
+      return 'Thời gian treo phải nằm trong khoảng 1 phút đến 21.600 phút (360 giờ).';
     }
     if (!botConfig.random_username) {
       const cleanedName = botConfig.custom_username.trim();
@@ -531,6 +540,83 @@ export default function App() {
               onSendCommand={handleSendCommand}
             />
 
+            {isRunningOrInit && shipperSummary?.enabled ? (
+              <section
+                className="rounded-xl border border-[#1e2e26] bg-[#0d1511] p-5"
+                aria-label="Trạng thái giao hàng Shipper"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e2e26] pb-3.5">
+                  <div className="flex items-center gap-2">
+                    <Package className="h-4 w-4 shrink-0 text-[#3fd8ee]" aria-hidden="true" />
+                    <h2 className="text-[15px] font-semibold text-[#e8f1ec]">
+                      Trạng thái Shipper giao hàng miễn phí
+                    </h2>
+                  </div>
+                  <span className="font-mono text-[12px] text-[#9cb0a5]">
+                    {shipperSummary.queuedOrders.length > 0
+                      ? `Hàng đợi: ${shipperSummary.queuedOrders.length} đơn`
+                      : 'Hàng đợi trống'}
+                  </span>
+                </div>
+
+                <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="rounded-lg border border-[#1e2e26] bg-[#142019] p-3">
+                    <p className="text-[12px] font-medium text-[#9cb0a5]">Bot chính</p>
+                    {shipperSummary.primaryOrder ? (
+                      <div className="mt-1 space-y-0.5 text-[13px] text-[#e8f1ec]">
+                        <p className="font-mono text-[#27d884]">
+                          #{shipperSummary.primaryOrder.orderId}: {shipperSummary.primaryOrder.sender} →{' '}
+                          {shipperSummary.primaryOrder.recipient}
+                        </p>
+                        <p className="text-[12px] text-[#9cb0a5]">
+                          Hàng: {shipperSummary.primaryOrder.cargoSummary}
+                          {shipperSummary.primaryOrder.waitingOffline ? ' · Đang giữ chờ quay lại' : ''}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="mt-1 text-[13px] text-[#7c9487]">
+                        Sẵn sàng nhận đơn <span className="font-mono text-[#e8f1ec]">!ship</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-[#1e2e26] bg-[#142019] p-3">
+                    <p className="text-[12px] font-medium text-[#9cb0a5]">
+                      Bot phụ #2 {shipperSummary.helperUsername ? `(${shipperSummary.helperUsername})` : ''}
+                    </p>
+                    {shipperSummary.helperRunning ? (
+                      shipperSummary.helperOrder ? (
+                        <div className="mt-1 space-y-0.5 text-[13px] text-[#e8f1ec]">
+                          <p className="font-mono text-[#3fd8ee]">
+                            #{shipperSummary.helperOrder.orderId}: {shipperSummary.helperOrder.sender} →{' '}
+                            {shipperSummary.helperOrder.recipient}
+                          </p>
+                          <p className="text-[12px] text-[#9cb0a5]">
+                            Hàng: {shipperSummary.helperOrder.cargoSummary}
+                            {shipperSummary.helperOrder.waitingOffline ? ' · Đang giữ chờ quay lại' : ''}
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="mt-1 text-[13px] text-[#e3b341]">
+                          Đang vào máy chủ / chờ đơn phụ (tự thoát sau 60s rảnh)
+                        </p>
+                      )
+                    ) : (
+                      <p className="mt-1 text-[13px] text-[#7c9487]">
+                        Đang nghỉ · Tự cử đi khi có đơn chồng đơn
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <p className="mt-3 text-[12px] leading-relaxed text-[#7c9487]">
+                  Mọi người chơi gõ <span className="font-mono text-[#e8f1ec]">!ship &lt;tên_người_nhận&gt;</span>,
+                  thả đồ cho bot rồi gõ <span className="font-mono text-[#e8f1ec]">!xacnhan</span> để giao miễn phí
+                  hoặc <span className="font-mono text-[#e8f1ec]">!thuhoi</span> để nhận lại đúng số đồ vừa đưa.
+                </p>
+              </section>
+            ) : null}
+
             {/* Thông số máy chủ & phiên chơi */}
             <section
               id="server"
@@ -628,36 +714,43 @@ export default function App() {
                 </div>
 
                 <div className="sm:col-span-6">
-                  <label
-                    htmlFor="play-minutes"
-                    className="mb-1.5 block text-[13px] font-medium text-[#b9cbc1]"
-                  >
-                    Thời gian treo (phút)
-                  </label>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="play-minutes"
+                      className="block text-[13px] font-medium text-[#b9cbc1]"
+                    >
+                      Thời gian treo (phút · tối đa 360h)
+                    </label>
+                    {Number(botConfig.play_minutes) >= 60 ? (
+                      <span className="font-mono text-[12px] tabular-nums text-[#27d884]">
+                        ≈ {(Number(botConfig.play_minutes) / 60).toFixed(Number(botConfig.play_minutes) % 60 === 0 ? 0 : 1)}h
+                      </span>
+                    ) : null}
+                  </div>
                   <input
                     id="play-minutes"
                     type="number"
                     min={1}
-                    max={65}
+                    max={21600}
                     value={botConfig.play_minutes}
                     onChange={(e) => updateBotField('play_minutes', e.target.value)}
                     className="min-h-[44px] w-full rounded-lg border border-[#24372d] bg-[#142019] px-3.5 py-2.5 font-mono tabular-nums text-[14px] text-[#e8f1ec] transition-colors focus:border-[#27d884]"
                   />
                   <div className="mt-2 flex flex-wrap gap-1.5">
-                    {PLAY_MINUTE_PRESETS.map((mins) => {
-                      const active = botConfig.play_minutes.trim() === mins;
+                    {PLAY_MINUTE_PRESETS.map((preset) => {
+                      const active = botConfig.play_minutes.trim() === preset.value;
                       return (
                         <button
-                          key={mins}
+                          key={preset.value}
                           type="button"
-                          onClick={() => updateBotField('play_minutes', mins)}
+                          onClick={() => updateBotField('play_minutes', preset.value)}
                           className={`min-h-[34px] cursor-pointer rounded-md border px-2.5 font-mono text-[12px] tabular-nums transition-colors ${
                             active
                               ? 'border-[#27d884] bg-[#16352a] text-[#27d884]'
                               : 'border-[#24372d] bg-[#142019] text-[#9cb0a5] hover:text-[#e8f1ec]'
                           }`}
                         >
-                          {mins}p
+                          {preset.label}
                         </button>
                       );
                     })}
@@ -756,7 +849,7 @@ export default function App() {
                 <ToggleRow
                   id="toggle-chat-commands"
                   label="Nhận lệnh điều khiển từ chat Minecraft (!di, !den, !goto, !dao, !ve)"
-                  description="Cho phép gõ lệnh trực tiếp trong chat game. Bot chỉ thực thi lặng lẽ, không trả lời spam ra chat công cộng."
+                  description="Nên điền tên 2 tài khoản chính bên dưới để khóa quyền điều khiển riêng cho bạn; chế độ giao hàng công khai vẫn mở tách biệt cho mọi người chơi."
                   checked={botConfig.enable_chat_commands}
                   onChange={(val) => updateBotField('enable_chat_commands', val)}
                 >
@@ -766,19 +859,35 @@ export default function App() {
                         htmlFor="command-owners"
                         className="mb-1.5 block text-[12px] font-medium text-[#9cb0a5]"
                       >
-                        Tên người chơi được phép ra lệnh qua chat (cách nhau bằng dấu phẩy; để trống = ai cũng dùng được)
+                        Tên các tài khoản chính được phép ra lệnh điều khiển (cách nhau bằng dấu phẩy)
                       </label>
                       <input
                         id="command-owners"
                         type="text"
                         value={botConfig.command_owners}
                         onChange={(e) => updateBotField('command_owners', e.target.value)}
-                        placeholder="TenCuaBan, BanCungChoi"
+                        placeholder="TaiKhoanChinh1, TaiKhoanChinh2"
                         className="min-h-[42px] w-full rounded-md border border-[#24372d] bg-[#0d1511] px-3 py-2 font-mono text-[13px] text-[#e8f1ec] placeholder-[#5b7166] focus:border-[#27d884]"
                       />
                     </div>
                   ) : null}
                 </ToggleRow>
+
+                <ToggleRow
+                  id="toggle-shipper"
+                  label="Chế độ Shipper giao hàng miễn phí (công khai + tự cử bot thứ 2)"
+                  description="Mở cho mọi người chơi dùng !ship <tên_người_nhận>, !xacnhan, !thuhoi. Ghi sổ chính xác phần đồ người gửi vừa thả (thu hồi trả đúng số đó, không đụng đồ gốc của bot); tự cử thêm 1 bot phụ khi nhiều đơn rồi tự thoát sau 60 giây rảnh."
+                  checked={botConfig.enable_shipper}
+                  onChange={(val) => updateBotField('enable_shipper', val)}
+                />
+
+                <ToggleRow
+                  id="toggle-spawn-chest"
+                  label="Tự lấy thức ăn từ rương khởi đầu tại spawn"
+                  description="Khi túi còn ít thức ăn, bot tự kiểm tra rương/thùng quanh điểm spawn (bán kính 16 block) lấy tối đa 16 món để ăn duy trì và hạn chế đánh quái không cần thiết. Nếu chưa đặt rương hoặc rương hết đồ sẽ tự quay về săn Zombie lấy thịt thối."
+                  checked={botConfig.enable_spawn_chest}
+                  onChange={(val) => updateBotField('enable_spawn_chest', val)}
+                />
 
                 <ToggleRow
                   id="toggle-random-username"

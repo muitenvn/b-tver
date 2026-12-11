@@ -25,6 +25,8 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
   enable_mob_combat: true,
   enable_chat_commands: true,
   command_owners: '',
+  enable_shipper: true,
+  enable_spawn_chest: true,
 };
 
 export function loadGitHubConfig(): GitHubConfig {
@@ -114,6 +116,14 @@ export function loadBotConfig(): BotConfig {
         typeof parsed.command_owners === 'string'
           ? parsed.command_owners
           : DEFAULT_BOT_CONFIG.command_owners,
+      enable_shipper:
+        typeof parsed.enable_shipper === 'boolean'
+          ? parsed.enable_shipper
+          : DEFAULT_BOT_CONFIG.enable_shipper,
+      enable_spawn_chest:
+        typeof parsed.enable_spawn_chest === 'boolean'
+          ? parsed.enable_spawn_chest
+          : DEFAULT_BOT_CONFIG.enable_spawn_chest,
     };
   } catch {
     return { ...DEFAULT_BOT_CONFIG };

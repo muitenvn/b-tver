@@ -618,8 +618,8 @@ function createCommandEngine(bot, deps) {
       parsed.targetPlayer = targetName;
     }
 
-    // Độ trễ phản xạ người thật trước khi quay đầu thực thi lệnh mới (350 - 850ms)
-    reactionDelayUntil = now + Math.floor(350 + Math.random() * 500);
+    // Độ trễ phản xạ siêu gọn trước khi quay đầu thực thi lệnh mới (80 - 180ms)
+    reactionDelayUntil = now + Math.floor(80 + Math.random() * 100);
     clearCmdPath();
     unreachableBlocks.clear();
 
@@ -940,10 +940,10 @@ function createCommandEngine(bot, deps) {
       }
     }
 
-    // Lập kế hoạch chặng mới tối đa 14 block hướng về đích
-    if (now - lastPathPlanAt >= 750) {
+    // Lập kế hoạch chặng mới tối đa 18 block hướng về đích bằng A* có cache nhanh
+    if (now - lastPathPlanAt >= 450) {
       lastPathPlanAt = now;
-      const hopDist = Math.min(distXZ, 14);
+      const hopDist = Math.min(distXZ, 18);
       const ratio = hopDist / Math.max(0.001, distXZ);
       const subTarget = {
         x: pos.x + dx * ratio,
@@ -953,8 +953,8 @@ function createCommandEngine(bot, deps) {
 
       const plan = findPath3D(bot, pos, subTarget, {
         avoidCaves: false,
-        maxNodes: 140,
-        maxRange: 17,
+        maxNodes: 200,
+        maxRange: 22,
         goalRadius: Math.min(stopRadius, 1.5),
       });
 

@@ -112,7 +112,7 @@ export function BotLogPanel({
               </h2>
             </div>
             <p className="mt-1 text-[13px] text-[#9cb0a5]">
-              Cập nhật mỗi 2 giây
+              Cập nhật mỗi 5 giây (tiết kiệm CPU)
               {lastSyncedAt ? (
                 <>
                   <span className="mx-1.5 text-[#5b7166]" aria-hidden="true">

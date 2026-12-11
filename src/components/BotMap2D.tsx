@@ -456,8 +456,18 @@ export function BotMap2D({ map, statusKind }: BotMap2DProps) {
               <span className="text-[#5b7166]" aria-hidden="true">
                 ·
               </span>
-              <span className={map.inWater ? 'text-[#3fd8ee]' : map.openSky ? 'text-[#27d884]' : 'text-[#e3b341]'}>
-                {map.inWater ? 'Dưới nước' : map.openSky ? 'Ngoài trời' : 'Trong hang'}
+              <span
+                className={
+                  map.area?.kind === 'pit_trap'
+                    ? 'text-[#f0706b]'
+                    : map.inWater
+                      ? 'text-[#3fd8ee]'
+                      : map.openSky
+                        ? 'text-[#27d884]'
+                        : 'text-[#e3b341]'
+                }
+              >
+                {map.area?.label || (map.inWater ? 'Dưới nước' : map.openSky ? 'Ngoài trời' : 'Trong hang')}
               </span>
             </div>
           </>

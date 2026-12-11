@@ -11,14 +11,19 @@ const {
   isOpenToSky,
   isCaveMouthTrap,
   probeColumn3D,
+  isDirectionSafeStep,
 } = require('./navigation3d');
 
 // =============================================================================
-// Bộ lập lịch di chuyển có mục đích (Goal Director) — chống đi lang thang vô định
+// Bộ lập lịch di chuyển có mục đích (Goal Director) & Tương tác xã hội siêu hiếm
 // 3 nhóm mục tiêu tự nhiên:
-//   1. vantage        : Lên điểm cao thoáng trời để quan sát xung quanh
+//   1. vantage        : Lên điểm cao / vùng mới ít ghé để tránh lặp lại 1 chỗ quá nhiều
 //   2. poi            : Ghé thăm khu vực gần đuốc, nhà, bàn chế tạo, lò, rương
-//   3. observe_entity : Tiến lại khoảng cách lịch sự quan sát người chơi / động vật
+//   3. observe_entity :
+//      - Động vật thân thiện: ghé xem nhẹ nhàng
+//      - Người chơi (XÁC SUẤT CỰC THẤP ~7% + hồi chiêu 5–8 phút):
+//        Đi tới khoảng cách lịch sự 4.5–6.2 block (KHÔNG nhào vô) -> đứng nhìn & chào nhẹ ->
+//        đi lượn 1 vòng nhỏ xung quanh -> chủ động chạy sang khu vực khác!
 // =============================================================================
 
 const POI_KEYWORDS = [
@@ -59,6 +64,28 @@ const FRIENDLY_ANIMALS = new Set([
   'camel',
 ]);
 
+// Câu chat cực ngắn, tự nhiên như người chơi thật (chỉ gửi rất hiếm, tuyệt đối không spam)
+const VISIT_GREETING_LINES = [
+  'hi',
+  'chao nha',
+  'hello',
+  'dang lam gi the',
+  'choi vui nha',
+];
+
+const DIRECT_REPLY_GREETING_LINES = [
+  'hi',
+  'chao ban',
+  'hello nha',
+  'o day ne',
+];
+
+const DIRECT_REPLY_QUESTION_LINES = [
+  'dang di dao thoi',
+  'kham pha map chut',
+  'di loanh quanh choi',
+];
+
 function randomBetween(min, max) {
   return min + Math.random() * (max - min);
 }
@@ -76,7 +103,7 @@ function isPoiBlockName(name) {
 }
 
 /**
- * Tìm một ô đứng an toàn thoáng trời quanh một điểm mốc (cách 2..4 block).
+ * Tìm một ô đứng an toàn thoáng trời quanh một điểm mốc.
  */
 function findSafeStandSpotNear(bot, anchorX, anchorY, anchorZ, minDist = 2, maxDist = 4) {
   let best = null;
@@ -103,7 +130,8 @@ function findSafeStandSpotNear(bot, anchorX, anchorY, anchorZ, minDist = 2, maxD
           isOpenToSky(bot, tx, y, tz, 18) &&
           !isCaveMouthTrap(bot, tx, y, tz)
         ) {
-          const score = 20 - Math.abs(dist - 2.8) * 3 - Math.abs(dy) * 2;
+          const mid = (minDist + maxDist) * 0.5;
+          const score = 20 - Math.abs(dist - mid) * 3 - Math.abs(dy) * 2;
           if (!best || score > best.score) {
             best = { x: tx + 0.5, y, z: tz + 0.5, score };
           }
@@ -116,12 +144,18 @@ function findSafeStandSpotNear(bot, anchorX, anchorY, anchorZ, minDist = 2, maxD
 }
 
 function createGoalEngine(bot, deps) {
-  const { log, countRecentVisits, setLookTarget } = deps;
+  const { log, countRecentVisits, getZonePenalty, shouldMigrateAway, setLookTarget } = deps;
 
   let activeGoal = null;
   let lastGoalType = '';
-  // Bộ nhớ cooldown mục tiêu (tối đa 40 mục, <2KB RAM) tránh ghé lại 1 chỗ liên tục
+  let nextPlayerVisitAllowedAt = Date.now() + randomInt(90000, 180000); // Đợi 1.5-3 phút sau spawn mới có cơ hội ghé người chơi
+  let nextCasualChatAllowedAt = Date.now() + randomInt(60000, 120000);
+  let preferFarDepart = false;
+  let lastDepartFromPos = null;
+
   const recentGoalCooldowns = new Map();
+  const chatReplyCooldownByPlayer = new Map();
+  const pendingChatTimers = new Set();
 
   function pruneCooldowns(now) {
     if (recentGoalCooldowns.size <= 40) return;
@@ -145,16 +179,81 @@ function createGoalEngine(bot, deps) {
     pruneCooldowns(now);
   }
 
+  function scheduleSafeCasualChat(text, delayMs) {
+    if (!text) return;
+    const t = setTimeout(() => {
+      pendingChatTimers.delete(t);
+      try {
+        if (bot && typeof bot.chat === 'function' && bot.entity) {
+          bot.chat(text);
+          if (typeof log === 'function') {
+            log('CHAT', `Gửi lời chào tự nhiên: "${text}"`);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }, delayMs);
+    pendingChatTimers.add(t);
+  }
+
+  /**
+   * Trả lời nhẹ nhàng nếu có người chơi đứng gần (< 7 block) chào hoặc nhắc đúng tên bot.
+   * Giới hạn nghiêm ngặt 45s/người & 25s toàn cục, chỉ dùng mẫu câu cố định an toàn.
+   */
+  function handleCasualChatReply(username, message) {
+    if (!username || username === bot.username || !message) return false;
+    const trimmed = String(message).trim();
+    if (!trimmed || trimmed.startsWith('!') || trimmed.startsWith('/') || trimmed.length > 90) {
+      return false;
+    }
+
+    const now = Date.now();
+    if (now < nextCasualChatAllowedAt) return false;
+    const lowerUser = username.toLowerCase();
+    const prevReply = chatReplyCooldownByPlayer.get(lowerUser) || 0;
+    if (now - prevReply < 45000) return false;
+
+    const lowerMsg = trimmed.toLowerCase();
+    const botNameLower = String(bot.username || '').toLowerCase();
+    const mentionsBot = botNameLower.length >= 3 && lowerMsg.includes(botNameLower);
+
+    // Kiểm tra xem người chơi có đang đứng gần bot (< 7.5 block) không
+    let isNearby = false;
+    const playerEnt = bot.players?.[username]?.entity;
+    if (playerEnt?.position && bot.entity?.position) {
+      isNearby = playerEnt.position.distanceTo(bot.entity.position) <= 7.5;
+    }
+
+    if (!mentionsBot && !isNearby) return false;
+
+    const isGreeting = /\b(hi|hello|helo|chao|alo|yo|hey)\b/i.test(lowerMsg);
+    const isQuestion = /\b(lam gi|o dau|di dau|bot|ai vay|sao vay)\b/i.test(lowerMsg) || lowerMsg.includes('?');
+    if (!isGreeting && !isQuestion && !mentionsBot) return false;
+
+    const pool = isQuestion ? DIRECT_REPLY_QUESTION_LINES : DIRECT_REPLY_GREETING_LINES;
+    const reply = pool[randomInt(0, pool.length - 1)];
+
+    chatReplyCooldownByPlayer.set(lowerUser, now);
+    nextCasualChatAllowedAt = now + randomInt(28000, 55000);
+    // Độ trễ gõ phím tự nhiên 1.4 - 2.6 giây
+    scheduleSafeCasualChat(reply, randomInt(1400, 2600));
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
-  // 1. Tìm điểm cao thoáng trời (Vantage Point) để lên quan sát xung quanh
+  // 1. Tìm điểm cao / vùng mới ít lặp (tự đi xa hơn khi cần rời khu vực cũ hoặc vừa chào người chơi xong)
   // ---------------------------------------------------------------------------
   function findVantageGoal(pos, homePos, orbitSign, now) {
     const baseY = Math.floor(pos.y + 0.15);
+    const migrating = preferFarDepart || Boolean(shouldMigrateAway?.(pos.x, pos.z, now));
+    const minDist = migrating ? 12 : 8;
+    const maxDist = migrating ? 21 : 16;
     let best = null;
 
-    for (let i = 0; i < 16; i++) {
-      const angle = (i * Math.PI * 2) / 16 + randomBetween(-0.2, 0.2);
-      const dist = randomBetween(8, 15);
+    for (let i = 0; i < 18; i++) {
+      const angle = (i * Math.PI * 2) / 18 + randomBetween(-0.18, 0.18);
+      const dist = randomBetween(minDist, maxDist);
       const tx = Math.floor(pos.x - Math.sin(angle) * dist);
       const tz = Math.floor(pos.z - Math.cos(angle) * dist);
 
@@ -162,7 +261,7 @@ function createGoalEngine(bot, deps) {
       if (isGoalOnCooldown(zoneKey, now)) continue;
 
       let surfaceY = null;
-      for (let dy = 5; dy >= -2; dy--) {
+      for (let dy = 5; dy >= -3; dy--) {
         const y = baseY + dy;
         const below = getBlockSafe(bot, tx, y - 1, tz);
         const feet = getBlockSafe(bot, tx, y, tz);
@@ -184,7 +283,6 @@ function createGoalEngine(bot, deps) {
       if (!isOpenToSky(bot, tx, surfaceY, tz, 20)) continue;
       if (isCaveMouthTrap(bot, tx, surfaceY, tz)) continue;
 
-      // Đảm bảo không sát vực sâu hoặc lava và đo độ thoáng tầm nhìn xung quanh
       let safe = true;
       let openHorizon = 0;
       const dirs = [
@@ -204,25 +302,34 @@ function createGoalEngine(bot, deps) {
       }
       if (!safe) continue;
 
-      // Ưu tiên điểm cao hơn mặt bằng hiện tại (+1..+4 block) và tầm nhìn thoáng cả 4 hướng
       const elevGain = Math.min(4, surfaceY - baseY);
-      let score = 26 + elevGain * 7.5 + openHorizon * 4.5;
+      let score = 26 + elevGain * 7 + openHorizon * 4.2;
 
       const visits = typeof countRecentVisits === 'function' ? countRecentVisits(tx, tz) : 0;
       score -= visits * 14;
 
+      // Hạn chế mềm ở lại 1 khu vực quá nhiều lần (từ areaSensor)
+      const zonePen = typeof getZonePenalty === 'function' ? getZonePenalty(tx, tz, now) : 0;
+      score -= zonePen * 3.8;
+
+      // Nếu vừa ghé chào người chơi -> ưu tiên chạy ra chỗ khác xa vị trí người chơi đó
+      if (preferFarDepart && lastDepartFromPos) {
+        const distFromPrev = Math.hypot(tx - lastDepartFromPos.x, tz - lastDepartFromPos.z);
+        score += Math.min(22, distFromPrev * 1.2);
+      }
+
       if (homePos) {
         const curHome = Math.hypot(homePos.x - pos.x, homePos.z - pos.z);
         const nextHome = Math.hypot(homePos.x - tx, homePos.z - tz);
-        if (curHome > 24) {
-          score += (curHome - nextHome) * 4.5;
-        } else if (nextHome > 28) {
-          score -= (nextHome - 25) * 4.5;
+        if (curHome > 34) {
+          score += (curHome - nextHome) * 4.0;
+        } else if (nextHome > 38) {
+          score -= (nextHome - 34) * 3.5;
         } else if (curHome > 5) {
           const angleToHome = Math.atan2(-(homePos.x - pos.x), -(homePos.z - pos.z));
           const tangentYaw = normalizeAngle(angleToHome + orbitSign * (Math.PI / 2));
           const candYaw = Math.atan2(-(tx - pos.x), -(tz - pos.z));
-          score += (Math.PI - Math.abs(normalizeAngle(candYaw - tangentYaw))) * 3.5;
+          score += (Math.PI - Math.abs(normalizeAngle(candYaw - tangentYaw))) * 3.0;
         }
       }
 
@@ -232,7 +339,11 @@ function createGoalEngine(bot, deps) {
         best = {
           type: 'vantage',
           key: zoneKey,
-          label: elevGain >= 1 ? `điểm cao thoáng (Y=${surfaceY})` : `bãi quan sát thoáng (Y=${surfaceY})`,
+          label: migrating
+            ? `khu vực mới thoáng (Y=${surfaceY})`
+            : elevGain >= 1
+              ? `điểm cao thoáng (Y=${surfaceY})`
+              : `bãi quan sát thoáng (Y=${surfaceY})`,
           targetPos: { x: tx + 0.5, y: surfaceY, z: tz + 0.5 },
           focusPos: null,
           entityId: null,
@@ -254,7 +365,7 @@ function createGoalEngine(bot, deps) {
     try {
       matches = bot.findBlocks({
         matching: (blk) => Boolean(blk && isPoiBlockName(blk.name)),
-        maxDistance: 15,
+        maxDistance: 16,
         count: 10,
       });
     } catch {
@@ -268,11 +379,10 @@ function createGoalEngine(bot, deps) {
       const m = matches[i];
       if (Math.abs(m.y - pos.y) > 4) continue;
       const dist = Math.hypot(m.x - pos.x, m.z - pos.z);
-      if (dist < 3.5 || dist > 15) continue;
+      if (dist < 4.0 || dist > 16) continue;
 
       const poiKey = `poi:${Math.floor(m.x / 3)},${Math.floor(m.z / 3)}`;
       if (isGoalOnCooldown(poiKey, now)) continue;
-
       if (!isOpenToSky(bot, m.x, m.y, m.z, 18)) continue;
 
       const standSpot = findSafeStandSpotNear(bot, m.x, m.y, m.z, 2, 4);
@@ -280,7 +390,8 @@ function createGoalEngine(bot, deps) {
 
       const blk = getBlockSafe(bot, m.x, m.y, m.z);
       const blkName = blk?.name || 'điểm mốc';
-      const score = 38 - dist * 0.8 + randomBetween(-3, 3);
+      const zonePen = typeof getZonePenalty === 'function' ? getZonePenalty(m.x, m.z, now) : 0;
+      const score = 36 - dist * 0.8 - zonePen * 3.0 + randomBetween(-3, 3);
 
       if (!best || score > best.score) {
         best = {
@@ -299,46 +410,88 @@ function createGoalEngine(bot, deps) {
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Tìm người chơi hoặc động vật thân thiện gần đó để lại quan sát lịch sự
+  // 3. Quan sát động vật thân thiện HOẶC ghé thăm người chơi với XÁC SUẤT CỰC THẤP (~7%)
   // ---------------------------------------------------------------------------
-  function findObserveEntityGoal(pos, now) {
+  function findRarePlayerVisitGoal(pos, now) {
+    if (!bot.entities || now < nextPlayerVisitAllowedAt || preferFarDepart) return null;
+    // Xác suất cực thấp (~7%) để bot tuyệt đối không đi tìm/bám người chơi liên tục
+    if (Math.random() > 0.07) return null;
+
+    let best = null;
+    for (const id of Object.keys(bot.entities)) {
+      const e = bot.entities[id];
+      if (!e || e === bot.entity || e.type !== 'player' || !e.position) continue;
+
+      const dist = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
+      const dy = Math.abs(e.position.y - pos.y);
+      if (dist < 5.0 || dist > 20 || dy > 4) continue;
+
+      const entKey = `player_visit:${e.username || e.id}`;
+      if (isGoalOnCooldown(entKey, now)) continue;
+      if (!isOpenToSky(bot, e.position.x, Math.floor(e.position.y + 0.15), e.position.z, 18)) {
+        continue;
+      }
+
+      // Đứng cách lịch sự 4.5..6.2 block — KHÔNG BAO GIỜ nhào sát vào mặt người chơi!
+      const standSpot = findSafeStandSpotNear(bot, e.position.x, e.position.y, e.position.z, 4.5, 6.2);
+      if (!standSpot) continue;
+
+      const score = 48 - dist * 0.6 + randomBetween(-2, 2);
+      if (!best || score > best.score) {
+        best = {
+          type: 'visit_player',
+          key: entKey,
+          label: `ghé nhìn ${e.username || 'người chơi'} từ xa`,
+          isPlayer: true,
+          playerName: e.username || null,
+          targetPos: { x: standSpot.x, y: standSpot.y, z: standSpot.z },
+          focusPos: {
+            x: e.position.x,
+            y: e.position.y + 1.45,
+            z: e.position.z,
+          },
+          entityId: e.id,
+          score,
+        };
+      }
+    }
+
+    return best;
+  }
+
+  function findObserveAnimalGoal(pos, now) {
     if (!bot.entities) return null;
 
     let best = null;
     for (const id of Object.keys(bot.entities)) {
       const e = bot.entities[id];
-      if (!e || e === bot.entity || !e.position) continue;
-
-      const isPlayer = e.type === 'player';
-      const isFriendly = Boolean(e.name && FRIENDLY_ANIMALS.has(e.name));
-      if (!isPlayer && !isFriendly) continue;
+      if (!e || e === bot.entity || !e.position || !e.name) continue;
+      if (!FRIENDLY_ANIMALS.has(e.name)) continue;
 
       const dist = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
       const dy = Math.abs(e.position.y - pos.y);
-      if (dist < 2.2 || dist > 14 || dy > 4) continue;
+      if (dist < 2.8 || dist > 14 || dy > 4) continue;
 
       const entKey = `ent:${e.id}`;
       if (isGoalOnCooldown(entKey, now)) continue;
-
       if (!isOpenToSky(bot, e.position.x, Math.floor(e.position.y + 0.15), e.position.z, 18)) {
         continue;
       }
 
-      // Giữ khoảng cách lịch sự 3.5..5.5 block (không đi sát đẩy vào người chơi/động vật)
-      const standSpot = findSafeStandSpotNear(bot, e.position.x, e.position.y, e.position.z, 3.2, 5.2);
+      const standSpot = findSafeStandSpotNear(bot, e.position.x, e.position.y, e.position.z, 3.2, 5.0);
       if (!standSpot) continue;
 
-      const score = (isPlayer ? 42 : 34) - dist * 1.1 + randomBetween(-3, 3);
+      const score = 31 - dist * 1.1 + randomBetween(-3, 3);
       if (!best || score > best.score) {
         best = {
           type: 'observe_entity',
           key: entKey,
-          label: isPlayer ? `người chơi ${e.username || 'gần đó'}` : `động vật ${e.name}`,
-          isPlayer,
+          label: `động vật ${e.name}`,
+          isPlayer: false,
           targetPos: { x: standSpot.x, y: standSpot.y, z: standSpot.z },
           focusPos: {
             x: e.position.x,
-            y: e.position.y + (e.height || 1.5) * 0.7,
+            y: e.position.y + (e.height || 1.3) * 0.7,
             z: e.position.z,
           },
           entityId: e.id,
@@ -351,7 +504,7 @@ function createGoalEngine(bot, deps) {
   }
 
   /**
-   * Chọn mục tiêu có mục đích mới, xoay vòng loại nhiệm vụ để không nhàm chán hay lặp lối.
+   * Chọn mục tiêu mới.
    */
   function selectNextGoal(pos, homePos, orbitSign, now) {
     const candidates = [];
@@ -359,15 +512,22 @@ function createGoalEngine(bot, deps) {
     const vantage = findVantageGoal(pos, homePos, orbitSign, now);
     if (vantage) candidates.push(vantage);
 
-    const poi = findPoiGoal(pos, now);
-    if (poi) candidates.push(poi);
+    if (!preferFarDepart) {
+      const poi = findPoiGoal(pos, now);
+      if (poi) candidates.push(poi);
 
-    const ent = findObserveEntityGoal(pos, now);
-    if (ent) candidates.push(ent);
+      const animal = findObserveAnimalGoal(pos, now);
+      if (animal) candidates.push(animal);
 
-    if (candidates.length === 0) return null;
+      const playerVisit = findRarePlayerVisitGoal(pos, now);
+      if (playerVisit) candidates.push(playerVisit);
+    }
 
-    // Giảm nhẹ điểm của loại nhiệm vụ vừa làm để ưu tiên luân phiên tự nhiên
+    if (candidates.length === 0) {
+      preferFarDepart = false;
+      return null;
+    }
+
     for (let i = 0; i < candidates.length; i++) {
       if (candidates[i].type === lastGoalType && candidates.length > 1) {
         candidates[i].score -= 12;
@@ -377,37 +537,44 @@ function createGoalEngine(bot, deps) {
     candidates.sort((a, b) => b.score - a.score);
     const chosen = candidates[0];
 
+    if (preferFarDepart && chosen.type === 'vantage') {
+      preferFarDepart = false;
+      lastDepartFromPos = null;
+    }
+
     activeGoal = {
       ...chosen,
       state: 'traveling',
       startedAt: now,
       travelDeadline: now + randomInt(11000, 17000),
       inspectUntil: 0,
+      circleUntil: 0,
+      circleDir: Math.random() < 0.5 ? -1 : 1,
       nextGlanceAt: 0,
       greetedPlayer: false,
     };
 
     lastGoalType = chosen.type;
-    const cdMs = chosen.type === 'observe_entity' ? 50000 : chosen.type === 'poi' ? 75000 : 45000;
-    markGoalCooldown(chosen.key, cdMs, now);
+    if (chosen.type === 'visit_player') {
+      // Hồi chiêu toàn cục rất dài (5–8 phút) để giữ xác suất ghé người chơi thật sự thấp!
+      nextPlayerVisitAllowedAt = now + randomInt(300000, 480000);
+      markGoalCooldown(chosen.key, 600000, now);
+    } else {
+      const cdMs = chosen.type === 'observe_entity' ? 55000 : chosen.type === 'poi' ? 75000 : 45000;
+      markGoalCooldown(chosen.key, cdMs, now);
+    }
 
     log('GOAL', `Mục tiêu mới: di chuyển tới ${chosen.label}.`);
     return activeGoal;
   }
 
   /**
-   * Chuyển mục tiêu hiện tại sang pha dừng quan sát tự nhiên tại đích đến.
+   * Chuyển sang pha quan sát tại đích đến.
+   * Với visit_player: đứng nhìn 2.2-3.4s (+ chào cực nhẹ nếu đến lượt) -> lượn 1 vòng nhỏ 2.4-3.8s -> chạy sang chỗ khác!
    */
   function beginInspection(pos, now) {
     if (!activeGoal) return;
     activeGoal.state = 'inspecting';
-    activeGoal.inspectUntil =
-      now +
-      (activeGoal.type === 'vantage'
-        ? randomInt(3400, 6200)
-        : activeGoal.type === 'poi'
-          ? randomInt(2800, 5000)
-          : randomInt(2600, 4800));
     activeGoal.nextGlanceAt = now;
 
     bot.setControlState('forward', false);
@@ -416,18 +583,39 @@ function createGoalEngine(bot, deps) {
     bot.setControlState('right', false);
     bot.setControlState('back', false);
 
-    // Nếu đang quan sát người chơi ở khoảng cách lịch sự -> thỉnh thoảng ngồi chào ngắn như người thật
-    if (activeGoal.type === 'observe_entity' && activeGoal.isPlayer && Math.random() < 0.55) {
-      activeGoal.greetedPlayer = true;
-      bot.setControlState('sneak', true);
-      setTimeout(() => {
-        try {
-          bot.setControlState('sneak', false);
-        } catch {
-          // ignore
-        }
-      }, randomInt(420, 820));
-    } else if (activeGoal.type === 'poi' && Math.random() < 0.25) {
+    if (activeGoal.type === 'visit_player') {
+      activeGoal.inspectUntil = now + randomInt(2200, 3400);
+      activeGoal.circleUntil = activeGoal.inspectUntil + randomInt(2400, 3800);
+      // Cúi nhẹ 1 cái như gật đầu chào
+      if (Math.random() < 0.55) {
+        activeGoal.greetedPlayer = true;
+        bot.setControlState('sneak', true);
+        setTimeout(() => {
+          try {
+            bot.setControlState('sneak', false);
+          } catch {
+            // ignore
+          }
+        }, randomInt(320, 620));
+      }
+      // Rất hiếm (35% của những lần ghé hiếm hoi, tối thiểu cách nhau 10 phút) mới chat 1 câu siêu ngắn
+      if (now >= nextCasualChatAllowedAt && Math.random() < 0.35) {
+        nextCasualChatAllowedAt = now + randomInt(600000, 900000);
+        const line = VISIT_GREETING_LINES[randomInt(0, VISIT_GREETING_LINES.length - 1)];
+        scheduleSafeCasualChat(line, randomInt(850, 1750));
+      }
+      return;
+    }
+
+    activeGoal.inspectUntil =
+      now +
+      (activeGoal.type === 'vantage'
+        ? randomInt(3000, 5600)
+        : activeGoal.type === 'poi'
+          ? randomInt(2600, 4600)
+          : randomInt(2400, 4200));
+
+    if (activeGoal.type === 'poi' && Math.random() < 0.25) {
       bot.setControlState('sneak', true);
     } else {
       bot.setControlState('sneak', false);
@@ -435,12 +623,69 @@ function createGoalEngine(bot, deps) {
   }
 
   /**
-   * Thực thi hành vi dừng quan sát có chủ đích tại đích đến.
-   * Trả về true nếu vẫn đang quan sát, false nếu đã hoàn thành nhiệm vụ.
+   * Thực thi pha đứng nhìn & đi vòng quanh nhẹ (cho visit_player) trước khi chạy sang khu vực khác.
    */
   function tickInspection(pos, now) {
     if (!activeGoal || activeGoal.state !== 'inspecting') return false;
 
+    // 1. Kịch bản đặc biệt cho ghé nhìn người chơi: nhìn -> đi lượn 1 vòng nhỏ -> rời đi chỗ khác
+    if (activeGoal.type === 'visit_player') {
+      const ent = activeGoal.entityId !== null ? bot.entities?.[activeGoal.entityId] : null;
+      const entPos = ent?.position || activeGoal.focusPos;
+
+      if (now >= activeGoal.circleUntil || !entPos) {
+        bot.setControlState('sneak', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('forward', false);
+        bot.setControlState('back', false);
+        // Đánh dấu chạy sang chỗ khác ngay ở mục tiêu kế tiếp!
+        preferFarDepart = true;
+        lastDepartFromPos = entPos ? { x: entPos.x, z: entPos.z } : { x: pos.x, z: pos.z };
+        activeGoal = null;
+        return false;
+      }
+
+      const dx = entPos.x - pos.x;
+      const dz = entPos.z - pos.z;
+      const dist = Math.hypot(dx, dz);
+      const dy = (ent?.position ? ent.position.y + 1.5 : entPos.y) - (pos.y + 1.62);
+      const lookYaw = Math.atan2(-dx, -dz);
+      setLookTarget(lookYaw, Math.max(-0.5, Math.min(0.4, Math.atan2(dy, Math.max(0.6, dist)))));
+
+      // Pha 1: Đứng nhìn bình tĩnh (nếu người chơi bước sát < 3.6 block thì lùi nhẹ giữ khoảng cách lịch sự)
+      if (now < activeGoal.inspectUntil) {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        if (dist < 3.6) {
+          const backYaw = normalizeAngle(bot.entity.yaw + Math.PI);
+          bot.setControlState('back', isDirectionSafeStep(bot, pos, backYaw, 0.9, true).safe);
+        } else {
+          bot.setControlState('back', false);
+        }
+        return true;
+      }
+
+      // Pha 2: Đi lượn 1 vòng nhỏ quanh khoảng cách 4.2-6.2 block rồi chuẩn bị chạy đi chỗ khác
+      bot.setControlState('sneak', false);
+      bot.setControlState('sprint', false);
+      const sideYaw = normalizeAngle(
+        bot.entity.yaw + (activeGoal.circleDir < 0 ? Math.PI / 2 : -Math.PI / 2)
+      );
+      const sideSafe = isDirectionSafeStep(bot, pos, sideYaw, 0.95, true).safe;
+      if (!sideSafe) {
+        activeGoal.circleDir = -activeGoal.circleDir;
+      }
+      bot.setControlState('left', sideSafe && activeGoal.circleDir < 0);
+      bot.setControlState('right', sideSafe && activeGoal.circleDir > 0);
+      bot.setControlState('back', dist < 3.8);
+      bot.setControlState('forward', dist > 6.4);
+      return true;
+    }
+
+    // 2. Các mục tiêu quan sát bình thường (điểm cao, điểm mốc, động vật)
     if (now >= activeGoal.inspectUntil) {
       bot.setControlState('sneak', false);
       activeGoal = null;
@@ -455,7 +700,7 @@ function createGoalEngine(bot, deps) {
       if (ent && ent.position && ent.position.distanceTo(pos) <= 14) {
         const dx = ent.position.x - pos.x;
         const dz = ent.position.z - pos.z;
-        const dy = ent.position.y + (ent.height || 1.5) * 0.72 - (pos.y + 1.62);
+        const dy = ent.position.y + (ent.height || 1.3) * 0.72 - (pos.y + 1.62);
         setLookTarget(Math.atan2(-dx, -dz), Math.atan2(dy, Math.max(0.5, Math.hypot(dx, dz))));
       }
       return true;
@@ -473,7 +718,6 @@ function createGoalEngine(bot, deps) {
           basePitch + randomBetween(-0.08, 0.08)
         );
       } else {
-        // Điểm cao quan sát: quét ánh nhìn rộng theo đường chân trời
         setLookTarget(
           normalizeAngle(bot.entity.yaw + randomBetween(-1.35, 1.35)),
           randomBetween(-0.16, 0.16)
@@ -492,7 +736,13 @@ function createGoalEngine(bot, deps) {
   function reset() {
     activeGoal = null;
     lastGoalType = '';
+    preferFarDepart = false;
+    lastDepartFromPos = null;
     recentGoalCooldowns.clear();
+    for (const t of pendingChatTimers) {
+      clearTimeout(t);
+    }
+    pendingChatTimers.clear();
   }
 
   return {
@@ -500,6 +750,7 @@ function createGoalEngine(bot, deps) {
     selectNextGoal,
     beginInspection,
     tickInspection,
+    handleCasualChatReply,
     clearGoal,
     reset,
   };
