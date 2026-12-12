@@ -89,7 +89,210 @@ const KNOWN_COMMAND_VERBS = new Set([
   'danh',
   'attack',
   'tancong',
+  'help',
+  'hap',
+  'trogiup',
+  'huongdan',
+  'lenh',
+  'menu',
+  'cmd',
+  'commands',
+  'vutdo',
+  'vut',
+  'drop',
+  'dump',
+  'donrac',
+  'trado',
+  'xado',
 ]);
+
+// Danh mục lệnh nguồn duy nhất (Single Source of Truth) cho !help / !hap — luôn tự đồng bộ mọi lệnh của bot!
+const COMMAND_HELP_CATALOG = [
+  {
+    key: 'move',
+    adminOnly: false,
+    line: '[Lệnh 1/4] Di chuyển & TPA: !di <bac/nam/dong/tay> [số] | !den [tên] | !goto <x> [y] <z> | !tpa [tên] | !tpaccept / !tpdeny / !huytpa',
+  },
+  {
+    key: 'items',
+    adminOnly: false,
+    line: '[Lệnh 2/4] Đào & Vứt đồ: !dao <block> [số] | !ve [tên] (giao đồ đào) | !vutdo [tên] (vứt đồ không dùng vào bạn, >=100 block tự /tpa)',
+  },
+  {
+    key: 'core',
+    adminOnly: false,
+    line: '[Lệnh 3/4] Điều khiển: !stop / !dung (đứng yên nhận đồ) | !tiep (đi lại) | !trangthai (xem trạng thái) | !help (xem bảng lệnh)',
+  },
+  {
+    key: 'pvp',
+    adminOnly: true,
+    line: '[Lệnh 4/4] PvP (Quản trị viên): !pvp [on|off] (bật/tắt phản công, bỏ qua Sáng tạo) | !danh <tên> (khóa mục tiêu tấn công)',
+  },
+];
+
+const KEEP_ESSENTIAL_ITEM_NAMES = new Set([
+  'mace',
+  'trident',
+  'bow',
+  'crossbow',
+  'arrow',
+  'tipped_arrow',
+  'spectral_arrow',
+  'totem_of_undying',
+  'elytra',
+  'firework_rocket',
+  'end_crystal',
+  'obsidian',
+  'wind_charge',
+  'ender_pearl',
+  'cobweb',
+  'enchanted_golden_apple',
+  'golden_apple',
+  'golden_carrot',
+  'cooked_beef',
+  'cooked_porkchop',
+  'cooked_mutton',
+  'cooked_salmon',
+  'cooked_chicken',
+  'cooked_rabbit',
+  'cooked_cod',
+  'baked_potato',
+  'bread',
+  'pumpkin_pie',
+  'apple',
+  'carrot',
+  'melon_slice',
+  'sweet_berries',
+  'glow_berries',
+  'dried_kelp',
+  'cookie',
+]);
+
+const DUMP_TOOL_MATERIAL_RANK = {
+  netherite: 6,
+  diamond: 5,
+  golden: 4.2,
+  iron: 4,
+  chainmail: 3.2,
+  stone: 3,
+  turtle: 3.1,
+  leather: 2,
+  wooden: 2,
+};
+
+function getGearRankForKeep(itemName, suffix) {
+  if (!itemName || !itemName.endsWith(suffix)) return -1;
+  const prefix = itemName.slice(0, -suffix.length);
+  return DUMP_TOOL_MATERIAL_RANK[prefix] || 1;
+}
+
+/**
+ * Lọc chính xác danh sách vật phẩm KHÔNG SỬ DỤNG / DƯ THỪA trong túi đồ để vứt vào người yêu cầu:
+ * - LUÔN GIỮ LẠI: giáp tốt nhất từng vị trí, vũ khí tốt nhất (Kiếm/Rìu/Mace/Đinh ba/Cung+Tên),
+ *   công cụ tốt nhất mỗi loại (1 Cúp, 1 Xẻng, 1 Rìu, 1 Cuốc), Totem, Khiên, Elytra+Pháo hoa,
+ *   Crystal+Obsidian, Wind Charge, Ender Pearl, Cobweb, đồ đáp đất MLG (xô nước/tuyết bột/slime/...), và đồ ăn sạch!
+ * - VỨT HẾT: đồ rác mob (thịt thối, xương, chỉ, thuốc súng, mắt nhện...), đất/đá/cuội/gỗ/quặng/hạt giống/hoa,
+ *   và vũ khí/giáp/công cụ yếu hoặc trùng lặp không dùng tới!
+ */
+function collectUnusedItemsToDump(bot) {
+  if (!bot?.inventory || typeof bot.inventory.items !== 'function') return [];
+  const items = bot.inventory.items();
+  if (!items || items.length === 0) return [];
+
+  const slots = bot.inventory.slots || [];
+  const wornOrOffhandSet = new Set();
+  for (let s = 5; s <= 8; s++) {
+    if (slots[s]) wornOrOffhandSet.add(slots[s]);
+  }
+  if (slots[45]) wornOrOffhandSet.add(slots[45]);
+
+  const keepSet = new Set(wornOrOffhandSet);
+
+  // Giữ 1 món tốt nhất cho mỗi nhóm công cụ/vũ khí/giáp dự phòng
+  const bestByCategory = new Map();
+  const categories = [
+    '_sword',
+    '_axe',
+    '_pickaxe',
+    '_shovel',
+    '_hoe',
+    '_spear',
+    '_helmet',
+    '_chestplate',
+    '_leggings',
+    '_boots',
+  ];
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || !it.name) continue;
+    if (wornOrOffhandSet.has(it)) continue;
+
+    if (KEEP_ESSENTIAL_ITEM_NAMES.has(it.name)) {
+      keepSet.add(it);
+      continue;
+    }
+
+    for (let c = 0; c < categories.length; c++) {
+      const suffix = categories[c];
+      if (it.name.endsWith(suffix)) {
+        const rank = getGearRankForKeep(it.name, suffix);
+        const enchBonus = Array.isArray(it.enchants) ? it.enchants.length * 0.6 : 0;
+        const score = rank * 10 + enchBonus;
+        const prev = bestByCategory.get(suffix);
+        if (!prev || score > prev.score) {
+          bestByCategory.set(suffix, { item: it, score });
+        }
+        break;
+      }
+    }
+  }
+
+  for (const entry of bestByCategory.values()) {
+    keepSet.add(entry.item);
+  }
+
+  // Giữ tối đa 1 khiên dự phòng và đồ MLG đáp đất thiết yếu (1 xô nước, 1 xô tuyết bột, 1 stack slime/scaffolding/ladder, hay_block chỉ giữ khi chưa có đồ MLG 0% sát thương)
+  let keptShield = Boolean(slots[45]?.name === 'shield');
+  let keptWater = false;
+  let keptSnow = false;
+  let keptTier1Mlg = false;
+  let keptHay = false;
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || !it.name || keepSet.has(it)) continue;
+    if (it.name === 'shield' && !keptShield) {
+      keepSet.add(it);
+      keptShield = true;
+    } else if (it.name === 'water_bucket' && !keptWater) {
+      keepSet.add(it);
+      keptWater = true;
+      keptTier1Mlg = true;
+    } else if (it.name === 'powder_snow_bucket' && !keptSnow) {
+      keepSet.add(it);
+      keptSnow = true;
+      keptTier1Mlg = true;
+    } else if ((it.name === 'slime_block' || it.name === 'scaffolding' || it.name === 'twisting_vines' || it.name === 'ladder') && !keptTier1Mlg) {
+      keepSet.add(it);
+      keptTier1Mlg = true;
+    }
+  }
+
+  if (!keptTier1Mlg) {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name || keepSet.has(it)) continue;
+      if (it.name === 'hay_block' && !keptHay) {
+        keepSet.add(it);
+        keptHay = true;
+        break;
+      }
+    }
+  }
+
+  return items.filter((it) => it && it.name && !keepSet.has(it));
+}
 
 const UNBREAKABLE_OR_INVALID_BLOCKS = new Set([
   'air',
@@ -214,6 +417,42 @@ function parseCommandText(rawInput, context = {}) {
   // 2. Xem trạng thái
   if (verb === 'trangthai' || verb === 'status' || verb === 'info') {
     return { ok: true, action: 'status' };
+  }
+
+  // 2b. Danh sách lệnh tự động cập nhật (!help / !hap / !trogiup / !lenh / !menu)
+  if (
+    verb === 'help' ||
+    verb === 'hap' ||
+    verb === 'trogiup' ||
+    verb === 'huongdan' ||
+    verb === 'lenh' ||
+    verb === 'menu' ||
+    verb === 'cmd' ||
+    verb === 'commands'
+  ) {
+    const topic = tokens[1] ? stripDiacriticsLower(tokens[1]) : null;
+    return { ok: true, action: 'help', topic };
+  }
+
+  // 2c. Vứt đồ không sử dụng/dư thừa vào người yêu cầu (!vutdo [ten], !drop [ten], !donrac [ten], !trado [ten])
+  if (
+    verb === 'vutdo' ||
+    verb === 'vut' ||
+    verb === 'drop' ||
+    verb === 'dump' ||
+    verb === 'donrac' ||
+    verb === 'trado' ||
+    verb === 'xado'
+  ) {
+    const targetPlayer = tokens[1] ? String(tokens[1]).trim() : '';
+    if (targetPlayer && !PLAYER_NAME_REGEX.test(targetPlayer)) {
+      return { ok: false, error: 'Tên người nhận đồ vứt không hợp lệ (3–16 ký tự chữ, số hoặc _).' };
+    }
+    return {
+      ok: true,
+      action: 'dump_unused',
+      targetPlayer: targetPlayer || null,
+    };
   }
 
   // 3. Dừng đào & về giao đồ
@@ -425,7 +664,7 @@ function parseCommandText(rawInput, context = {}) {
 
   return {
     ok: false,
-    error: `Không nhận diện được lệnh "${tokens[0]}". Các lệnh hợp lệ: !di, !den, !goto, !dao <block> [số], !ve, !pvp, !danh <tên>, !dung, !trangthai.`,
+    error: `Không nhận diện được lệnh "${tokens[0]}". Gõ !help để xem toàn bộ danh sách lệnh hiện có.`,
   };
 }
 
@@ -475,7 +714,7 @@ function createCommandEngine(bot, deps) {
   const TPA_WAIT_TIMEOUT_MS = 48000;
   const TPA_MANUAL_COOLDOWN_MS = 12000;
   const TPA_AUTO_DELIVERY_COOLDOWN_MS = 65000;
-  const TPA_AUTO_DISTANCE_THRESHOLD = 85;
+  const TPA_AUTO_DISTANCE_THRESHOLD = 100;
 
   function safeServerSlashCommand(cmdLine) {
     if (!bot || typeof bot.chat !== 'function') return false;
@@ -864,7 +1103,9 @@ function createCommandEngine(bot, deps) {
 
     if (fromChat && sender && sender !== bot.username && res && !res.ignore) {
       if (res.ok) {
-        safeWhisper(sender, `Đã nhận: ${res.message || 'Đang thực hiện yêu cầu.'}`);
+        if (!res.suppressDefaultAck) {
+          safeWhisper(sender, `Đã nhận: ${res.message || 'Đang thực hiện yêu cầu.'}`);
+        }
       } else {
         // Chỉ nhắn từ chối khi là lệnh của bot hoặc gửi trực tiếp qua tin nhắn riêng (tránh bắt nhầm plugin !home/!kit)
         const verb = extractCommandVerbIfPrefixed(rawText);
@@ -934,6 +1175,142 @@ function createCommandEngine(bot, deps) {
     const now = Date.now();
     if (sender && PLAYER_NAME_REGEX.test(sender)) {
       lastTrustedRequester = { name: sender, lower: sender.toLowerCase(), at: now };
+    }
+
+    // Lệnh !help / !hap: tự động liệt kê đầy đủ toàn bộ lệnh hiện có (gửi kín qua /msg, không spam chat chung!)
+    if (parsed.action === 'help') {
+      const isAdmin = !fromChat || (ownerSet.size > 0 && sender && ownerSet.has(sender.toLowerCase()));
+      const entries = COMMAND_HELP_CATALOG.filter((entry) => {
+        if (entry.adminOnly && !isAdmin) return false;
+        if (parsed.topic) {
+          if (parsed.topic === 'pvp') return entry.key === 'pvp';
+          if (parsed.topic === 'di' || parsed.topic === 'tpa' || parsed.topic === 'move') return entry.key === 'move';
+          if (parsed.topic === 'dao' || parsed.topic === 'vutdo' || parsed.topic === 'drop') return entry.key === 'items';
+        }
+        return true;
+      });
+      const total = entries.length;
+      const lines = entries.map((entry, idx) =>
+        entry.line.replace(/\[Lệnh \d+\/\d+\]/, `[Lệnh ${idx + 1}/${total}]`)
+      );
+
+      if (fromChat && sender) {
+        lines.forEach((line, idx) => {
+          if (idx === 0) {
+            safeWhisper(sender, line, true);
+          } else {
+            setTimeout(() => {
+              if (isAlive() && !isShuttingDown()) {
+                safeWhisper(sender, line, true);
+              }
+            }, idx * 220);
+          }
+        });
+      }
+      log('CMD', `Đã gửi danh sách ${lines.length} nhóm lệnh (!help) cho ${sender || 'Web Console'}.`);
+      return {
+        ok: true,
+        suppressDefaultAck: true,
+        lines,
+        message: lines.join(' | '),
+      };
+    }
+
+    // Lệnh !vutdo / !drop / !donrac: kiểm tra đồ không dùng, tự /tpa nếu xa >= 100 block, tới tận nơi vứt vào người yêu cầu!
+    if (parsed.action === 'dump_unused') {
+      const unusedItems = collectUnusedItemsToDump(bot);
+      if (unusedItems.length === 0) {
+        const emptyMsg =
+          'Túi đồ hiện không có món dư/không dùng nào để vứt (chỉ đang giữ trang bị, công cụ, thức ăn và đồ PvP/đáp đất).';
+        log('CMD', emptyMsg);
+        return { ok: true, message: emptyMsg };
+      }
+
+      const requestedName = parsed.targetPlayer || sender || primaryOwnerName || null;
+      const found = findOnlinePlayerEntry(requestedName);
+      if (!found) {
+        const errMsg = requestedName
+          ? `Không thấy "${requestedName}" đang trực tuyến — không vứt đồ ra đất để tránh mất đồ!`
+          : 'Không rõ vứt đồ cho ai. Hãy gõ !vutdo <tên_người_chơi>.';
+        log('CMD', errMsg);
+        return { ok: false, error: errMsg };
+      }
+
+      const totalUnusedCount = unusedItems.reduce((acc, it) => acc + (it.count || 1), 0);
+      const targetEnt = found.player?.entity;
+      const targetPos = targetEnt?.position
+        ? { x: targetEnt.position.x, y: targetEnt.position.y, z: targetEnt.position.z }
+        : lastKnownPlayerPositions.get(found.name.toLowerCase()) || null;
+      const distToTarget = targetPos ? Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z) : Infinity;
+
+      clearCmdPath();
+
+      // Nếu người yêu cầu nằm ngoài tầm chunk HOẶC cách từ 100 block trở lên -> tự gửi /tpa sang!
+      if (!targetPos || distToTarget >= TPA_AUTO_DISTANCE_THRESHOLD) {
+        if (!tpaServerUnsupported) {
+          const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: false });
+          if (sendRes.ok) {
+            try {
+              bot.clearControlStates();
+            } catch {
+              // ignore
+            }
+            const distNote = Number.isFinite(distToTarget) ? `cách ${Math.round(distToTarget)} block` : 'ngoài tầm tải chunk';
+            activeTask = {
+              id: nextTaskId++,
+              type: 'dump_unused',
+              state: 'dump_tpa',
+              summary: `Đã gửi /tpa sang ${found.name} để vứt ${totalUnusedCount} món đồ không dùng (chờ /tpaccept)`,
+              targetPlayer: found.name,
+              requester: found.name,
+              goalPos: { x: pos.x, y: pos.y, z: pos.z },
+              tpaOriginPos: { x: pos.x, y: pos.y, z: pos.z },
+              tpaSentAt: now,
+              tpaExpiresAt: now + TPA_WAIT_TIMEOUT_MS,
+              startedAt: now,
+              lastProgressAt: now,
+              lastProgressPos: { x: pos.x, z: pos.z },
+            };
+            log('TPA', `Vứt đồ dư cho ${found.name} (${distNote}) — đã tự gửi /tpa và chờ /tpaccept.`);
+            if (!fromChat || (sender && sender.toLowerCase() !== found.name.toLowerCase())) {
+              safeWhisper(
+                found.name,
+                `Bạn đang ở xa (${distNote}), tôi đã gửi /tpa sang bạn — hãy gõ /tpaccept để tôi qua vứt ${totalUnusedCount} món đồ không dùng vào người bạn!`,
+                true
+              );
+            }
+            notifyChanged();
+            return {
+              ok: true,
+              message: `Bạn đang ở xa (${distNote}) nên tôi đã gửi /tpa sang bạn. Hãy gõ /tpaccept để tôi qua vứt ${totalUnusedCount} món đồ dư vào người bạn!`,
+            };
+          }
+        }
+        if (!targetPos) {
+          const errMsg = `Thấy "${found.name}" đang online nhưng ở quá xa tầm tải chunk và chưa gửi được /tpa. Hãy dùng !tpa ${found.name} trước.`;
+          log('CMD', errMsg);
+          return { ok: false, error: errMsg };
+        }
+      }
+
+      activeTask = {
+        id: nextTaskId++,
+        type: 'dump_unused',
+        state: 'dump_moving',
+        summary: `Đang tới chỗ ${found.name} để vứt ${totalUnusedCount} món đồ không dùng`,
+        targetPlayer: found.name,
+        requester: found.name,
+        goalPos: { x: targetPos.x, y: targetPos.y, z: targetPos.z },
+        startedAt: now,
+        lastProgressAt: now,
+        lastProgressPos: { x: pos.x, z: pos.z },
+      };
+      log('CMD', `Bắt đầu: ${activeTask.summary}.`);
+      notifyChanged();
+      return {
+        ok: true,
+        message: `Đang tới chỗ ${found.name} để vứt ${totalUnusedCount} món đồ không dùng vào người bạn.`,
+      };
     }
 
     // Lệnh PvP: CHỈ QUẢN TRỊ VIÊN (Web Console hoặc COMMAND_OWNERS)
@@ -1075,6 +1452,8 @@ function createCommandEngine(bot, deps) {
       safeServerSlashCommand('/tpacancel');
       if (activeTask && activeTask.type === 'tpa_wait') {
         cancelTask('Đã hủy yêu cầu /tpa theo lệnh');
+      } else if (activeTask && activeTask.type === 'dump_unused' && activeTask.state === 'dump_tpa') {
+        cancelTask('Đã hủy yêu cầu /tpa vứt đồ theo lệnh');
       } else if (activeTask && activeTask.type === 'mine' && activeTask.state === 'delivering_tpa') {
         activeTask.state = 'delivering';
         activeTask.tpaSentAt = 0;
@@ -1406,6 +1785,10 @@ function createCommandEngine(bot, deps) {
         cancelTask(`${activeTask.requester} vừa thoát server — hủy chờ /tpa`);
         return;
       }
+      if (activeTask.type === 'dump_unused') {
+        cancelTask(`${activeTask.requester} vừa thoát server — hủy vứt đồ để tránh rơi mất đồ`);
+        return;
+      }
       if (activeTask.state === 'delivering' || activeTask.state === 'delivering_tpa') {
         enterWaitingForOfflineRequester('thoát khỏi server giữa lúc đang giao đồ');
       } else if (activeTask.type === 'mine') {
@@ -1435,7 +1818,7 @@ function createCommandEngine(bot, deps) {
     // 1. Kiểm tra nếu bot vừa gửi /tpa mà server báo không có lệnh / thiếu quyền
     const recentlySentTpa = Boolean(
       activeTask &&
-        (activeTask.state === 'waiting_tpa' || activeTask.state === 'delivering_tpa') &&
+        (activeTask.state === 'waiting_tpa' || activeTask.state === 'delivering_tpa' || activeTask.state === 'dump_tpa') &&
         activeTask.tpaSentAt &&
         now - activeTask.tpaSentAt <= 4500
     );
@@ -1455,6 +1838,10 @@ function createCommandEngine(bot, deps) {
       }
       if (activeTask.type === 'tpa_wait') {
         cancelTask('Server không hỗ trợ /tpa');
+      } else if (activeTask.type === 'dump_unused') {
+        activeTask.state = 'dump_moving';
+        activeTask.tpaSentAt = 0;
+        notifyChanged();
       } else if (activeTask.type === 'mine') {
         activeTask.state = 'delivering';
         activeTask.tpaSentAt = 0;
@@ -1467,7 +1854,7 @@ function createCommandEngine(bot, deps) {
     // 2. Phát hiện yêu cầu /tpa bot gửi ĐI bị từ chối hoặc hết hạn
     if (
       activeTask &&
-      (activeTask.state === 'waiting_tpa' || activeTask.state === 'delivering_tpa') &&
+      (activeTask.state === 'waiting_tpa' || activeTask.state === 'delivering_tpa' || activeTask.state === 'dump_tpa') &&
       (norm.includes('denied your teleport') ||
         norm.includes('has denied your request') ||
         norm.includes('tu choi yeu cau dich chuyen') ||
@@ -1478,13 +1865,13 @@ function createCommandEngine(bot, deps) {
       const req = activeTask.requester;
       const wasDenied = norm.includes('denied') || norm.includes('tu choi');
       log('TPA', wasDenied ? `${req || 'Người chơi'} đã từ chối yêu cầu /tpa.` : 'Yêu cầu /tpa đã hết hạn.');
-      if (activeTask.type === 'tpa_wait') {
+      if (activeTask.type === 'tpa_wait' || activeTask.type === 'dump_unused') {
         if (req) {
           safeWhisper(
             req,
             wasDenied
-              ? 'Đã nhận từ chối /tpa, tôi quay lại chế độ bình thường.'
-              : 'Yêu cầu /tpa đã hết hạn, tôi quay lại chế độ bình thường.',
+              ? 'Đã nhận từ chối /tpa, tôi giữ nguyên đồ và quay lại chế độ bình thường.'
+              : 'Yêu cầu /tpa đã hết hạn, tôi giữ nguyên đồ và quay lại chế độ bình thường.',
             true
           );
         }
@@ -1867,7 +2254,7 @@ function createCommandEngine(bot, deps) {
         return;
       }
 
-      await equipBestToolForBlock(bot, fresh);
+      const toolInfo = await equipBestToolForBlock(bot, fresh);
       const center = bp.offset(0.5, 0.5, 0.5);
       await bot.lookAt(center, false);
       await new Promise((r) => setTimeout(r, 90 + Math.floor(Math.random() * 110)));
@@ -1876,6 +2263,11 @@ function createCommandEngine(bot, deps) {
 
       const checkAgain = getBlockSafe(bot, bp.x, bp.y, bp.z);
       if (!checkAgain || checkAgain.type !== activeTask.blockId) return;
+
+      // Xác nhận lần cuối tay chính vẫn đang cầm đúng công cụ (tránh mọi race-condition đổi về kiếm)
+      if (toolInfo?.toolName && bot.heldItem?.name !== toolInfo.toolName) {
+        await equipBestToolForBlock(bot, checkAgain);
+      }
 
       await bot.dig(checkAgain, true);
 
@@ -1981,6 +2373,81 @@ function createCommandEngine(bot, deps) {
       }
     } catch (err) {
       log('CMD', `Lỗi khi thả đồ giao cho người chơi: ${err?.message || err}. Sẽ thử lại.`);
+    } finally {
+      setManualLookLock(false);
+      deliverBusy = false;
+    }
+  }
+
+  /**
+   * Quay mặt thẳng về phía người yêu cầu và vứt toàn bộ đồ KHÔNG SỬ DỤNG / DƯ THỪA vào người họ!
+   */
+  async function tossUnusedItemsToPlayer(targetPlayerEntity) {
+    if (deliverBusy || !activeTask || !targetPlayerEntity || !targetPlayerEntity.position) return;
+    deliverBusy = true;
+    const taskId = activeTask.id;
+
+    try {
+      bot.clearControlStates();
+      setManualLookLock(true);
+
+      const tp = targetPlayerEntity.position;
+      await bot.lookAt(tp.offset(0, 1.15, 0), false);
+      await new Promise((r) => setTimeout(r, 180 + Math.floor(Math.random() * 140)));
+
+      if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) return;
+
+      const unusedList = collectUnusedItemsToDump(bot);
+      let totalDropped = 0;
+      let stacksDropped = 0;
+
+      for (let i = 0; i < unusedList.length; i++) {
+        if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) break;
+        const item = unusedList[i];
+        if (!item || (item.count || 0) <= 0) continue;
+
+        // Cập nhật hướng nhìn bám sát người nhận trước mỗi lần ném để đồ bay thẳng vào người họ!
+        if (targetPlayerEntity.position) {
+          await bot.lookAt(targetPlayerEntity.position.offset(0, 1.15, 0), false).catch(() => {});
+        }
+        try {
+          if (typeof bot.tossStack === 'function') {
+            await bot.tossStack(item);
+          } else {
+            await bot.toss(item.type, item.metadata ?? null, item.count);
+          }
+          totalDropped += item.count || 1;
+          stacksDropped += 1;
+        } catch {
+          // ignore individual slot mismatch
+        }
+        await new Promise((r) => setTimeout(r, 160 + Math.floor(Math.random() * 100)));
+      }
+
+      const who = activeTask.targetPlayer || activeTask.requester || 'bạn';
+      if (totalDropped > 0) {
+        log('CMD', `Đã vứt ${totalDropped} món (${stacksDropped} ô) đồ không dùng vào người ${who}!`);
+        if (activeTask.requester) {
+          safeWhisper(
+            activeTask.requester,
+            `Đã vứt xong ${totalDropped} món (${stacksDropped} ô) đồ dư vào người bạn! Trang bị, công cụ & đồ ăn chính vẫn giữ nguyên.`,
+            true
+          );
+        }
+      } else {
+        log('CMD', `Đã tới chỗ ${who}, nhưng túi đồ không còn món dư nào để vứt.`);
+        if (activeTask.requester) {
+          safeWhisper(activeTask.requester, 'Túi đồ hiện không còn món dư/không dùng nào để vứt.', true);
+        }
+      }
+
+      if (activeTask && activeTask.id === taskId) {
+        activeTask = null;
+        clearCmdPath();
+        notifyChanged();
+      }
+    } catch (err) {
+      log('CMD', `Lỗi khi vứt đồ dư cho người chơi: ${err?.message || err}.`);
     } finally {
       setManualLookLock(false);
       deliverBusy = false;
@@ -2165,6 +2632,114 @@ function createCommandEngine(bot, deps) {
       } else if (activeTask.goalPos) {
         navigateTowardTarget(pos, activeTask.goalPos, now, 4.0);
       }
+      return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // 0d. Lệnh vứt đồ không dùng vào người yêu cầu (!vutdo [tên]) — hỗ trợ tự /tpa khi cách >= 100 block!
+    // -------------------------------------------------------------------------
+    if (activeTask.type === 'dump_unused') {
+      const found = findOnlinePlayerEntry(activeTask.targetPlayer || activeTask.requester);
+      if (!found) {
+        cancelTask(`${activeTask.targetPlayer || 'Người yêu cầu'} đã thoát server — hủy vứt đồ để tránh mất đồ`);
+        return true;
+      }
+
+      // Đang đứng yên chờ người yêu cầu /tpaccept
+      if (activeTask.state === 'dump_tpa') {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('back', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('jump', false);
+        clearCmdPath();
+
+        const origin = activeTask.tpaOriginPos;
+        const jumpedDist = origin ? Math.hypot(pos.x - origin.x, pos.z - origin.z) : 0;
+        const jumpedY = origin ? Math.abs(pos.y - origin.y) : 0;
+        const targetPos = found.player?.entity?.position || null;
+        const nearTargetNow =
+          Boolean(targetPos) && Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z) <= 6.5;
+
+        if (jumpedDist >= 10 || jumpedY >= 8 || nearTargetNow) {
+          updateHomeToCurrentPos(pos);
+          activeTask.state = 'dump_moving';
+          activeTask.tpaSentAt = 0;
+          activeTask.summary = `Đã /tpa sang ${found.name} — đang vứt đồ dư vào người bạn`;
+          log('TPA', `Dịch chuyển /tpa sang ${found.name} thành công — tiến hành vứt đồ dư vào người nhận!`);
+          notifyChanged();
+          return true;
+        }
+
+        if (now >= (activeTask.tpaExpiresAt || 0)) {
+          safeServerSlashCommand('/tpacancel');
+          if (activeTask.requester) {
+            safeWhisper(
+              activeTask.requester,
+              'Hết thời gian chờ /tpaccept — tôi đã hủy yêu cầu /tpa và giữ nguyên đồ trong túi.',
+              true
+            );
+          }
+          cancelTask(`Hết thời gian chờ ${found.name} chấp nhận /tpa vứt đồ`);
+          return true;
+        }
+        return true;
+      }
+
+      // Trạng thái di chuyển lại gần & vứt đồ thẳng vào người yêu cầu
+      const targetEnt = found.player?.entity;
+      if (targetEnt && targetEnt.position) {
+        const tp = targetEnt.position;
+        activeTask.goalPos = { x: tp.x, y: tp.y, z: tp.z };
+        const dist3D = Math.hypot(tp.x - pos.x, tp.y - pos.y, tp.z - pos.z);
+        if (dist3D <= 2.8) {
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+          void tossUnusedItemsToPlayer(targetEnt);
+          return true;
+        }
+        // Nếu người nhận chạy đi quá xa >= 100 block giữa đường -> tự gửi /tpa sang!
+        if (dist3D >= TPA_AUTO_DISTANCE_THRESHOLD && !tpaServerUnsupported) {
+          const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: false });
+          if (sendRes.ok) {
+            activeTask.state = 'dump_tpa';
+            activeTask.tpaOriginPos = { x: pos.x, y: pos.y, z: pos.z };
+            activeTask.tpaSentAt = now;
+            activeTask.tpaExpiresAt = now + TPA_WAIT_TIMEOUT_MS;
+            activeTask.summary = `Đã gửi /tpa sang ${found.name} để vứt đồ dư (chờ /tpaccept)`;
+            safeWhisper(
+              found.name,
+              'Bạn đã đi xa hơn 100 block, tôi vừa gửi /tpa sang bạn — hãy gõ /tpaccept để tôi qua vứt đồ dư!',
+              true
+            );
+            notifyChanged();
+            return true;
+          }
+        }
+        navigateTowardTarget(pos, activeTask.goalPos, now, 2.2);
+        return true;
+      }
+
+      // Online nhưng ngoài tầm tải chunk -> gửi /tpa
+      if (!tpaServerUnsupported) {
+        const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: false });
+        if (sendRes.ok) {
+          activeTask.state = 'dump_tpa';
+          activeTask.tpaOriginPos = { x: pos.x, y: pos.y, z: pos.z };
+          activeTask.tpaSentAt = now;
+          activeTask.tpaExpiresAt = now + TPA_WAIT_TIMEOUT_MS;
+          activeTask.summary = `Đã gửi /tpa sang ${found.name} để vứt đồ dư (chờ /tpaccept)`;
+          safeWhisper(
+            found.name,
+            'Bạn đang ở ngoài tầm chunk, tôi vừa gửi /tpa sang bạn — hãy gõ /tpaccept để tôi qua vứt đồ dư!',
+            true
+          );
+          notifyChanged();
+          return true;
+        }
+      }
+      cancelTask(`Không tới được chỗ ${found.name} để vứt đồ dư (ngoài tầm nhìn)`);
       return true;
     }
 
@@ -2501,6 +3076,10 @@ function createCommandEngine(bot, deps) {
     return Boolean(activeTask || digBusy || deliverBusy);
   }
 
+  function isDigging() {
+    return Boolean(digBusy || (activeTask && activeTask.type === 'mine' && activeTask.state === 'searching'));
+  }
+
   function resetOnDeath() {
     digBusy = false;
     deliverBusy = false;
@@ -2520,6 +3099,7 @@ function createCommandEngine(bot, deps) {
     onPvpHuntEnded,
     tick,
     isBusy,
+    isDigging,
     getPublicState,
     getActiveGoalForMap,
     getActivePathForMap,
@@ -2531,5 +3111,7 @@ function createCommandEngine(bot, deps) {
 module.exports = {
   createCommandEngine,
   parseCommandText,
+  collectUnusedItemsToDump,
+  COMMAND_HELP_CATALOG,
   UNBREAKABLE_OR_INVALID_BLOCKS,
 };

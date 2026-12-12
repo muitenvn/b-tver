@@ -1,6 +1,10 @@
 'use strict';
 
-const { createPvpSkillsController, isPlayerCreativeOrSpectator } = require('./pvpSkills');
+const {
+  createPvpSkillsController,
+  isPlayerCreativeOrSpectator,
+  getItemEnchantLevel,
+} = require('./pvpSkills');
 
 // =============================================================================
 // Bộ điều khiển chiến đấu PvE, PvP nâng cao & sinh tồn (KHÔNG tìm tài nguyên/chế tạo)
@@ -343,15 +347,20 @@ function countItemEnchants(item) {
 
 /**
  * Đánh giá toàn diện trang bị THỰC TẾ bot đang mặc/cầm ở thời điểm hiện tại:
- * giáp + phù phép, cấp vũ khí, khiên còn dùng được hay không (còn độ bền & không bị vô hiệu hóa),
- * Totem, Táo Vàng, thức ăn -> tự quyết định tư thế chiến đấu ('fragile' | 'standard' | 'tank').
+ * giáp + cấp độ phù phép (Protection/Blast/Projectile), vũ khí + Sharpness/Smite/Sweeping Edge,
+ * khiên còn dùng được hay không, số lượng Totem (Phật Tổ), Táo Vàng Enchanted / Táo Vàng thường
+ * -> tự quyết định tư thế chiến đấu ('fragile' | 'standard' | 'tank' | 'juggernaut') và ngưỡng chịu tải bầy quái thực tế!
  */
 function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
   let armorPoints = 0;
   let armorEnchantCount = 0;
-  let hasTotem = false;
+  let armorProtLevels = 0;
+  let totemCount = 0;
+  let hasTotemInOffhand = false;
   let shieldRemaining = 0;
   let hasGoldenApple = false;
+  let gappleCount = 0;
+  let enchantedGappleCount = 0;
   let hasGoodFood = false;
   let bestInvWeapon = null;
   let bestInvWeaponScore = -1;
@@ -366,10 +375,17 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
           armorPoints += ARMOR_VALUE_MAP[piece.name];
         }
         armorEnchantCount += countItemEnchants(piece);
+        armorProtLevels +=
+          getItemEnchantLevel(piece, 'protection') * 1.0 +
+          getItemEnchantLevel(piece, 'blast_protection') * 0.6 +
+          getItemEnchantLevel(piece, 'projectile_protection') * 0.6;
       }
       const offhand = slots[45];
       if (offhand) {
-        if (offhand.name === 'totem_of_undying') hasTotem = true;
+        if (offhand.name === 'totem_of_undying') {
+          hasTotemInOffhand = true;
+          totemCount += offhand.count || 1;
+        }
         if (offhand.name === 'shield') {
           shieldRemaining = getShieldRemainingDurability(offhand);
         }
@@ -380,7 +396,17 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (!it || !it.name) continue;
-      if (it.name === 'golden_apple' || it.name === 'enchanted_golden_apple') {
+      if (it.name === 'totem_of_undying') {
+        // Tránh đếm trùng slot offhand nếu inventory.items() có bao gồm offhand
+        if (it !== slots?.[45]) {
+          totemCount += it.count || 1;
+        }
+      } else if (it.name === 'enchanted_golden_apple') {
+        enchantedGappleCount += it.count || 1;
+        hasGoldenApple = true;
+        hasGoodFood = true;
+      } else if (it.name === 'golden_apple') {
+        gappleCount += it.count || 1;
         hasGoldenApple = true;
         hasGoodFood = true;
       } else if (!HARMFUL_FOOD_NAMES.has(it.name) && !LAST_RESORT_FOOD_NAMES.has(it.name)) {
@@ -402,13 +428,23 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
   const heldScore = getWeaponScore(held);
   const heldTier = getWeaponTier(held);
   const bestInvTier = getWeaponTier(bestInvWeapon);
+  const bestWeaponItem = heldScore >= bestInvWeaponScore ? held : bestInvWeapon;
   const weaponTier = Math.max(heldTier, bestInvTier);
   const weaponScore = Math.max(heldScore, bestInvWeaponScore);
-  const weaponName = heldScore >= bestInvWeaponScore ? (held?.name || null) : (bestInvWeapon?.name || null);
-  const isSword = Boolean(held?.name && held.name.endsWith('_sword'));
+  const weaponName = bestWeaponItem?.name || null;
+  const isSword = Boolean(weaponName && weaponName.endsWith('_sword'));
   const hasWeapon = weaponTier >= 1;
 
-  const armorEnchantBonus = Math.min(6, armorEnchantCount * 0.75);
+  const weaponEnchantPower = bestWeaponItem
+    ? getItemEnchantLevel(bestWeaponItem, 'sharpness') * 1.0 +
+      getItemEnchantLevel(bestWeaponItem, 'smite') * 1.1 +
+      getItemEnchantLevel(bestWeaponItem, 'sweeping_edge') * 1.4 +
+      getItemEnchantLevel(bestWeaponItem, 'fire_aspect') * 0.6 +
+      getItemEnchantLevel(bestWeaponItem, 'knockback') * 0.5
+    : 0;
+
+  const hasTotem = totemCount > 0;
+  const armorEnchantBonus = Math.min(10, Math.max(armorEnchantCount * 0.75, armorProtLevels * 0.7));
   const effectiveArmor = armorPoints + armorEnchantBonus;
 
   const shieldDisabled = now < shieldDisabledUntil;
@@ -417,45 +453,136 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
   const health = typeof bot?.health === 'number' ? bot.health : 20;
 
   let tier = 'fragile';
-  if (effectiveArmor >= 15 && weaponTier >= 3) {
+  const hasBossSustain =
+    hasTotem ||
+    enchantedGappleCount > 0 ||
+    gappleCount >= 2 ||
+    armorProtLevels >= 6 ||
+    weaponEnchantPower >= 4;
+
+  if (armorPoints >= 18 && weaponTier >= 3 && hasBossSustain) {
+    tier = 'juggernaut';
+  } else if (effectiveArmor >= 15 && weaponTier >= 3) {
     tier = 'tank';
   } else if (effectiveArmor >= 8 && weaponTier >= 2) {
     tier = 'standard';
   }
 
-  // Hạ cấp chiến thuật tức thì nếu máu tụt thấp và không cầm Totem bảo hiểm
-  if (health <= 8.5 && !hasTotem) {
-    if (tier === 'tank') tier = 'standard';
+  // Chỉ hạ cấp chiến thuật khi máu tụt thật thấp và KHÔNG có Totem/Táo Vàng Enchanted bảo hiểm
+  if (health <= 8.0 && !hasTotem && enchantedGappleCount === 0) {
+    if (tier === 'juggernaut') tier = 'tank';
+    else if (tier === 'tank') tier = 'standard';
     else if (tier === 'standard') tier = 'fragile';
   }
 
-  let maxBrawlThreats = 1;
-  if (tier === 'tank') {
-    maxBrawlThreats = effectiveArmor >= 19 || hasTotem ? 5 : 4;
+  // Sức chịu tải thực tế tính theo TRỌNG SỐ MỐI ĐE DỌA (Zombie thường ~0.45-0.8, Skeleton ~1.8, Vindicator ~3.5)
+  let maxThreatWeight = 1.8;
+  if (tier === 'juggernaut') {
+    maxThreatWeight =
+      34 +
+      Math.min(20, totemCount * 8) +
+      Math.min(24, enchantedGappleCount * 12) +
+      Math.min(10, gappleCount * 2) +
+      Math.min(12, armorProtLevels * 0.8 + weaponEnchantPower * 0.8);
+  } else if (tier === 'tank') {
+    maxThreatWeight =
+      14 +
+      (hasTotem ? 8 : 0) +
+      Math.min(8, gappleCount * 2) +
+      Math.min(6, armorProtLevels * 0.5 + weaponEnchantPower * 0.5);
   } else if (tier === 'standard') {
-    maxBrawlThreats = health <= 11 && !hasTotem ? 2 : 3;
+    maxThreatWeight = health <= 10 && !hasTotem ? 3.0 : 5.2;
   } else {
-    maxBrawlThreats = 1;
+    maxThreatWeight = 1.8;
   }
+
+  const maxBrawlThreats =
+    tier === 'juggernaut' ? Math.round(maxThreatWeight) : tier === 'tank' ? Math.round(maxThreatWeight) : tier === 'standard' ? 4 : 1;
 
   return {
     armorPoints,
     armorEnchantBonus,
+    armorProtLevels,
     effectiveArmor,
     weaponName,
     weaponScore,
     weaponTier,
+    weaponEnchantPower,
     isSword,
     hasWeapon,
     hasTotem,
+    hasTotemInOffhand,
+    totemCount,
     shieldRemaining,
     shieldDisabled,
     hasUsableShield,
     hasGoldenApple,
+    gappleCount,
+    enchantedGappleCount,
     hasGoodFood,
     tier,
+    maxThreatWeight,
     maxBrawlThreats,
   };
+}
+
+const LIGHT_HORDE_MOBS = new Set([
+  'zombie',
+  'husk',
+  'drowned',
+  'zombie_villager',
+  'spider',
+  'slime',
+  'magma_cube',
+  'silverfish',
+  'endermite',
+  'zombified_piglin',
+]);
+
+/**
+ * Tính tổng TRỌNG SỐ ĐE DỌA thực tế của bầy quái xung quanh:
+ * - Zombie/Husk/Nhện không bao giờ ngang hàng với Vindicator/Creeper!
+ * - Khi bot cầm Kiếm (Sweeping Attack chém quét toàn bộ đám trước mặt cùng lúc) và mặc giáp mạnh,
+ *   những con Zombie đứng chụm đông tăng trọng số rất chậm -> đồ Netherite/Boss tự tin càn quét cả bầy 25-40 Zombie!
+ */
+function computePackThreatWeight(threats, rangedDangerous, closestCreeper, loadout) {
+  let total = 0;
+  let lightMeleeSeen = 0;
+  const isHeavyArmor = loadout.tier === 'juggernaut' || loadout.tier === 'tank';
+
+  for (let i = 0; i < threats.meleeClose.length; i++) {
+    const m = threats.meleeClose[i];
+    const name = m.entity?.name || '';
+    if (name === 'vindicator' || name === 'wither_skeleton' || name === 'hoglin') {
+      total += loadout.tier === 'juggernaut' ? 2.2 : 3.5;
+    } else if (name === 'cave_spider' || name === 'vex' || name === 'blaze') {
+      total += loadout.tier === 'juggernaut' ? 1.4 : 2.2;
+    } else if (LIGHT_HORDE_MOBS.has(name)) {
+      lightMeleeSeen += 1;
+      // 3 con đầu tính đầy đủ, từ con thứ 4 trở đi khi có Kiếm chém quét chỉ cộng thêm trọng số nhỏ!
+      const base = isHeavyArmor ? 0.65 : 1.0;
+      const crowdFactor = loadout.isSword && lightMeleeSeen > 3 ? 0.45 : 0.85;
+      total += base * crowdFactor;
+    } else {
+      total += isHeavyArmor ? 0.9 : 1.2;
+    }
+  }
+
+  for (let i = 0; i < rangedDangerous.length; i++) {
+    const r = rangedDangerous[i];
+    const name = r.entity?.name || '';
+    if (name === 'witch') {
+      total += loadout.tier === 'juggernaut' ? 1.8 : 2.8;
+    } else {
+      total += loadout.tier === 'juggernaut' ? 1.1 : 1.8;
+    }
+  }
+
+  if (closestCreeper && closestCreeper.dist <= 6.8) {
+    total += 3.5;
+  }
+
+  return Math.round(total * 100) / 100;
 }
 
 // Hộp 3D 20 x 4 x 20 tính từ vị trí bot: X trong [-10, +10], Z trong [-10, +10], Y trong [-2, +2]
@@ -689,6 +816,8 @@ function createSurvivalController(bot, deps) {
   let pvpRetaliateUntil = 0;
   const lastPlayerSwingAt = new Map();
 
+  let lastFastWeaponEquipAt = 0;
+
   const pvpSkills = createPvpSkillsController(bot, {
     log,
     isAlive,
@@ -700,7 +829,7 @@ function createSurvivalController(bot, deps) {
     isOpenToSky,
     triggerShortJump,
     setLookTarget,
-    equipBestWeapon: () => equipBestGearIfAvailable({ includeWeapon: true }),
+    equipBestWeapon: () => equipBestWeaponFast(),
   });
 
   function isAdminPlayer(name) {
@@ -991,9 +1120,75 @@ function createSurvivalController(bot, deps) {
     return changed;
   }
 
+  /**
+   * Đổi sang vũ khí cận chiến mạnh nhất TỨC THÌ (0ms, không bị kẹt bởi equipBusy hay chờ mặc giáp):
+   * Chặn triệt để tình trạng bot đang cầm cục Obsidian / End Crystal / Cobweb / Táo / Block rác giữa trận PvP!
+   */
+  async function equipBestWeaponFast() {
+    if (isEating || bot.targetDigBlock || !bot.inventory || typeof bot.equip !== 'function') return false;
+    try {
+      const items = bot.inventory.items();
+      if (!items || items.length === 0) return false;
+      const heldScore = getWeaponScore(bot.heldItem);
+      let bestWeapon = null;
+      let bestWeaponScore = heldScore;
+      for (let i = 0; i < items.length; i++) {
+        const sc = getWeaponScore(items[i]);
+        if (sc > bestWeaponScore) {
+          bestWeaponScore = sc;
+          bestWeapon = items[i];
+        }
+      }
+      if (bestWeapon && bestWeapon.name !== bot.heldItem?.name) {
+        lastFastWeaponEquipAt = Date.now();
+        await bot.equip(bestWeapon, 'hand');
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  function hasBetterWeaponThanHeld() {
+    try {
+      const items = bot.inventory?.items?.();
+      if (!items || items.length === 0) return false;
+      const heldScore = getWeaponScore(bot.heldItem);
+      for (let i = 0; i < items.length; i++) {
+        if (getWeaponScore(items[i]) > heldScore) return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  function getActivePvpEnemyEntry(pos) {
+    if (!pos || !bot.players) return null;
+    const now = Date.now();
+    const candidates = [];
+    if (pvpHuntTargetName) candidates.push(pvpHuntTargetName);
+    if (pvpRetaliationEnabled && pvpRetaliateTargetName && now < pvpRetaliateUntil) {
+      candidates.push(pvpRetaliateTargetName);
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const targetLower = String(candidates[i]).toLowerCase();
+      for (const [name, p] of Object.entries(bot.players)) {
+        if (name.toLowerCase() !== targetLower) continue;
+        if (!p || !p.entity || !p.entity.position) continue;
+        if (isPlayerCreativeOrSpectator(bot, name)) continue;
+        const dist = Math.hypot(p.entity.position.x - pos.x, p.entity.position.z - pos.z);
+        return { entity: p.entity, name, dist, isPlayer: true };
+      }
+    }
+    return null;
+  }
+
   async function equipBestGearIfAvailable(options = {}) {
     if (isEating || equipBusy || !bot.inventory || typeof bot.equip !== 'function') return;
-    const includeWeapon = options.includeWeapon !== false;
+    // KHÔNG bao giờ cướp công cụ (cúp/xẻng/rìu) trên tay chính khi bot đang thực hiện đào khối!
+    const includeWeapon = options.includeWeapon !== false && !bot.targetDigBlock;
     equipBusy = true;
     try {
       await equipBestArmorIfAvailable();
@@ -1444,11 +1639,15 @@ function createSurvivalController(bot, deps) {
       const foodLevel = typeof bot.food === 'number' ? bot.food : 20;
       const healthLevel = typeof bot.health === 'number' ? bot.health : 20;
 
-      // Ưu tiên 1: Nếu máu thấp (<= 13) và có Táo Vàng -> ăn NGAY kể cả khi thanh đói đang đầy 20/20!
-      if (healthLevel <= 13) {
+      // Ưu tiên 1: Nếu máu thấp (<= 14.5 khi đang PvP người chơi, hoặc <= 13.5 bình thường) và có Táo Vàng -> ăn NGAY kể cả khi đói đầy 20/20!
+      // Khi máu <= 11.5 ưu tiên Táo Vàng Enchanted trước để lấy Absorption IV + Regen II + Resistance I!
+      const inPvpFight = Boolean(pvpHuntTargetName || (pvpRetaliationEnabled && pvpRetaliateTargetName));
+      const gappleHpThreshold = inPvpFight ? 14.5 : 13.5;
+      if (healthLevel <= gappleHpThreshold) {
         const gapple =
-          items.find((i) => i.name === 'golden_apple') ||
-          items.find((i) => i.name === 'enchanted_golden_apple');
+          healthLevel <= 11.5
+            ? items.find((i) => i.name === 'enchanted_golden_apple') || items.find((i) => i.name === 'golden_apple')
+            : items.find((i) => i.name === 'golden_apple') || items.find((i) => i.name === 'enchanted_golden_apple');
         if (gapple) return gapple;
       }
 
@@ -1555,11 +1754,15 @@ function createSurvivalController(bot, deps) {
     }
 
     const threats = collectCombatThreats(now, true);
+    const pvpEnemy = getActivePvpEnemyEntry(pos);
     const allNear = [...threats.creepers, ...threats.meleeClose, ...threats.rangedActive];
+    if (pvpEnemy && pvpEnemy.dist <= 14.0) {
+      allNear.push(pvpEnemy);
+    }
     if (allNear.length > 0) {
       let escapeYaw = computeMultiThreatAwayYaw(pos, allNear);
-      if (threats.rangedActive.length > 0 || threats.incomingProjectile) {
-        escapeYaw = normalizeAngle(escapeYaw + rangedZigZagDir * 0.9);
+      if (threats.rangedActive.length > 0 || threats.incomingProjectile || pvpEnemy) {
+        escapeYaw = normalizeAngle(escapeYaw + rangedZigZagDir * 0.72);
       }
       steerTowardYaw3D(escapeYaw, false, true, false);
       return;
@@ -1608,6 +1811,7 @@ function createSurvivalController(bot, deps) {
       return false;
     } finally {
       isEating = false;
+      equipBestWeaponFast().catch(() => {});
       equipBestGearIfAvailable().catch(() => {});
     }
   }
@@ -2004,18 +2208,23 @@ function createSurvivalController(bot, deps) {
       threats.meleeClose.length +
       rangedDangerous.length +
       (closestCreeper && closestCreeper.dist <= 6.8 ? 1 : 0);
+    const packThreatWeight = computePackThreatWeight(threats, rangedDangerous, closestCreeper, loadout);
 
-    // 1.5. Chiến thuật thích ứng THỰC TẾ theo trang bị đang mặc/cầm:
-    //  - Đồ yếu (fragile: đồ da / kiếm gỗ / không giáp): 1v1 đánh tốt, gặp >= 2 quái hỗn hợp -> lập tức tách đàn kéo lẻ!
-    //  - Đồ trung bình (standard: giáp sắt + kiếm đá/sắt): gom hàng đánh được 2-3 quái; >= 4 quái -> tách đàn tỉa dần!
-    //  - Đồ mạnh/Boss (tank: giáp kim cương/Netherite + kiếm mạnh): càn quét kiểm soát vòng vây tới 5 quái cùng lúc!
+    // 1.5. Chiến thuật thích ứng THỰC TẾ theo sức mạnh trang bị đang mặc/cầm (tính trọng số quái, KHÔNG đánh đồng Zombie với Vindicator!):
+    //  - Đồ yếu (fragile): 1v1 đánh tốt, gặp >= 2 quái hỗn hợp -> lập tức tách đàn kéo lẻ!
+    //  - Đồ trung bình (standard): cân tốt ~4-5 Zombie hoặc 2-3 quái hỗn hợp.
+    //  - Đồ mạnh (tank: Kim cương/Netherite): càn quét ~14-24 Zombie bằng chém quét!
+    //  - Đồ Boss (juggernaut: Full Netherite/KC + Phù phép / Totem / Táo Vàng Enchanted): càn quét 30-50+ Zombie không bỏ chạy!
     const dangerousLethalMelee = threats.meleeClose.filter((m) => m.isDangerousMelee);
     const shouldFleeLethalMelee =
       dangerousLethalMelee.some(
         (m) =>
-          (m.entity.name === 'vindicator' && (loadout.tier !== 'tank' || (health < 13 && !loadout.hasTotem))) ||
+          (m.entity.name === 'vindicator' &&
+            ((loadout.tier !== 'tank' && loadout.tier !== 'juggernaut') || (health < 11 && !loadout.hasTotem))) ||
           (m.entity.name === 'wither_skeleton' &&
-            (loadout.tier === 'fragile' || dangerousLethalMelee.length >= 2 || (health < 11 && !loadout.hasTotem))) ||
+            (loadout.tier === 'fragile' ||
+              (loadout.tier !== 'juggernaut' && dangerousLethalMelee.length >= 2) ||
+              (health < 10 && !loadout.hasTotem))) ||
           ((m.entity.name === 'cave_spider' || m.entity.name === 'vex') &&
             loadout.tier === 'fragile' &&
             activePackCount >= 2)
@@ -2027,11 +2236,21 @@ function createSurvivalController(bot, deps) {
       (activePackCount >= 2 || health <= 14);
 
     const isOverwhelmedPack =
-      activePackCount > loadout.maxBrawlThreats ||
-      (loadout.tier === 'standard' && threats.meleeClose.length >= 2 && rangedDangerous.length >= 2);
+      packThreatWeight > loadout.maxThreatWeight ||
+      (loadout.tier === 'standard' && threats.meleeClose.length >= 3 && rangedDangerous.length >= 2);
 
+    const eatRetreatThreshold =
+      loadout.tier === 'juggernaut'
+        ? loadout.hasTotem
+          ? 7.0
+          : 9.5
+        : loadout.tier === 'tank'
+          ? 8.5
+          : loadout.tier === 'fragile'
+            ? 11.5
+            : 9.5;
     const needSpaceToEat =
-      health <= (loadout.tier === 'fragile' ? 11.5 : 9.5) &&
+      health <= eatRetreatThreshold &&
       hasEdibleFoodNow &&
       threats.allActiveThreats.length > 0;
 
@@ -2068,7 +2287,7 @@ function createSurvivalController(bot, deps) {
 
     if (canTriggerRetreat) {
       if (now >= retreatUntil) {
-        retreatUntil = now + (needSpaceToEat ? 1600 : loadout.tier === 'fragile' ? 2300 : 1900);
+        retreatUntil = now + (needSpaceToEat ? 1400 : loadout.tier === 'fragile' ? 2300 : 1700);
         if (needSpaceToEat) {
           logStageOnce('RETREAT_EAT', `Máu thấp (${Math.round(health)}/20) — tách khoảng trống ăn hồi máu.`);
         } else if (shouldFleeLethalMelee) {
@@ -2083,7 +2302,7 @@ function createSurvivalController(bot, deps) {
         } else {
           logStageOnce(
             'DISENGAGE_PACK',
-            `Bị vây ${activePackCount} quái vượt ngưỡng trang bị (${loadout.tier}, giáp ${loadout.armorPoints}, tối đa ${loadout.maxBrawlThreats}) — tách đàn kéo lẻ trước khi đánh!`
+            `Bị vây ${activePackCount} quái (trọng số ${packThreatWeight} > ngưỡng ${Math.round(loadout.maxThreatWeight)} của ${loadout.tier}) — tách đàn kéo lẻ!`
           );
         }
       }
@@ -2317,7 +2536,7 @@ function createSurvivalController(bot, deps) {
     if (activeMobId !== target.id) {
       activeMobId = target.id;
       targetAcquiredAt = now;
-      targetFirstSwingAt = now + randomInt(15, 40);
+      targetFirstSwingAt = isPlayerTarget ? now : now + randomInt(15, 40);
       targetBestDist = dist;
       clearChasePath();
       nextAttackCooldownMs = computeNextCooldownMs();
@@ -2413,6 +2632,21 @@ function createSurvivalController(bot, deps) {
       return true;
     }
 
+    // KHÓA VŨ KHÍ LIÊN TỤC TRONG GIAO TRANH:
+    // Nếu không đang thực hiện pha đặt tiện ích / đập Mace / chặt Rìu phá khiên mà tay bot lỡ cầm cục Obsidian/Crystal/Block/Táo
+    // -> LẬP TỨC rút Kiếm mạnh nhất ngay trong 0ms, tuyệt đối không để cầm cục đứng đánh tay không!
+    const handUtilityBusy = Boolean(trickState.handUtilityBusy || pvpSkills.isHandUtilityBusy());
+    if (
+      !handUtilityBusy &&
+      !trickState.wantMaceSmash &&
+      !trickState.wantAxeBreak &&
+      !isEating &&
+      now - lastFastWeaponEquipAt >= 140 &&
+      hasBetterWeaponThanHeld()
+    ) {
+      void equipBestWeaponFast();
+    }
+
     setLookTarget(aimYaw, aimPitch);
 
     const los = dist <= 2.9 ? true : hasLineOfSightToEntity(pos, target);
@@ -2501,21 +2735,56 @@ function createSurvivalController(bot, deps) {
           }
         }
       }
+    } else if (isPlayerTarget) {
+      // CHÂN PvP NGƯỜI CHƠI CHỦ ĐỘNG 100% — KHÔNG BAO GIỜ ĐỨNG YÊN 1 TICK NÀO!
+      // Liên tục strafe vòng cung quanh đối thủ + áp sát chủ động + W-tap sprint-reset + Crit Jump chuẩn đấu kiếm 1.9+!
+      clearChasePath();
+      const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
+      const rightYaw = normalizeAngle(bot.entity.yaw - Math.PI / 2);
+      const leftSafe = isDirectionSafeStep(bot, pos, leftYaw, 0.95, false).safe;
+      const rightSafe = isDirectionSafeStep(bot, pos, rightYaw, 0.95, false).safe;
+      if (combatStrafeDir === -1 && !leftSafe && rightSafe) {
+        combatStrafeDir = 1;
+      } else if (combatStrafeDir === 1 && !rightSafe && leftSafe) {
+        combatStrafeDir = -1;
+      }
+      const goLeft = combatStrafeDir < 0 && leftSafe;
+      const goRight = combatStrafeDir > 0 && rightSafe;
+
+      const wTapping = now < wTapUntil;
+      if (dist < 1.95) {
+        // Quá sát dính người -> lùi nhẹ + lách vòng để giữ góc chém và tránh đối thủ xuyên qua sau lưng
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('back', true);
+      } else if (dist > 2.45) {
+        // Hơi giãn cự ly -> LUÔN tiến áp sát + sprint-strafe, không bao giờ đứng đực chờ wTap!
+        bot.setControlState('back', false);
+        bot.setControlState('forward', true);
+        bot.setControlState('sprint', !shieldActive);
+      } else {
+        // Vùng combo vàng 1.95–2.45 block: W-tap nhịp nhàng + tiến nhẹ nếu không lách ngang được
+        bot.setControlState('back', now < postHitBackUntil && dist < 2.25);
+        bot.setControlState('forward', wTapping || (!goLeft && !goRight));
+        bot.setControlState('sprint', wTapping && !shieldActive);
+      }
+      bot.setControlState('left', goLeft);
+      bot.setControlState('right', goRight);
+
+      if (trickState.wantCritJump && now - lastAttackAt >= nextAttackCooldownMs * 0.68) {
+        triggerShortJump(210);
+      }
     } else if (dist < minSafeDist || now < postHitBackUntil) {
       clearChasePath();
       const awayYaw = Math.atan2(-(pos.x - target.position.x), -(pos.z - target.position.z));
       performSafeBackpedalOrStrafe(pos, awayYaw, antiArrowStrafeDir);
     } else {
-      // Vùng combo vàng 2.5–2.98 block: W-tap đẩy lùi + strafe mượt + nhảy đánh chí mạng 1v1 PvP khi đủ lực
+      // Vùng combo vàng cho mob: W-tap đẩy lùi + strafe mượt + chủ động tiến nhẹ khi > 2.68 (không bao giờ đứng chết trân!)
       clearChasePath();
       const wTapping = now < wTapUntil;
       bot.setControlState('back', false);
-      bot.setControlState('forward', wTapping && dist > 2.52);
-      bot.setControlState('sprint', wTapping && dist > 2.56 && !shieldActive);
-
-      if (trickState.wantCritJump && now - lastAttackAt >= nextAttackCooldownMs * 0.72) {
-        triggerShortJump(200);
-      }
+      bot.setControlState('forward', (wTapping && dist > 2.52) || dist > 2.68);
+      bot.setControlState('sprint', (wTapping && dist > 2.56 && !shieldActive) || (dist > 2.82 && !shieldActive));
 
       let finalStrafe = antiArrowStrafeDir;
       if (finalStrafe === -1) {
@@ -2536,11 +2805,32 @@ function createSurvivalController(bot, deps) {
     const cooldownReady = macePriorityStrike
       ? now - lastAttackAt >= 320
       : now - lastAttackAt >= nextAttackCooldownMs && now >= targetFirstSwingAt;
-    const maxYawAllowed = macePriorityStrike ? 0.78 : 0.58;
-    const maxPitchAllowed = macePriorityStrike ? 0.85 : 0.62;
-    const legalReach = macePriorityStrike ? 3.15 : maxLegalSurfaceReach;
+    const maxYawAllowed = macePriorityStrike ? 0.82 : isPlayerTarget ? 0.75 : 0.62;
+    const maxPitchAllowed = macePriorityStrike ? 0.9 : isPlayerTarget ? 0.85 : 0.68;
+    const legalReach = macePriorityStrike ? 3.15 : isPlayerTarget ? 3.02 : maxLegalSurfaceReach;
 
-    if (los && aim.surfaceDist3D <= legalReach && yawErr < maxYawAllowed && pitchErr < maxPitchAllowed && cooldownReady) {
+    // CHỐT CHẶN AN TOÀN VŨ KHÍ:
+    // Tuyệt đối không vung cục Obsidian / End Crystal / Cobweb / Block / Táo đánh người khi trong túi đang có Kiếm/Rìu!
+    const heldWeaponScore = getWeaponScore(bot.heldItem);
+    const holdingWrongItemWithBetterWeapon =
+      !macePriorityStrike &&
+      !trickState.wantAxeBreak &&
+      heldWeaponScore === 0 &&
+      hasBetterWeaponThanHeld();
+
+    if (holdingWrongItemWithBetterWeapon && !handUtilityBusy) {
+      void equipBestWeaponFast();
+    }
+
+    if (
+      !handUtilityBusy &&
+      !holdingWrongItemWithBetterWeapon &&
+      los &&
+      aim.surfaceDist3D <= legalReach &&
+      yawErr < maxYawAllowed &&
+      pitchErr < maxPitchAllowed &&
+      cooldownReady
+    ) {
       releaseShield();
       lastAttackAt = now;
       nextAttackCooldownMs = computeNextCooldownMs();
@@ -2553,8 +2843,8 @@ function createSurvivalController(bot, deps) {
         } catch {
           // ignore
         }
-      } else if (!macePriorityStrike && dist >= (isRangedTarget ? 1.6 : 2.1)) {
-        wTapUntil = now + 100;
+      } else if (!macePriorityStrike && dist >= (isRangedTarget ? 1.6 : 1.95)) {
+        wTapUntil = now + 115;
         try {
           bot.setControlState('back', false);
           bot.setControlState('forward', true);
@@ -2580,11 +2870,12 @@ function createSurvivalController(bot, deps) {
       }
 
       if (isCreeperTarget) {
-        // Vừa tung đòn hất văng Creeper -> lập tức lùi giãn cách ~850ms để ngòi nổ tắt hẳn!
         creeperRetreatUntil = now + 850;
         creeperCloseSince.delete(target.id);
-      } else if (!isRangedTarget && !macePriorityStrike && dist < 2.85) {
+      } else if (!isRangedTarget && !isPlayerTarget && !macePriorityStrike && dist < 2.85) {
         postHitBackUntil = now + randomInt(160, 230);
+      } else if (isPlayerTarget && !macePriorityStrike && dist < 2.05) {
+        postHitBackUntil = now + randomInt(90, 140);
       }
     }
 
@@ -2618,17 +2909,25 @@ function createSurvivalController(bot, deps) {
     if (edibleNow && now >= nextEatRetryAt) {
       const hpNow = typeof bot.health === 'number' ? bot.health : 20;
       const foodNow = typeof bot.food === 'number' ? bot.food : 20;
-      const nearbyFight = findClosestImmediateThreat(8.5, 14.5) || Boolean(pvpHuntTargetName || pvpRetaliateTargetName);
-      const urgentEat = hpNow <= 13 || foodNow <= 9 || !nearbyFight;
+      const pvpEnemy = getActivePvpEnemyEntry(pos);
+      const nearbyFight = findClosestImmediateThreat(8.5, 14.5) || Boolean(pvpEnemy);
+      const isGappleFood = EMERGENCY_HEAL_FOODS.has(edibleNow.name);
+      const urgentHpCut = pvpEnemy && isGappleFood ? 14.5 : 13;
+      const urgentEat = hpNow <= urgentHpCut || foodNow <= 9 || !nearbyFight;
 
       if (urgentEat) {
-        const threat = findClosestImmediateThreat(3.8, 0);
-        if (threat && threat.entity?.position) {
+        const mobThreat = findClosestImmediateThreat(3.8, 0);
+        const closeThreat =
+          pvpEnemy && pvpEnemy.dist <= 4.2 && (!mobThreat || pvpEnemy.dist < mobThreat.dist)
+            ? pvpEnemy
+            : mobThreat;
+        if (closeThreat && closeThreat.entity?.position) {
           if (eatKiteStartedAt === 0) eatKiteStartedAt = now;
-          if (now - eatKiteStartedAt < 900) {
+          const kiteMs = closeThreat.isPlayer ? 620 : 900;
+          if (now - eatKiteStartedAt < kiteMs) {
             const awayYaw = Math.atan2(
-              -(pos.x - threat.entity.position.x),
-              -(pos.z - threat.entity.position.z)
+              -(pos.x - closeThreat.entity.position.x),
+              -(pos.z - closeThreat.entity.position.z)
             );
             steerTowardYaw3D(awayYaw, true, true, false);
             return true;
@@ -2792,6 +3091,7 @@ module.exports = {
   getWeaponTier,
   getShieldRemainingDurability,
   assessCombatLoadout,
+  computePackThreatWeight,
   computeOptimalHitboxAim,
   computeMultiThreatAwayYaw,
   computeThreatAngularSpread,

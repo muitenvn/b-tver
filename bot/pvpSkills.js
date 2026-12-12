@@ -12,8 +12,11 @@
 //     trong tầm đập, hỗ trợ nhảy Wind Charge + bay cánh Elytra đập Mace!)
 //   + Đinh ba Riptide lướt nước/mưa (lướt áp sát hoặc phóng lên trời đập Mace)
 //   + Bọc Totem tay phụ tức thì khi Totem vừa vỡ
+//   + Crystal PvP (đặt Obsidian + End Crystal + kích nổ tức thì theo vật lý che chân an toàn tự thân!)
 //   + Nhảy đánh chí mạng (Crit), nén khoảng cách bằng Ender Pearl / Cobweb
 // =============================================================================
+
+const { Vec3 } = require('vec3');
 
 const ZERO_DAMAGE_GROUND_BLOCKS = new Set([
   'water',
@@ -301,18 +304,66 @@ function createPvpSkillsController(bot, deps) {
   let lastTridentThrowAt = 0;
   let lastPearlAt = 0;
   let lastCobwebAt = 0;
+  let cobwebBusy = false;
+  let cobwebBackoffUntil = 0;
+  let lastCrystalAt = 0;
+  let crystalBusy = false;
+  let crystalFailStreak = 0;
+  let crystalBackoffUntil = 0;
   let lastAxeBreakAt = 0;
   let lastTotemSwapAt = 0;
   const targetShieldBrokenUntil = new Map();
+
+  function toVec3(face) {
+    if (!face) return new Vec3(0, 1, 0);
+    if (typeof face.plus === 'function' && typeof face.scaled === 'function') return face;
+    return new Vec3(Number(face.x) || 0, Number(face.y) || 0, Number(face.z) || 0);
+  }
+
+  /**
+   * Đặt khối / kích hoạt mặt khối TỐC ĐỘ CAO KHÔNG BAO GIỜ TREO 5 GIÂY như bot.placeBlock/placeEntity mặc định của Mineflayer!
+   * - Ưu tiên bot._genericPlace (gửi gói block_place trực tiếp, trả về ngay lập tức).
+   * - Nếu không có _genericPlace, bọc bot.placeBlock bằng timeout cứng <= timeoutMs để không bao giờ kẹt tay cầm cục block!
+   */
+  async function placeFaceFastNoHang(referenceBlock, face, timeoutMs = 200) {
+    if (!referenceBlock) return false;
+    const faceVec = toVec3(face);
+    try {
+      if (typeof bot._genericPlace === 'function') {
+        await Promise.race([
+          bot._genericPlace(referenceBlock, faceVec, { forceLook: true, swingArm: 'right' }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('place_timeout')), timeoutMs)),
+        ]);
+        return true;
+      }
+      if (typeof bot.placeBlock === 'function') {
+        await Promise.race([
+          bot.placeBlock(referenceBlock, faceVec),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('place_timeout')), timeoutMs)),
+        ]);
+        return true;
+      }
+      if (typeof bot.activateBlock === 'function') {
+        await Promise.race([
+          bot.activateBlock(referenceBlock, faceVec),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('place_timeout')), timeoutMs)),
+        ]);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
 
   function findAdjacentWallForLadder(pos, groundTopY) {
     const bx = Math.floor(pos.x);
     const bz = Math.floor(pos.z);
     const dirs = [
-      { dx: 1, dz: 0, face: { x: -1, y: 0, z: 0 } },
-      { dx: -1, dz: 0, face: { x: 1, y: 0, z: 0 } },
-      { dx: 0, dz: 1, face: { x: 0, y: 0, z: -1 } },
-      { dx: 0, dz: -1, face: { x: 0, y: 0, z: 1 } },
+      { dx: 1, dz: 0, face: new Vec3(-1, 0, 0) },
+      { dx: -1, dz: 0, face: new Vec3(1, 0, 0) },
+      { dx: 0, dz: 1, face: new Vec3(0, 0, -1) },
+      { dx: 0, dz: -1, face: new Vec3(0, 0, 1) },
     ];
     for (let dy = 0; dy <= 1; dy++) {
       const checkY = Math.floor(groundTopY) + dy;
@@ -426,17 +477,15 @@ function createPvpSkillsController(bot, deps) {
         };
         log('MLG', `MLG đáp đất 0% sát thương bằng ${item.name} (cách đất ${groundInfo.heightAboveGround.toFixed(1)} block)!`);
       } else if (spec.kind === 'place_wall' && wallInfo?.wallBlock) {
-        if (typeof bot.placeBlock === 'function') {
-          await bot.placeBlock(wallInfo.wallBlock, wallInfo.face).catch(() => {});
-        }
+        await placeFaceFastNoHang(wallInfo.wallBlock, wallInfo.face, 180);
         log('MLG', `MLG bám tường bằng ${item.name} giảm sát thương rơi!`);
       } else {
         if (spec.kind === 'place_top_sneak') {
           scaffoldingSneakUntil = Date.now() + 650;
           bot.setControlState('sneak', true);
         }
-        if (typeof bot.placeBlock === 'function' && groundInfo.block) {
-          await bot.placeBlock(groundInfo.block, { x: 0, y: 1, z: 0 }).catch(() => {});
+        if (groundInfo.block) {
+          await placeFaceFastNoHang(groundInfo.block, new Vec3(0, 1, 0), 180);
         }
         const tierLabel = spec.tier === 1 ? '0% sát thương' : `giảm ${Math.round(spec.damageReduction * 100)}% sát thương (dự phòng khi không có đồ 0%)`;
         log('MLG', `Đáp đất bằng ${item.name} (${tierLabel}) ở độ cao ${groundInfo.heightAboveGround.toFixed(1)} block!`);
@@ -445,6 +494,9 @@ function createPvpSkillsController(bot, deps) {
       // ignore server reject
     } finally {
       clutchBusy = false;
+      if (typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
     }
   }
 
@@ -858,43 +910,339 @@ function createPvpSkillsController(bot, deps) {
   }
 
   /**
-   * Đặt mạng nhện khóa chân đối thủ PvP ở cự ly gần (chỉ dùng khi còn >= 2 cobweb hoặc đã có xô nước MLG!).
+   * Đặt mạng nhện khóa chân đối thủ PvP ở cự ly trung bình (2.8–4.0 block, KHÔNG phá nhịp khi đang chém giáp lá cà sát mặt!).
    */
   async function tryCobwebTrapAsync(target, dist, now) {
-    if (now - lastCobwebAt < 5500 || dist < 1.9 || dist > 3.7) return false;
+    if (cobwebBusy || crystalBusy || clutchBusy || elytraState || riptideBusy) return false;
+    if (now < cobwebBackoffUntil || now - lastCobwebAt < 7500 || dist < 2.8 || dist > 4.0) return false;
     const items = typeof bot.inventory?.items === 'function' ? bot.inventory.items() : [];
     const cobweb = items.find((it) => it && it.name === 'cobweb');
     if (!cobweb) return false;
     const hasWater = Boolean(findItemByName(bot, 'water_bucket') || findItemByName(bot, 'powder_snow_bucket'));
     if (!hasWater && (cobweb.count || 1) < 2) return false;
 
-    const belowTarget = getBlockSafe(
-      bot,
-      Math.floor(target.position.x),
-      Math.floor(target.position.y - 0.1),
-      Math.floor(target.position.z)
-    );
+    const tx = Math.floor(target.position.x);
+    const ty = Math.floor(target.position.y);
+    const tz = Math.floor(target.position.z);
+    const feetAtTarget = getBlockSafe(bot, tx, ty, tz);
+    if (feetAtTarget && !isPassableBlock(feetAtTarget)) return false;
+    const belowTarget = getBlockSafe(bot, tx, ty - 1, tz);
     if (!belowTarget || !isSolidBlock(belowTarget)) return false;
 
+    cobwebBusy = true;
     lastCobwebAt = now;
     try {
       await bot.equip(cobweb, 'hand');
-      if (typeof bot.placeBlock === 'function') {
-        await bot.placeBlock(belowTarget, { x: 0, y: 1, z: 0 }).catch(() => {});
+      const ok = await placeFaceFastNoHang(belowTarget, new Vec3(0, 1, 0), 160);
+      if (ok) {
+        log('PVP', `Đặt mạng nhện khóa chân ${target.username || target.name}!`);
+      } else {
+        cobwebBackoffUntil = Date.now() + 9000;
       }
-      log('PVP', `Đặt mạng nhện khóa chân ${target.username || target.name}!`);
+      return ok;
+    } catch {
+      cobwebBackoffUntil = Date.now() + 9000;
+      return false;
+    } finally {
+      cobwebBusy = false;
       if (typeof equipBestWeapon === 'function') {
         Promise.resolve(equipBestWeapon()).catch(() => {});
       }
-      return true;
+    }
+  }
+
+  /**
+   * Kiểm tra an toàn tự thân cho vụ nổ End Crystal:
+   * Trong Minecraft Java, sát thương nổ tính từ tâm crystal tới CHÂN thực thể.
+   * Nếu chân bot nằm NGANG HOẶC THẤP HƠN mặt trên khối obsidian (pos.y <= crystalY + 0.08),
+   * khối obsidian sẽ chặn ~75–85% sát thương nổ cho bot trong khi đối phương đứng cao hơn lĩnh trọn sát thương!
+   */
+  function isCrystalBlastSafeForBot(pos, crystalX, crystalY, crystalZ, hasTotem) {
+    const botDist = Math.hypot(crystalX - pos.x, crystalY - pos.y, crystalZ - pos.z);
+    if (botDist < 1.55) return false;
+    const feetProtected = pos.y <= crystalY + 0.08;
+    if (feetProtected && botDist >= 1.75) return true;
+    if (botDist >= 3.35) return true;
+    if (hasTotem && botDist >= 2.35 && pos.y <= crystalY + 0.85) return true;
+    return false;
+  }
+
+  function findDetonatableCrystal(pos, target, hasTotem) {
+    if (!bot.entities || !pos || !target?.position) return null;
+    let best = null;
+    let bestScore = -Infinity;
+    for (const id of Object.keys(bot.entities)) {
+      const e = bot.entities[id];
+      if (!e || !e.position) continue;
+      const n = String(e.name || '').toLowerCase();
+      if (n !== 'end_crystal' && n !== 'ender_crystal') continue;
+      const distBot = Math.hypot(e.position.x - pos.x, e.position.y - (pos.y + 1.2), e.position.z - pos.z);
+      if (distBot > 4.6) continue;
+      const distTarget = Math.hypot(
+        e.position.x - target.position.x,
+        e.position.y - target.position.y,
+        e.position.z - target.position.z
+      );
+      if (distTarget > 4.8) continue;
+      if (!isCrystalBlastSafeForBot(pos, e.position.x, e.position.y, e.position.z, hasTotem)) continue;
+      const score = 10 - distTarget * 2.2 + (pos.y <= e.position.y + 0.08 ? 3.5 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Tìm tọa độ đặt/nổ End Crystal tối ưu quanh chân mục tiêu:
+   * - Ưu tiên tận dụng khối obsidian/bedrock có sẵn sát chân mục tiêu
+   * - Nếu chưa có, chọn ô trống sát chân mục tiêu (có mặt tựa rắn) để đặt obsidian -> đặt end_crystal -> kích nổ!
+   */
+  function findBestCrystalSpot(pos, target, hasObsidian, hasTotem) {
+    if (!pos || !target?.position) return null;
+    const tx = Math.floor(target.position.x);
+    const ty = Math.floor(target.position.y);
+    const tz = Math.floor(target.position.z);
+
+    let bestSpot = null;
+    let bestScore = -Infinity;
+
+    for (let dy = -1; dy <= 0; dy++) {
+      const by = ty + dy;
+      const crystalY = by + 1.0;
+      // Trên mặt đất phẳng, Obsidian đặt ở by = ty (ngang chân) -> End Crystal ở by + 1 (ngang bụng, sát thương rất mạnh!)
+      if (crystalY > target.position.y + 1.15) continue;
+
+      for (let dx = -2; dx <= 2; dx++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          const bx = tx + dx;
+          const bz = tz + dz;
+          const cx = bx + 0.5;
+          const cz = bz + 0.5;
+
+          const distBotEye = Math.hypot(cx - pos.x, crystalY - (pos.y + 1.62), cz - pos.z);
+          if (distBotEye > 4.45) continue;
+
+          const distTarget = Math.hypot(cx - target.position.x, crystalY - target.position.y, cz - target.position.z);
+          if (distTarget < 0.75 || distTarget > 4.1) continue;
+
+          if (!isCrystalBlastSafeForBot(pos, cx, crystalY, cz, hasTotem)) continue;
+
+          // Kiểm tra khoảng không đặt crystal (by + 1) phải trống và không đè trúng hitbox mục tiêu/bot
+          const aboveBlk = getBlockSafe(bot, bx, by + 1, bz);
+          if (aboveBlk && !isPassableBlock(aboveBlk)) continue;
+
+          const horizTarget = Math.hypot(cx - target.position.x, cz - target.position.z);
+          if (horizTarget < 0.85 && Math.abs(crystalY - target.position.y) < 1.8) continue;
+          const horizBot = Math.hypot(cx - pos.x, cz - pos.z);
+          if (horizBot < 0.95 && Math.abs(crystalY - pos.y) < 1.8) continue;
+
+          const baseBlk = getBlockSafe(bot, bx, by, bz);
+          if (!baseBlk) continue;
+
+          const isExistingObs = baseBlk.name === 'obsidian' || baseBlk.name === 'bedrock';
+          let supportBlk = null;
+          let supportFace = null;
+
+          if (!isExistingObs) {
+            if (!hasObsidian || !isPassableBlock(baseBlk)) continue;
+            const neighborOffsets = [
+              { ox: 0, oy: -1, oz: 0, face: new Vec3(0, 1, 0) },
+              { ox: 1, oy: 0, oz: 0, face: new Vec3(-1, 0, 0) },
+              { ox: -1, oy: 0, oz: 0, face: new Vec3(1, 0, 0) },
+              { ox: 0, oy: 0, oz: 1, face: new Vec3(0, 0, -1) },
+              { ox: 0, oy: 0, oz: -1, face: new Vec3(0, 0, 1) },
+            ];
+            for (let k = 0; k < neighborOffsets.length; k++) {
+              const nb = neighborOffsets[k];
+              const ref = getBlockSafe(bot, bx + nb.ox, by + nb.oy, bz + nb.oz);
+              if (ref && isSolidBlock(ref)) {
+                supportBlk = ref;
+                supportFace = nb.face;
+                break;
+              }
+            }
+            if (!supportBlk) continue;
+          }
+
+          const feetProtected = pos.y <= crystalY + 0.08;
+          const score =
+            (isExistingObs ? 6.0 : 0) +
+            (feetProtected ? 4.5 : 0) +
+            (4.5 - distTarget) * 2.4 -
+            Math.max(0, 2.2 - horizBot) * 2.0;
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestSpot = {
+              x: bx,
+              y: by,
+              z: bz,
+              crystalY,
+              isExistingObs,
+              baseBlk,
+              supportBlk,
+              supportFace,
+              distTarget,
+              feetProtected,
+            };
+          }
+        }
+      }
+    }
+
+    return bestSpot;
+  }
+
+  /**
+   * Thực thi combo Crystal PvP siêu tốc (< 180ms, KHÔNG BAO GIỜ treo tay cầm cục block!):
+   * 1. Nếu có End Crystal đã đặt sẵn gần đối thủ & an toàn -> đập nổ NGAY bằng vũ khí đang cầm (không đổi tay!).
+   * 2. Nếu chưa có -> chỉ thử đặt khi không bị back-off; dùng gói đặt trực tiếp không treo 5s;
+   *    nếu đặt thất bại -> lập tức rút lại Kiếm + back-off 4.5s–10s để tập trung chém kiếm ăn tươi nuốt sống đối thủ!
+   */
+  async function tryCrystalPvpAsync(target, now) {
+    if (crystalBusy || cobwebBusy || clutchBusy || elytraState || riptideBusy || windBounceBusy) return false;
+    if (now - lastCrystalAt < 560) return false;
+
+    const pos = bot.entity?.position;
+    if (!pos || !target?.position) return false;
+
+    const health = typeof bot.health === 'number' ? bot.health : 20;
+    const hasTotem =
+      bot.inventory?.slots?.[45]?.name === 'totem_of_undying' ||
+      Boolean(findItemByName(bot, 'totem_of_undying'));
+
+    if (!hasTotem && health < 13) return false;
+
+    // 1. Có End Crystal đang lơ lửng ngay gần đối thủ -> ĐẬP NỔ TỨC THÌ (không đổi tay bỏ kiếm!)
+    const existingCrystal = findDetonatableCrystal(pos, target, hasTotem);
+    if (existingCrystal) {
+      lastCrystalAt = now;
+      try {
+        const dx = existingCrystal.position.x - pos.x;
+        const dy = existingCrystal.position.y + 0.5 - (pos.y + 1.62);
+        const dz = existingCrystal.position.z - pos.z;
+        const yaw = Math.atan2(-dx, -dz);
+        const pitch = Math.max(-1.2, Math.min(1.2, Math.atan2(dy, Math.max(0.25, Math.hypot(dx, dz)))));
+        setLookTarget(yaw, pitch);
+        if (typeof bot.look === 'function') {
+          await bot.look(yaw, pitch, true).catch(() => {});
+        }
+        bot.attack(existingCrystal);
+        crystalFailStreak = 0;
+        log('PVP', `Crystal PvP: kích nổ End Crystal sẵn có sát ${target.username || target.name}!`);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    // Nếu vừa đặt Crystal/Obsidian xịt gần đây -> tạm nghỉ để tập trung chém kiếm, KHÔNG rút cục ra liên tục!
+    if (now < crystalBackoffUntil) return false;
+
+    // Không bỏ kiếm ra đặt Obsidian khi đối thủ đang đứng dán mặt chém kiếm (< 2.35 block)!
+    const targetDist = Math.hypot(target.position.x - pos.x, target.position.z - pos.z);
+    if (targetDist < 2.35 || targetDist > 4.7) return false;
+
+    const crystalItem = findItemByName(bot, 'end_crystal');
+    if (!crystalItem) return false;
+    const obsidianItem = findItemByName(bot, 'obsidian');
+
+    const spot = findBestCrystalSpot(pos, target, Boolean(obsidianItem), hasTotem);
+    if (!spot) return false;
+
+    crystalBusy = true;
+    lastCrystalAt = now;
+    let detonated = false;
+    try {
+      ensureTotemOffhandUrgent(now);
+
+      // Bước A: Đặt Obsidian cực nhanh không treo (chờ tối đa 85ms kiểm tra block)
+      if (!spot.isExistingObs) {
+        if (!obsidianItem || !spot.supportBlk) {
+          return false;
+        }
+        await bot.equip(obsidianItem, 'hand');
+        await placeFaceFastNoHang(spot.supportBlk, spot.supportFace, 140);
+        await new Promise((r) => setTimeout(r, 75));
+      }
+
+      if (!isAlive() || isShuttingDown()) return false;
+      const obsBlock = getBlockSafe(bot, spot.x, spot.y, spot.z);
+      if (!obsBlock || (obsBlock.name !== 'obsidian' && obsBlock.name !== 'bedrock')) {
+        // Server từ chối đặt Obsidian (hoặc có người đứng che) -> hủy NGAY và đổi lại Kiếm!
+        crystalFailStreak += 1;
+        crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 10000 : 4500);
+        return false;
+      }
+
+      // Bước B: Đặt End Crystal bằng gói trực tiếp (KHÔNG dùng bot.placeEntity bị treo 5 giây!)
+      const freshCrystal = findItemByName(bot, 'end_crystal');
+      if (!freshCrystal) return false;
+      await bot.equip(freshCrystal, 'hand');
+
+      const curPos = bot.entity.position;
+      const dx = spot.x + 0.5 - curPos.x;
+      const dy = spot.y + 1.0 - (curPos.y + 1.62);
+      const dz = spot.z + 0.5 - curPos.z;
+      const yaw = Math.atan2(-dx, -dz);
+      const pitch = Math.max(-1.45, Math.min(1.45, Math.atan2(dy, Math.max(0.25, Math.hypot(dx, dz)))));
+      setLookTarget(yaw, pitch);
+      if (typeof bot.look === 'function') {
+        await bot.look(yaw, pitch, true).catch(() => {});
+      }
+
+      const placedOk = await placeFaceFastNoHang(obsBlock, new Vec3(0, 1, 0), 140);
+      if (!placedOk && typeof bot.activateBlock === 'function') {
+        await Promise.race([
+          bot.activateBlock(obsBlock, new Vec3(0, 1, 0)),
+          new Promise((r) => setTimeout(r, 100)),
+        ]).catch(() => {});
+      }
+
+      // Bước C: Chờ tối đa 120ms (3 nhịp x 40ms) và ĐẬP KÍCH NỔ NGAY LẬP TỨC!
+      for (let waitStep = 0; waitStep < 3; waitStep++) {
+        await new Promise((r) => setTimeout(r, 40));
+        if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
+        const spawned = findDetonatableCrystal(bot.entity.position, target, hasTotem);
+        if (spawned) {
+          try {
+            bot.attack(spawned);
+            detonated = true;
+            crystalFailStreak = 0;
+            log(
+              'PVP',
+              `Crystal PvP: đặt & kích nổ End Crystal tại (${spot.x}, ${spot.y + 1}, ${spot.z}) ${spot.feetProtected ? '(che chân an toàn)' : '(cự ly an toàn)'} vào ${target.username || target.name}!`
+            );
+          } catch {
+            // ignore
+          }
+          break;
+        }
+      }
+
+      if (!detonated) {
+        crystalFailStreak += 1;
+        crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 10000 : 4500);
+      }
+      return detonated;
     } catch {
+      crystalFailStreak += 1;
+      crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 10000 : 4500);
       return false;
+    } finally {
+      crystalBusy = false;
+      // LUÔN trả lại Kiếm mạnh nhất NGAY LẬP TỨC sau mọi pha Crystal (thành công hay thất bại)!
+      if (typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
     }
   }
 
   /**
    * Quyết định thủ thuật PvP tối ưu trước nhịp đánh (Mace Smash đúng điều kiện, Phá khiên bằng Rìu,
-   * Bay cánh Elytra / Wind Charge / Riptide / Pearl / Cobweb khi có đủ đồ!).
+   * Crystal PvP, Bay cánh Elytra / Wind Charge / Riptide / Pearl / Cobweb khi có đủ đồ!).
    * Trả về:
    *  - { handledMovement: true } nếu đang thực hiện pha bay Elytra / Riptide
    *  - { handledMovement: false, wantMaceSmash, wantAxeBreak, wantCritJump }
@@ -944,54 +1292,65 @@ function createPvpSkillsController(bot, deps) {
       }
     }
 
-    // 3. Khởi động các combo di chuyển / thiết lập Mace khi CÓ ĐỦ ĐỒ:
+    // 3. Khởi động các combo di chuyển / thiết lập Mace / Crystal khi CÓ ĐỦ ĐỒ (tuyệt đối không chạy chồng 2 kỹ năng đổi tay cùng lúc!):
+    const anyHandTrickBusy = clutchBusy || crystalBusy || cobwebBusy || windBounceBusy || riptideBusy;
     const health = typeof bot.health === 'number' ? bot.health : 20;
     const openSkyHere = isOpenToSky(bot, pos.x, Math.floor(pos.y + 0.15), pos.z, 18);
 
-    // 3a. Bay cánh Elytra + Pháo hoa đập Mace (chỉ khi đủ Elytra + Firework + Mace, trời thoáng, đủ máu/Totem)
-    if (
-      !isPackFight &&
-      maceItem &&
-      dist >= 5.5 &&
-      dist <= 26 &&
-      openSkyHere &&
-      bot.entity.onGround &&
-      (health > 11 || bot.inventory?.slots?.[45]?.name === 'totem_of_undying') &&
-      now - lastElytraDiveAt >= 9000 &&
-      findItemByName(bot, 'elytra') &&
-      findItemByName(bot, 'firework_rocket')
-    ) {
-      void startElytraMaceDiveAsync(target, now);
-      return { handledMovement: true };
-    }
+    if (!anyHandTrickBusy) {
+      // 3a. Bay cánh Elytra + Pháo hoa đập Mace (chỉ khi đủ Elytra + Firework + Mace, trời thoáng, đủ máu/Totem)
+      if (
+        !isPackFight &&
+        maceItem &&
+        dist >= 6.5 &&
+        dist <= 26 &&
+        openSkyHere &&
+        bot.entity.onGround &&
+        (health > 11 || bot.inventory?.slots?.[45]?.name === 'totem_of_undying') &&
+        now - lastElytraDiveAt >= 9000 &&
+        findItemByName(bot, 'elytra') &&
+        findItemByName(bot, 'firework_rocket')
+      ) {
+        void startElytraMaceDiveAsync(target, now);
+        return { handledMovement: true };
+      }
 
-    // 3b. Lướt Đinh ba Riptide (trong nước/trời mưa) — phóng lên cao đập Mace hoặc lướt thẳng áp sát!
-    if (dist >= 5.0 && dist <= 18.0 && now - lastRiptideAt >= 2800 && findRiptideTrident(bot)) {
-      const launchForMace = Boolean(maceItem && openSkyHere && dist <= 11.0);
-      void tryRiptideDashAsync(target, now, launchForMace);
-    }
-
-    // 3c. Nhảy Wind Charge + Mace Smash (khi có Wind Charge + Mace & ở cự ly 2.0–6.5 block trên mặt đất)
-    if (
-      !isPackFight &&
-      maceItem &&
-      dist >= 2.0 &&
-      dist <= 6.5 &&
-      bot.entity.onGround &&
-      now - lastWindBounceAt >= 3500 &&
-      findItemByName(bot, 'wind_charge')
-    ) {
-      void tryWindChargeMaceBounceAsync(target, now);
-    }
-
-    // 3d. Thủ thuật riêng cho PvP với Người chơi: Pearl áp sát, Đinh ba Loyalty tầm xa, Cobweb khóa chân
-    if (isPlayerTarget) {
-      if (dist >= 12 && dist <= 28 && now - lastPearlAt >= 6500) {
-        void tryPearlGapCloseAsync(target, dist, now);
-      } else if (dist >= 7.5 && dist <= 18 && now - lastTridentThrowAt >= 3800) {
-        void tryLoyaltyTridentThrowAsync(target, now);
-      } else if (dist >= 2.0 && dist <= 3.6 && now - lastCobwebAt >= 5500) {
-        void tryCobwebTrapAsync(target, dist, now);
+      // 3b. Lướt Đinh ba Riptide (trong nước/trời mưa) — phóng lên cao đập Mace hoặc lướt thẳng áp sát!
+      if (dist >= 5.0 && dist <= 18.0 && now - lastRiptideAt >= 2800 && findRiptideTrident(bot)) {
+        const launchForMace = Boolean(maceItem && openSkyHere && dist <= 11.0);
+        void tryRiptideDashAsync(target, now, launchForMace);
+      } else if (
+        // 3c. Nhảy Wind Charge + Mace Smash (khi có Wind Charge + Mace ở cự ly 2.8–6.5 block trên mặt đất)
+        !isPackFight &&
+        maceItem &&
+        dist >= 2.8 &&
+        dist <= 6.5 &&
+        bot.entity.onGround &&
+        now - lastWindBounceAt >= 4200 &&
+        findItemByName(bot, 'wind_charge')
+      ) {
+        void tryWindChargeMaceBounceAsync(target, now);
+      } else if (
+        // 3d. Crystal PvP:
+        // - Nếu có sẵn End Crystal lơ lửng -> đập nổ ngay (không đổi tay!)
+        // - Nếu chưa có -> CHỈ đặt ở cự ly 2.35–4.7 block & không bị back-off, KHÔNG cướp kiếm khi đang chém dán mặt!
+        (isPlayerTarget || isPackFight) &&
+        dist >= 1.9 &&
+        dist <= 4.8 &&
+        now - lastCrystalAt >= 560 &&
+        (findDetonatableCrystal(pos, target, true) ||
+          (dist >= 2.35 && now >= crystalBackoffUntil && findItemByName(bot, 'end_crystal')))
+      ) {
+        void tryCrystalPvpAsync(target, now);
+      } else if (isPlayerTarget) {
+        // 3e. Thủ thuật riêng cho PvP với Người chơi: Pearl áp sát, Đinh ba Loyalty tầm xa, Cobweb khóa chân tầm trung
+        if (dist >= 12 && dist <= 28 && now - lastPearlAt >= 6500) {
+          void tryPearlGapCloseAsync(target, dist, now);
+        } else if (dist >= 7.5 && dist <= 18 && now - lastTridentThrowAt >= 3800) {
+          void tryLoyaltyTridentThrowAsync(target, now);
+        } else if (dist >= 2.8 && dist <= 4.0 && now >= cobwebBackoffUntil && now - lastCobwebAt >= 7500) {
+          void tryCobwebTrapAsync(target, dist, now);
+        }
       }
     }
 
@@ -999,11 +1358,12 @@ function createPvpSkillsController(bot, deps) {
     const wantCritJump = Boolean(
       isPlayerTarget &&
       !isPackFight &&
-      dist >= 2.35 &&
-      dist <= 3.1 &&
-      health > 12 &&
+      dist >= 1.9 &&
+      dist <= 3.0 &&
+      health > 11 &&
       bot.entity.onGround &&
-      !maceSwapActive
+      !maceSwapActive &&
+      !anyHandTrickBusy
     );
 
     return {
@@ -1011,6 +1371,7 @@ function createPvpSkillsController(bot, deps) {
       wantMaceSmash: false,
       wantAxeBreak: false,
       wantCritJump,
+      handUtilityBusy: clutchBusy || crystalBusy || cobwebBusy || windBounceBusy || riptideBusy,
     };
   }
 
@@ -1039,7 +1400,16 @@ function createPvpSkillsController(bot, deps) {
     windBounceBusy = false;
     elytraState = null;
     riptideBusy = false;
+    cobwebBusy = false;
+    cobwebBackoffUntil = 0;
+    crystalBusy = false;
+    crystalFailStreak = 0;
+    crystalBackoffUntil = 0;
     targetShieldBrokenUntil.clear();
+  }
+
+  function isHandUtilityBusy() {
+    return clutchBusy || crystalBusy || cobwebBusy || windBounceBusy || riptideBusy || Boolean(elytraState);
   }
 
   return {
@@ -1048,7 +1418,11 @@ function createPvpSkillsController(bot, deps) {
     ensureTotemOffhandUrgent,
     onAxeHitTarget,
     getCurrentFallDistance,
-    isBusy: () => clutchBusy || Boolean(elytraState) || windBounceBusy || riptideBusy,
+    findBestCrystalSpot,
+    isCrystalBlastSafeForBot,
+    tryCrystalPvpAsync,
+    isHandUtilityBusy,
+    isBusy: () => isHandUtilityBusy(),
     reset,
   };
 }

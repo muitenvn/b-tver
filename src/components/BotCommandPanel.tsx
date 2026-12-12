@@ -263,11 +263,13 @@ export function BotCommandPanel({
                     ? 'Đang giữ đồ chờ người yêu cầu quay lại'
                     : activeTask.type === 'pvp'
                       ? 'Đang chiến đấu PvP theo lệnh quản trị viên'
-                      : activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa'
+                      : activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa' || activeTask.state === 'dump_tpa'
                         ? 'Đang đứng yên chờ chấp nhận /tpa'
-                        : activeTask.type === 'hold'
-                          ? 'Đang đứng yên tại chỗ (sẵn sàng nhận đồ)'
-                          : 'Đang thực thi lệnh'}
+                        : activeTask.type === 'dump_unused'
+                          ? 'Đang tới vứt đồ không dùng vào người nhận'
+                          : activeTask.type === 'hold'
+                            ? 'Đang đứng yên tại chỗ (sẵn sàng nhận đồ)'
+                            : 'Đang thực thi lệnh'}
                 </span>
                 <span className="text-[#5b7166]" aria-hidden="true">
                   ·
@@ -289,7 +291,7 @@ export function BotCommandPanel({
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              {activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa' ? (
+              {activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa' || activeTask.state === 'dump_tpa' ? (
                 <button
                   type="button"
                   disabled={!botReady || busy}
@@ -582,6 +584,17 @@ export function BotCommandPanel({
               >
                 Xin /tpa (!tpa)
               </button>
+              <button
+                type="button"
+                disabled={!botReady || busy}
+                onClick={() => {
+                  const who = targetPlayer.trim() || effectiveDefaultOwner;
+                  void dispatch(who ? `!vutdo ${who}` : '!vutdo', who || undefined);
+                }}
+                className="min-h-[42px] cursor-pointer whitespace-nowrap rounded-lg border border-[#e3b341]/50 bg-[#211b0d] px-3.5 py-2 text-[13px] font-semibold text-[#e3b341] transition-colors hover:border-[#e3b341] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Vứt đồ dư (!vutdo)
+              </button>
             </div>
           </form>
 
@@ -713,7 +726,7 @@ export function BotCommandPanel({
           </form>
 
           <p className="text-[12px] leading-relaxed text-[#8ca397]">
-            Bot tự tận dụng trang bị có trong túi: đập Chùy (Mace) khi đang rơi trúng mục tiêu dưới chân, bay Elytra + pháo hoa, lướt Đinh ba Riptide, ném Đinh ba Loyalty, rìu phá khiên, tự đổi Totem và đáp đất giảm/triệt tiêu sát thương rơi (ưu tiên nước, tuyết bột, slime, mạng nhện, wind charge trước rơm).
+            Bot tự tận dụng trang bị có trong túi: Crystal PvP (Obsidian + End Crystal che chân an toàn), đập Chùy (Mace) khi rơi trúng mục tiêu dưới chân, bay Elytra + pháo hoa, lướt Đinh ba Riptide, ném Đinh ba Loyalty, rìu phá khiên, tự đổi Totem và đáp đất giảm/triệt tiêu sát thương rơi (ưu tiên nước, tuyết bột, slime, mạng nhện, wind charge trước rơm).
           </p>
         </div>
       ) : null}
@@ -724,6 +737,14 @@ export function BotCommandPanel({
             Gõ các lệnh dưới đây trực tiếp vào chat Minecraft (bắt buộc có dấu <span className="font-mono text-[#e8f1ec]">!</span> đầu dòng) hoặc gửi kín ở ô trên. Bot thực thi lặng lẽ không spam chat công cộng:
           </p>
           <div className="space-y-1.5 font-mono">
+            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+              <span className="text-[#27d884]">!help / !trogiup</span>
+              <span className="font-sans text-[#9cb0a5]">Tự động gửi kín danh sách đầy đủ tất cả lệnh đang hỗ trợ qua /msg</span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+              <span className="text-[#e3b341]">!vutdo [tên] / !drop</span>
+              <span className="font-sans text-[#9cb0a5]">Giữ lại giáp/vũ khí/cúp/đồ ăn & tới vứt hết đồ dư vào bạn (xa &ge;100 block tự /tpa)</span>
+            </div>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
               <span className="text-[#27d884]">!di bac 30</span>
               <span className="font-sans text-[#9cb0a5]">Đi 30 block về hướng Bắc (bac/nam/dong/tay)</span>

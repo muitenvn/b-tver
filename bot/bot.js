@@ -464,10 +464,40 @@ if (process.stdin) {
 // =============================================================================
 // 5. Cảm biến không gian 3D Micro-A* & hành vi di chuyển tự nhiên (512MB / 0.1 vCPU)
 // =============================================================================
-async function equipBestToolForBlock(bot, block) {
-  if (!block || !block.name) return;
-  const n = block.name;
-  let priority = null;
+function getToolEfficiencyLevel(item) {
+  if (!item) return 0;
+  try {
+    if (Array.isArray(item.enchants)) {
+      for (let i = 0; i < item.enchants.length; i++) {
+        const e = item.enchants[i];
+        const n = String(e?.name || e?.id || '').toLowerCase().replace(/^minecraft:/, '');
+        if (n === 'efficiency') return Number(e.lvl || e.level || 1);
+      }
+    }
+    const nbtEnch = item.nbt?.value?.Enchantments?.value?.value;
+    if (Array.isArray(nbtEnch)) {
+      for (let i = 0; i < nbtEnch.length; i++) {
+        const idRaw = String(nbtEnch[i]?.id?.value || '').toLowerCase().replace(/^minecraft:/, '');
+        if (idRaw === 'efficiency') return Number(nbtEnch[i]?.lvl?.value || 1);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+function getPreferredToolCategoryForBlock(block) {
+  if (!block || !block.name) return null;
+  const n = String(block.name).toLowerCase();
+  const mat = String(block.material || '').toLowerCase();
+
+  if (n === 'cobweb' || n === 'bamboo') return 'sword';
+  if (mat.includes('pickaxe')) return 'pickaxe';
+  if (mat.includes('shovel')) return 'shovel';
+  if (mat.includes('axe')) return 'axe';
+  if (mat.includes('hoe')) return 'hoe';
+
   if (
     n.includes('stone') ||
     n.includes('deepslate') ||
@@ -480,10 +510,33 @@ async function equipBestToolForBlock(bot, block) {
     n.includes('terracotta') ||
     n.includes('calcite') ||
     n.includes('coal') ||
-    n.includes('brick')
+    n.includes('brick') ||
+    n.includes('basalt') ||
+    n.includes('blackstone') ||
+    n.includes('netherrack') ||
+    n.includes('obsidian') ||
+    n.includes('dripstone') ||
+    n.includes('prismarine') ||
+    n.includes('quartz') ||
+    n.includes('amethyst') ||
+    n.includes('magma') ||
+    n.includes('concrete') ||
+    n.includes('copper') ||
+    n.includes('iron_block') ||
+    n.includes('gold_block') ||
+    n.includes('diamond_block') ||
+    n.includes('emerald_block') ||
+    n.includes('netherite_block') ||
+    n.includes('anvil') ||
+    n.includes('furnace') ||
+    n.includes('rail') ||
+    n.includes('lantern') ||
+    n.includes('chain') ||
+    n.includes('ice')
   ) {
-    priority = ['netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe', 'wooden_pickaxe'];
-  } else if (
+    return 'pickaxe';
+  }
+  if (
     n.includes('dirt') ||
     n.includes('grass') ||
     n.includes('sand') ||
@@ -491,28 +544,167 @@ async function equipBestToolForBlock(bot, block) {
     n.includes('clay') ||
     n.includes('snow') ||
     n.includes('mud') ||
-    n.includes('podzol')
+    n.includes('podzol') ||
+    n.includes('mycelium') ||
+    n.includes('soul_soil')
   ) {
-    priority = ['netherite_shovel', 'diamond_shovel', 'iron_shovel', 'stone_shovel', 'wooden_shovel'];
-  } else if (n.includes('log') || n.includes('wood') || n.includes('plank')) {
-    priority = ['netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe'];
+    return 'shovel';
   }
+  if (
+    n.includes('log') ||
+    n.includes('wood') ||
+    n.includes('plank') ||
+    n.includes('stem') ||
+    n.includes('hyphae') ||
+    n.includes('chest') ||
+    n.includes('fence') ||
+    n.includes('crafting_table') ||
+    n.includes('bookshelf')
+  ) {
+    return 'axe';
+  }
+  if (
+    n.includes('leaves') ||
+    n.includes('hay_block') ||
+    n.includes('sponge') ||
+    n.includes('sculk') ||
+    n.includes('wart_block') ||
+    n.includes('moss')
+  ) {
+    return 'hoe';
+  }
+  return null;
+}
 
-  if (!priority) return;
-  try {
-    const items = bot.inventory.items();
-    for (let i = 0; i < priority.length; i++) {
-      const found = items.find((it) => it.name === priority[i]);
-      if (found) {
-        if (!bot.heldItem || bot.heldItem.name !== found.name) {
-          await bot.equip(found, 'hand');
+const TOOL_MATERIAL_RANK = {
+  netherite: 6,
+  diamond: 5,
+  golden: 4.5, // Vàng đào cực nhanh nhưng độ bền thấp hơn kim cương
+  iron: 4,
+  stone: 3,
+  wooden: 2,
+};
+
+async function equipBestToolForBlock(bot, block) {
+  if (!block || !block.name || !bot?.inventory) return { equipped: false, hasProperTool: false };
+  const category = getPreferredToolCategoryForBlock(block);
+  const items = typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+
+  let bestTool = null;
+  let bestScore = -1;
+
+  // 1. Ưu tiên công cụ khớp đúng loại vật liệu (pickaxe/shovel/axe/hoe) + điểm Efficiency
+  if (category) {
+    const suffix = `_${category}`;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name) continue;
+      if (it.name.endsWith(suffix)) {
+        const prefix = it.name.slice(0, -suffix.length);
+        const baseRank = TOOL_MATERIAL_RANK[prefix] || 1;
+        const effBonus = getToolEfficiencyLevel(it) * 1.4;
+        const sc = baseRank * 10 + effBonus;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestTool = it;
         }
-        return;
       }
     }
-  } catch {
-    // ignore
   }
+
+  // 2. Nếu block khai báo harvestTools trong registry Mineflayer mà bước 1 chưa khớp -> dò trực tiếp theo ID công cụ
+  if (!bestTool && block.harvestTools && typeof block.harvestTools === 'object') {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name || it.name.endsWith('_sword')) continue;
+      if (block.harvestTools[it.type]) {
+        const effBonus = getToolEfficiencyLevel(it) * 1.4;
+        const sc = 20 + effBonus;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestTool = it;
+        }
+      }
+    }
+  }
+
+  // 3. Dự phòng thông minh bằng bot.digTime nếu chưa xác định loại (tuyệt đối KHÔNG chọn kiếm trừ cobweb/bamboo!)
+  if (!bestTool && category !== 'sword' && typeof bot.digTime === 'function') {
+    let baseTime = Infinity;
+    try {
+      baseTime = bot.digTime(block);
+    } catch {
+      baseTime = Infinity;
+    }
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name || it.name.endsWith('_sword')) continue;
+      if (
+        it.name.endsWith('_pickaxe') ||
+        it.name.endsWith('_shovel') ||
+        it.name.endsWith('_axe') ||
+        it.name.endsWith('_hoe') ||
+        it.name === 'shears'
+      ) {
+        if (
+          (category === 'pickaxe' && it.name.endsWith('_pickaxe')) ||
+          (category === 'shovel' && it.name.endsWith('_shovel')) ||
+          (category === 'axe' && it.name.endsWith('_axe')) ||
+          (category === 'hoe' && it.name.endsWith('_hoe')) ||
+          (!category && baseTime > 600)
+        ) {
+          bestTool = it;
+          break;
+        }
+      }
+    }
+  }
+
+  if (bestTool) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (bot.heldItem && bot.heldItem.name === bestTool.name) {
+        return { equipped: true, hasProperTool: true, toolName: bestTool.name };
+      }
+      try {
+        await bot.equip(bestTool, 'hand');
+      } catch {
+        // retry once after short yield if inventory busy
+      }
+      if (bot.heldItem && bot.heldItem.name === bestTool.name) {
+        return { equipped: true, hasProperTool: true, toolName: bestTool.name };
+      }
+      await sleep(55);
+    }
+    return {
+      equipped: Boolean(bot.heldItem && bot.heldItem.name === bestTool.name),
+      hasProperTool: true,
+      toolName: bestTool.name,
+    };
+  }
+
+  // 4. TUYỆT ĐỐI KHÔNG CẦM KIẾM ĐỂ ĐÀO BLOCK (kiếm làm hỏng tốc độ đào/mất độ bền kép và không phá được ở nhiều chế độ)!
+  if (category !== 'sword' && bot.heldItem && bot.heldItem.name && bot.heldItem.name.endsWith('_sword')) {
+    try {
+      if (typeof bot.unequip === 'function') {
+        await bot.unequip('hand');
+      } else {
+        const nonWeapon = items.find(
+          (it) =>
+            it &&
+            it.name &&
+            !it.name.endsWith('_sword') &&
+            it.name !== 'mace' &&
+            it.name !== 'bow' &&
+            it.name !== 'crossbow'
+        );
+        if (nonWeapon) await bot.equip(nonWeapon, 'hand');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { equipped: false, hasProperTool: category !== 'pickaxe', toolName: null };
 }
 
 function attachSmartBehaviors(bot) {
@@ -716,7 +908,9 @@ function attachSmartBehaviors(bot) {
       gearEquipTimer = null;
       if (!alive || shuttingDown) return;
       if (survivalController && typeof survivalController.equipBestArmorAndGear === 'function') {
-        survivalController.equipBestArmorAndGear().catch(() => {});
+        // KHÔNG bao giờ cướp mất cúp/xẻng/rìu khỏi tay chính lúc bot đang đào thoát hang hoặc đang thực hiện lệnh !dao!
+        const currentlyDigging = Boolean(carvingBusy || commandEngine.isDigging?.() || bot.targetDigBlock);
+        survivalController.equipBestArmorAndGear({ includeWeapon: !currentlyDigging }).catch(() => {});
       }
     }, delayMs);
   }
@@ -905,9 +1099,18 @@ function attachSmartBehaviors(bot) {
             break;
           }
           try {
-            await equipBestToolForBlock(bot, b);
+            const toolInfo = await equipBestToolForBlock(bot, b);
+            // Nếu là đá cứng mà trong túi không có cúp (hoặc tay vẫn đang cầm kiếm) -> bỏ qua hướng đá này để không đứng đập vô ích!
+            if (getPreferredToolCategoryForBlock(b) === 'pickaxe' && !toolInfo.hasProperTool) {
+              digFailed = true;
+              break;
+            }
             targetYaw = dir.yaw;
             await bot.lookAt(b.position.offset(0.5, 0.5, 0.5), false);
+            // Xác nhận lần cuối tay không bị đổi về kiếm trước khi vung cúp đào
+            if (toolInfo.toolName && bot.heldItem?.name !== toolInfo.toolName) {
+              await equipBestToolForBlock(bot, b);
+            }
             await bot.dig(b, true);
             await sleep(randomInt(110, 200));
           } catch {
@@ -1393,10 +1596,11 @@ function attachSmartBehaviors(bot) {
     recordVisitedZone(pos.x, pos.z);
     areaSensor.update(pos, now);
 
-    // Định kỳ kiểm tra & tự mặc giáp/vũ khí tốt nhất trong túi (nhẹ ~0 CPU nếu đã mặc đủ)
+    // Định kỳ kiểm tra & tự mặc giáp/vũ khí tốt nhất trong túi (KHÔNG đổi tay chính lúc đang đào!)
     if (now - lastArmorAutoEquipAt >= 4500 && !survivalController.isBusy()) {
       lastArmorAutoEquipAt = now;
-      survivalController.equipBestArmorAndGear().catch(() => {});
+      const currentlyDigging = Boolean(carvingBusy || commandEngine.isDigging?.() || bot.targetDigBlock);
+      survivalController.equipBestArmorAndGear({ includeWeapon: !currentlyDigging }).catch(() => {});
     }
 
     // 0. Thời gian làm quen tự nhiên sau khi vào server (đứng nhìn xung quanh 1.8 - 3.6 giây thay vì chạy ngay tick 0)
