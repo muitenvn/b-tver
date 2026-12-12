@@ -253,6 +253,187 @@ function getWeaponScore(item) {
   return (WEAPON_PRIORITY.length - idx) * 10 + getItemEnchantBonus(item);
 }
 
+const ARMOR_VALUE_MAP = {
+  leather_helmet: 1, leather_chestplate: 3, leather_leggings: 2, leather_boots: 1,
+  golden_helmet: 2, golden_chestplate: 5, golden_leggings: 3, golden_boots: 1,
+  chainmail_helmet: 2, chainmail_chestplate: 5, chainmail_leggings: 4, chainmail_boots: 1,
+  turtle_helmet: 2,
+  iron_helmet: 2, iron_chestplate: 6, iron_leggings: 5, iron_boots: 2,
+  diamond_helmet: 3, diamond_chestplate: 8, diamond_leggings: 6, diamond_boots: 3,
+  netherite_helmet: 3, netherite_chestplate: 8, netherite_leggings: 6, netherite_boots: 3,
+};
+
+/**
+ * Tính độ bền còn lại của khiên (Minecraft vanilla: 336). Trả về 0 nếu không phải khiên hoặc đã hỏng.
+ */
+function getShieldRemainingDurability(item) {
+  if (!item || item.name !== 'shield') return 0;
+  const maxDur =
+    typeof item.maxDurability === 'number' && item.maxDurability > 0
+      ? item.maxDurability
+      : 336;
+  let used = 0;
+  if (typeof item.durabilityUsed === 'number' && item.durabilityUsed >= 0) {
+    used = item.durabilityUsed;
+  } else if (typeof item.nbt?.value?.Damage?.value === 'number') {
+    used = item.nbt.value.Damage.value;
+  } else if (typeof item.metadata === 'number' && item.metadata > 0) {
+    used = item.metadata;
+  }
+  return Math.max(0, maxDur - used);
+}
+
+/**
+ * Phân cấp sức mạnh vũ khí thực tế:
+ * 0 = tay không / dụng cụ yếu
+ * 1 = kiếm gỗ, kiếm vàng, rìu gỗ, rìu đá (đồ đầu game yếu)
+ * 2 = kiếm đá, kiếm sắt, rìu sắt, rìu vàng, đinh ba (trung bình)
+ * 3 = kiếm/rìu kim cương hoặc Netherite (đồ mạnh/boss)
+ */
+function getWeaponTier(item) {
+  if (!item || !item.name) return 0;
+  const n = item.name;
+  if (n === 'netherite_sword' || n === 'diamond_sword' || n === 'netherite_axe' || n === 'diamond_axe') {
+    return 3;
+  }
+  if (n === 'iron_sword' || n === 'stone_sword' || n === 'iron_axe' || n === 'golden_axe' || n === 'trident') {
+    return 2;
+  }
+  if (n === 'wooden_sword' || n === 'golden_sword' || n === 'wooden_axe' || n === 'stone_axe') {
+    return 1;
+  }
+  return 0;
+}
+
+function countItemEnchants(item) {
+  if (!item) return 0;
+  try {
+    if (Array.isArray(item.enchants)) return item.enchants.length;
+    const nbtEnch = item.nbt?.value?.Enchantments?.value?.value;
+    if (Array.isArray(nbtEnch)) return nbtEnch.length;
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+/**
+ * Đánh giá toàn diện trang bị THỰC TẾ bot đang mặc/cầm ở thời điểm hiện tại:
+ * giáp + phù phép, cấp vũ khí, khiên còn dùng được hay không (còn độ bền & không bị vô hiệu hóa),
+ * Totem, Táo Vàng, thức ăn -> tự quyết định tư thế chiến đấu ('fragile' | 'standard' | 'tank').
+ */
+function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
+  let armorPoints = 0;
+  let armorEnchantCount = 0;
+  let hasTotem = false;
+  let shieldRemaining = 0;
+  let hasGoldenApple = false;
+  let hasGoodFood = false;
+  let bestInvWeapon = null;
+  let bestInvWeaponScore = -1;
+
+  try {
+    const slots = bot?.inventory?.slots;
+    if (slots) {
+      for (let i = 5; i <= 8; i++) {
+        const piece = slots[i];
+        if (!piece || !piece.name) continue;
+        if (ARMOR_VALUE_MAP[piece.name]) {
+          armorPoints += ARMOR_VALUE_MAP[piece.name];
+        }
+        armorEnchantCount += countItemEnchants(piece);
+      }
+      const offhand = slots[45];
+      if (offhand) {
+        if (offhand.name === 'totem_of_undying') hasTotem = true;
+        if (offhand.name === 'shield') {
+          shieldRemaining = getShieldRemainingDurability(offhand);
+        }
+      }
+    }
+
+    const items = typeof bot?.inventory?.items === 'function' ? bot.inventory.items() : [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name) continue;
+      if (it.name === 'golden_apple' || it.name === 'enchanted_golden_apple') {
+        hasGoldenApple = true;
+        hasGoodFood = true;
+      } else if (!HARMFUL_FOOD_NAMES.has(it.name) && !LAST_RESORT_FOOD_NAMES.has(it.name)) {
+        if (FALLBACK_SAFE_FOOD_PRIORITY[it.name] !== undefined || bot?.registry?.foodsByName?.[it.name]) {
+          hasGoodFood = true;
+        }
+      }
+      const wSc = getWeaponScore(it);
+      if (wSc > bestInvWeaponScore) {
+        bestInvWeaponScore = wSc;
+        bestInvWeapon = it;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const held = bot?.heldItem || null;
+  const heldScore = getWeaponScore(held);
+  const heldTier = getWeaponTier(held);
+  const bestInvTier = getWeaponTier(bestInvWeapon);
+  const weaponTier = Math.max(heldTier, bestInvTier);
+  const weaponScore = Math.max(heldScore, bestInvWeaponScore);
+  const weaponName = heldScore >= bestInvWeaponScore ? (held?.name || null) : (bestInvWeapon?.name || null);
+  const isSword = Boolean(held?.name && held.name.endsWith('_sword'));
+  const hasWeapon = weaponTier >= 1;
+
+  const armorEnchantBonus = Math.min(6, armorEnchantCount * 0.75);
+  const effectiveArmor = armorPoints + armorEnchantBonus;
+
+  const shieldDisabled = now < shieldDisabledUntil;
+  const hasUsableShield = shieldRemaining > 0 && !shieldDisabled;
+
+  const health = typeof bot?.health === 'number' ? bot.health : 20;
+
+  let tier = 'fragile';
+  if (effectiveArmor >= 15 && weaponTier >= 3) {
+    tier = 'tank';
+  } else if (effectiveArmor >= 8 && weaponTier >= 2) {
+    tier = 'standard';
+  }
+
+  // Hạ cấp chiến thuật tức thì nếu máu tụt thấp và không cầm Totem bảo hiểm
+  if (health <= 8.5 && !hasTotem) {
+    if (tier === 'tank') tier = 'standard';
+    else if (tier === 'standard') tier = 'fragile';
+  }
+
+  let maxBrawlThreats = 1;
+  if (tier === 'tank') {
+    maxBrawlThreats = effectiveArmor >= 19 || hasTotem ? 5 : 4;
+  } else if (tier === 'standard') {
+    maxBrawlThreats = health <= 11 && !hasTotem ? 2 : 3;
+  } else {
+    maxBrawlThreats = 1;
+  }
+
+  return {
+    armorPoints,
+    armorEnchantBonus,
+    effectiveArmor,
+    weaponName,
+    weaponScore,
+    weaponTier,
+    isSword,
+    hasWeapon,
+    hasTotem,
+    shieldRemaining,
+    shieldDisabled,
+    hasUsableShield,
+    hasGoldenApple,
+    hasGoodFood,
+    tier,
+    maxBrawlThreats,
+  };
+}
+
 // Hộp 3D 20 x 4 x 20 tính từ vị trí bot: X trong [-10, +10], Z trong [-10, +10], Y trong [-2, +2]
 const HUNT_HALF_XZ = 10;
 const HUNT_HALF_Y = 2;
@@ -343,6 +524,74 @@ function computeMultiThreatAwayYaw(pos, threats) {
   return Math.atan2(-repX, -repZ);
 }
 
+/**
+ * Đo góc bao vây của bầy quái quanh bot & tìm khe hở rộng nhất (openGapYaw) để vòng cung gom toàn bộ quái về 1 phía trước mặt.
+ */
+function computeThreatAngularSpread(pos, threats) {
+  if (!pos || !Array.isArray(threats) || threats.length < 2) {
+    return { spreadRad: 0, openGapYaw: 0, isSurrounded: false };
+  }
+  const angles = [];
+  for (let i = 0; i < threats.length; i++) {
+    const tp = threats[i]?.entity?.position || threats[i]?.position;
+    if (!tp) continue;
+    const dx = tp.x - pos.x;
+    const dz = tp.z - pos.z;
+    if (Math.hypot(dx, dz) < 0.05) continue;
+    angles.push(Math.atan2(-dx, -dz));
+  }
+  if (angles.length < 2) {
+    return { spreadRad: 0, openGapYaw: 0, isSurrounded: false };
+  }
+  angles.sort((a, b) => a - b);
+
+  const TWO_PI = Math.PI * 2;
+  let maxGap = -1;
+  let openGapYaw = 0;
+  for (let i = 0; i < angles.length; i++) {
+    const cur = angles[i];
+    const next = i + 1 < angles.length ? angles[i + 1] : angles[0] + TWO_PI;
+    const gap = next - cur;
+    if (gap > maxGap) {
+      maxGap = gap;
+      let mid = cur + gap / 2;
+      while (mid > Math.PI) mid -= TWO_PI;
+      while (mid < -Math.PI) mid += TWO_PI;
+      openGapYaw = mid;
+    }
+  }
+
+  const spreadRad = Math.max(0, TWO_PI - maxGap);
+  // Bị kẹp sườn / bọc hậu khi bầy quái trải rộng hơn ~123 độ (2.15 rad)
+  return {
+    spreadRad,
+    openGapYaw,
+    isSurrounded: spreadRad > 2.15,
+  };
+}
+
+/**
+ * Tính chiều strafe (-1 trái, +1 phải, 0 giữ nguyên, null khi bị kẹp 2 đầu) để dùng quái cận chiến làm "lá chắn thịt"
+ * chắn giữa bot và xạ thủ (Skeleton/Pillager) -> đỡ tên tự nhiên và kích hoạt quái tự bắn nhau!
+ */
+function computeMeatShieldStrafeDir(pos, meleeTarget, shooter, normalizeAngleFn) {
+  const mp = meleeTarget?.entity?.position || meleeTarget?.position;
+  const sp = shooter?.entity?.position || shooter?.position;
+  if (!pos || !mp || !sp) return null;
+
+  const yawM = Math.atan2(-(mp.x - pos.x), -(mp.z - pos.z));
+  const yawS = Math.atan2(-(sp.x - pos.x), -(sp.z - pos.z));
+  const rel = normalizeAngleFn(yawS - yawM);
+  const absRel = Math.abs(rel);
+
+  // Xạ thủ nằm ngược phía sau lưng -> đang bị kẹp 2 đầu, cần lách thoát khe mở thay vì đứng chắn
+  if (absRel > 2.15) return null;
+  // Quái cận chiến đã nằm gần như thẳng hàng giữa bot và xạ thủ -> giữ góc!
+  if (absRel < 0.16) return 0;
+  // Minecraft yaw: +yaw là bên trái -> xạ thủ lệch trái so với quái cận chiến thì bot lách PHẢI (+1) để đưa quái chắn ngang!
+  return rel > 0 ? 1 : -1;
+}
+
 function createSurvivalController(bot, deps) {
   const {
     config,
@@ -387,6 +636,7 @@ function createSurvivalController(bot, deps) {
   let postHitBackUntil = 0;
   let shieldBlockingUntil = 0;
   let shieldCooldownUntil = 0;
+  let shieldDisabledUntil = 0;
   let shieldActive = false;
   let lastKnownHealth = typeof bot.health === 'number' ? bot.health : 20;
   let lastDamagedAt = 0;
@@ -394,17 +644,75 @@ function createSurvivalController(bot, deps) {
   let rangedZigZagUntil = 0;
   let lastProjectileFlipAt = 0;
 
+  function hasAxeThreatNear(pos, maxDist = 5.5) {
+    if (!pos || !bot.entities) return false;
+    for (const id of Object.keys(bot.entities)) {
+      const e = bot.entities[id];
+      if (!e || e === bot.entity || !e.position) continue;
+      const dist = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
+      const dy = Math.abs(e.position.y - pos.y);
+      if (dist > maxDist || dy > 3.5) continue;
+      if (e.name === 'vindicator') return true;
+      if (e.type === 'player' || e.name === 'player') {
+        const mainHandName = e.heldItem?.name || e.equipment?.[0]?.name || '';
+        if (mainHandName.endsWith('_axe')) return true;
+      }
+    }
+    return false;
+  }
+
   if (bot && typeof bot.on === 'function') {
     bot.on('health', () => {
       if (!isAlive() || isShuttingDown()) return;
+      const now = Date.now();
       const h = typeof bot.health === 'number' ? bot.health : lastKnownHealth;
       if (h < lastKnownHealth - 0.1) {
-        lastDamagedAt = Date.now();
+        lastDamagedAt = now;
         // Đảo chiều né ngay khi trúng tên/đòn để cắt hướng ngắm của quái tầm xa
         rangedZigZagDir = -rangedZigZagDir;
         rangedZigZagUntil = lastDamagedAt + randomInt(420, 740);
+
+        // Nếu đang giơ khiên mà vẫn mất máu: kiểm tra ngay khiên có vừa vỡ hoặc bị rìu (player/Vindicator) phá không!
+        if (shieldActive) {
+          if (!hasHealthyShieldInOffhand()) {
+            releaseShield();
+            log('COMBAT', 'Khiên vừa vỡ hoặc không còn ở tay phụ — lập tức hạ thế đỡ, chuyển sang né di chuyển!');
+            equipBestGearIfAvailable({ includeWeapon: false }).catch(() => {});
+          } else if (bot.entity?.position && hasAxeThreatNear(bot.entity.position, 5.5)) {
+            shieldDisabledUntil = now + 5200;
+            releaseShield();
+            log('COMBAT', 'Khiên bị đối thủ cầm rìu phá (vô hiệu hóa 5 giây) — không đỡ nữa, chuyển né di chuyển!');
+          }
+        }
       }
       lastKnownHealth = h;
+    });
+
+    // Bắt tín hiệu chuẩn Minecraft Java (entity status 30 = SHIELD_DISABLE) khi player/Vindicator chặt rìu vô hiệu hóa khiên
+    bot.on('entityStatus', (entity, status) => {
+      if (!isAlive() || isShuttingDown()) return;
+      if (entity === bot.entity && status === 30) {
+        shieldDisabledUntil = Date.now() + 5200;
+        releaseShield();
+        log('COMBAT', 'Server báo khiên vừa bị vô hiệu hóa 5 giây — hủy đỡ khiên, chuyển hoàn toàn sang né di chuyển!');
+      }
+    });
+  }
+
+  if (bot?._client && typeof bot._client.on === 'function') {
+    bot._client.on('set_cooldown', (packet) => {
+      if (!isAlive() || isShuttingDown() || !packet) return;
+      const ticks = Number(packet.cooldownTicks || 0);
+      if (ticks <= 0) return;
+      const shieldItemId = bot.registry?.itemsByName?.shield?.id;
+      const isShieldPacket =
+        (typeof shieldItemId === 'number' && packet.itemID === shieldItemId) ||
+        (shieldActive && hasHealthyShieldInOffhand());
+      if (isShieldPacket) {
+        shieldDisabledUntil = Date.now() + ticks * 50 + 200;
+        releaseShield();
+        log('COMBAT', `Khiên đang trong thời gian hồi vô hiệu hóa (${(ticks / 20).toFixed(1)}s) — tạm tắt đỡ khiên.`);
+      }
     });
   }
 
@@ -450,10 +758,24 @@ function createSurvivalController(bot, deps) {
 
   let equipBusy = false;
 
-  function hasShieldInOffhand() {
+  function hasHealthyShieldInOffhand() {
     try {
       const offhandSlot = bot.inventory?.slots?.[45];
-      return Boolean(offhandSlot && offhandSlot.name === 'shield');
+      return getShieldRemainingDurability(offhandSlot) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function isShieldUsable(now = Date.now()) {
+    if (now < shieldDisabledUntil) return false;
+    return hasHealthyShieldInOffhand();
+  }
+
+  function hasSpareHealthyShieldInInventory() {
+    try {
+      const items = bot.inventory?.items?.() || [];
+      return items.some((it) => it && it.name === 'shield' && getShieldRemainingDurability(it) > 0);
     } catch {
       return false;
     }
@@ -529,10 +851,18 @@ function createSurvivalController(bot, deps) {
         }
       }
 
-      if (!hasTotemInOffhand() && !hasShieldInOffhand() && items && items.length > 0) {
+      if (!hasTotemInOffhand() && !hasHealthyShieldInOffhand() && items && items.length > 0) {
         const totem = items.find((it) => it.name === 'totem_of_undying');
-        const shield = items.find((it) => it.name === 'shield');
-        const offhandPick = totem || shield;
+        let bestShield = null;
+        let bestShieldDur = 0;
+        for (let i = 0; i < items.length; i++) {
+          const dur = getShieldRemainingDurability(items[i]);
+          if (dur > bestShieldDur) {
+            bestShieldDur = dur;
+            bestShield = items[i];
+          }
+        }
+        const offhandPick = totem || bestShield;
         if (offhandPick) {
           await bot.equip(offhandPick, 'off-hand');
           log('GEAR', `Đã cầm tay phụ: ${offhandPick.name}.`);
@@ -546,7 +876,15 @@ function createSurvivalController(bot, deps) {
   }
 
   function raiseShieldBriefly(durationMs, now) {
-    if (isEating || !hasShieldInOffhand() || shieldActive || now < shieldCooldownUntil) return false;
+    if (
+      isEating ||
+      !isShieldUsable(now) ||
+      shieldActive ||
+      now < shieldCooldownUntil ||
+      (bot.entity?.position && hasAxeThreatNear(bot.entity.position, 5.5))
+    ) {
+      return false;
+    }
     try {
       if (typeof bot.activateItem === 'function') {
         bot.setControlState('sprint', false);
@@ -560,31 +898,6 @@ function createSurvivalController(bot, deps) {
       shieldActive = false;
     }
     return false;
-  }
-
-  const ARMOR_VALUE_MAP = {
-    leather_helmet: 1, leather_chestplate: 3, leather_leggings: 2, leather_boots: 1,
-    golden_helmet: 2, golden_chestplate: 5, golden_leggings: 3, golden_boots: 1,
-    chainmail_helmet: 2, chainmail_chestplate: 5, chainmail_leggings: 4, chainmail_boots: 1,
-    turtle_helmet: 2,
-    iron_helmet: 2, iron_chestplate: 6, iron_leggings: 5, iron_boots: 2,
-    diamond_helmet: 3, diamond_chestplate: 8, diamond_leggings: 6, diamond_boots: 3,
-    netherite_helmet: 3, netherite_chestplate: 8, netherite_leggings: 6, netherite_boots: 3,
-  };
-
-  function getEquippedArmorPoints() {
-    let pts = 0;
-    try {
-      const slots = bot.inventory?.slots;
-      if (!slots) return 0;
-      for (let i = 5; i <= 8; i++) {
-        const name = slots[i]?.name;
-        if (name && ARMOR_VALUE_MAP[name]) pts += ARMOR_VALUE_MAP[name];
-      }
-    } catch {
-      // ignore
-    }
-    return pts;
   }
 
   /**
@@ -1258,6 +1571,9 @@ function createSurvivalController(bot, deps) {
         const isBaby = Boolean(e.isBaby || (typeof e.height === 'number' && e.height < 1.2));
         const isDangerousMelee =
           e.name === 'vindicator' || e.name === 'wither_skeleton' || e.name === 'cave_spider' || e.name === 'vex';
+        // Quái tốc độ cao bám chân (Zombie con, Nhện, Nhện hang, Vex) cần xử lý trước trong trận đánh đông!
+        const isFastDisruptor =
+          isBaby || e.name === 'spider' || e.name === 'cave_spider' || e.name === 'vex';
         const detectRadius = isDangerousMelee ? 9.5 : 8.0;
         if (dist <= detectRadius && dyAbs <= 3.8) {
           const los = dist <= 7.0 ? hasLineOfSightToEntity(pos, e) : true;
@@ -1266,6 +1582,7 @@ function createSurvivalController(bot, deps) {
             dist,
             dy: dyAbs,
             isBaby,
+            isFastDisruptor,
             isRanged: false,
             isDangerousMelee,
             los,
@@ -1274,7 +1591,7 @@ function createSurvivalController(bot, deps) {
               62 -
               dist * 4.4 +
               (dist <= 3.4 ? 22 : 0) +
-              (isBaby ? 9 : 0) +
+              (isFastDisruptor ? (dist <= 5.0 ? 13 : 7) : 0) +
               (isDangerousMelee ? 10 : 0) +
               (los ? 4 : -14),
           };
@@ -1406,8 +1723,22 @@ function createSurvivalController(bot, deps) {
     const now = Date.now();
     const health = typeof bot.health === 'number' ? bot.health : 20;
 
-    if (shieldActive && now >= shieldBlockingUntil) {
+    const loadout = assessCombatLoadout(bot, now, shieldDisabledUntil);
+    const axeThreatNear = hasAxeThreatNear(pos, 5.5);
+
+    // Tuyệt đối không bao giờ giữ thế đỡ khiên nếu không cầm khiên, khiên vỡ, bị rìu phá, hoặc đang gặp đối thủ cầm rìu!
+    if (shieldActive && (!loadout.hasUsableShield || axeThreatNear || now >= shieldBlockingUntil)) {
       releaseShield();
+    }
+
+    // Nếu vừa vỡ/mất khiên ở tay phụ mà trong túi vẫn còn khiên dự phòng lành -> tự đeo lên (không thay Totem)
+    if (
+      !loadout.hasTotem &&
+      !loadout.hasUsableShield &&
+      !loadout.shieldDisabled &&
+      hasSpareHealthyShieldInInventory()
+    ) {
+      equipBestGearIfAvailable({ includeWeapon: false }).catch(() => {});
     }
 
     if (now > rangedZigZagUntil) {
@@ -1424,9 +1755,7 @@ function createSurvivalController(bot, deps) {
       rangedZigZagUntil = now + randomInt(360, 600);
     }
 
-    const armorPoints = getEquippedArmorPoints();
-    const hasWeapon = getWeaponScore(bot.heldItem) >= 20;
-    const hasStrongGear = armorPoints >= 12 && getWeaponScore(bot.heldItem) >= 80;
+    const hasWeapon = loadout.hasWeapon;
     const hasEdibleFoodNow = Boolean(findEdibleFood());
 
     // 1. Ưu tiên TỐI THƯỢNG: Tránh vùng thuốc độc/răng Evoker/cá nóc & quái SIÊU NGUY HIỂM (Warden, Ravager, Evoker, Piglin Brute...)
@@ -1462,28 +1791,41 @@ function createSurvivalController(bot, deps) {
       return true;
     }
 
-    // 1b. Xử lý CREEPER kiểu PvP THẬT (Đánh đẩy lùi W-tap + Lùi giãn cách ngắt ngòi nổ, CHỈ chạy hẳn khi đang phồng sắp nổ hoặc bị vây!)
+    // 1b. Xử lý CREEPER kiểu PvP THẬT (Đánh đẩy lùi W-tap + Lùi ngắt ngòi nổ; trong bầy hỗn hợp không bao giờ đứng gần Creeper!)
     const closestCreeper = threats.creepers[0] || null;
     if (closestCreeper) {
-      const creeperSwelling = closestCreeper.fusing || closestCreeper.dist < 2.25;
+      const creeperSwelling = closestCreeper.fusing || closestCreeper.dist < 2.35;
       const creeperInResetRetreat = now < creeperRetreatUntil && closestCreeper.dist < 6.4;
+      const creeperInMixedPack = threats.meleeClose.length >= 1 || threats.rangedActive.length >= 1;
       const unsafeToDuelCreeper =
         emergencyOnly ||
         !config.enableMobCombat ||
         !hasWeapon ||
-        health <= 9 ||
-        threats.meleeClose.length >= 2 ||
-        threats.creepers.length >= 2;
+        (health <= 9 && !loadout.hasTotem) ||
+        threats.creepers.length >= 2 ||
+        (loadout.tier === 'fragile' && creeperInMixedPack) ||
+        threats.meleeClose.length >= 2;
 
-      if (creeperSwelling || creeperInResetRetreat || (unsafeToDuelCreeper && closestCreeper.dist <= 6.8)) {
+      if (
+        creeperSwelling ||
+        creeperInResetRetreat ||
+        (creeperInMixedPack && closestCreeper.dist <= 4.4) ||
+        (unsafeToDuelCreeper && closestCreeper.dist <= 6.8)
+      ) {
         releaseShield();
         clearChasePath();
-        const awayYaw = computeMultiThreatAwayYaw(pos, [...threats.creepers, ...threats.meleeClose]);
+        const creeperGroup = [...threats.creepers, ...threats.meleeClose];
+        const spread = computeThreatAngularSpread(pos, creeperGroup);
+        const awayYaw = spread.isSurrounded
+          ? spread.openGapYaw
+          : computeMultiThreatAwayYaw(pos, creeperGroup);
         logStageOnce(
           'KITE_CREEPER',
           creeperInResetRetreat
             ? 'Vừa hất văng Creeper — lùi giãn cách ngắt ngòi nổ rồi phản công tiếp!'
-            : 'Creeper đang phồng/áp sát — chạy giãn cách an toàn ngắt ngòi nổ!'
+            : creeperInMixedPack
+              ? 'Có Creeper lẫn trong bầy quái — kéo giãn tách Creeper khỏi tầm nổ trước khi phản công!'
+              : 'Creeper đang phồng/áp sát — chạy giãn cách an toàn ngắt ngòi nổ!'
         );
         steerTowardYaw3D(awayYaw, true, true, false);
         return true;
@@ -1493,25 +1835,40 @@ function createSurvivalController(bot, deps) {
     const meleeReachable = threats.meleeClose.filter((m) => !m.unreachable);
     const rangedReachable = threats.rangedActive.filter((r) => !r.unreachable && r.dy <= 3.5);
     const rangedDangerous = threats.rangedActive.filter((r) => r.los || r.dist <= 13.5);
+    const activePackCount =
+      threats.meleeClose.length +
+      rangedDangerous.length +
+      (closestCreeper && closestCreeper.dist <= 6.8 ? 1 : 0);
 
-    // 1.5. Chỉ rút lui khi THỰC SỰ HỢP LÝ (không bao giờ chạy vòng tròn vô nghĩa đến chết khi vẫn đánh trả được!):
-    //  - Gặp Vindicator khi không có giáp mạnh & máu < 14
-    //  - Bị vây >= 4 quái cùng lúc
-    //  - Máu thấp (<= 9.5) VÀ CÓ ĐỒ ĂN ĐỂ HỒI MÁU (chạy tạo khoảng trống 1.5s để ăn, không phải chạy suông!)
-    //  - Xạ thủ đứng tít trên vách đá cao / không tới được (unreachable hoặc dy > 3.5)
+    // 1.5. Chiến thuật thích ứng THỰC TẾ theo trang bị đang mặc/cầm:
+    //  - Đồ yếu (fragile: đồ da / kiếm gỗ / không giáp): 1v1 đánh tốt, gặp >= 2 quái hỗn hợp -> lập tức tách đàn kéo lẻ!
+    //  - Đồ trung bình (standard: giáp sắt + kiếm đá/sắt): gom hàng đánh được 2-3 quái; >= 4 quái -> tách đàn tỉa dần!
+    //  - Đồ mạnh/Boss (tank: giáp kim cương/Netherite + kiếm mạnh): càn quét kiểm soát vòng vây tới 5 quái cùng lúc!
     const dangerousLethalMelee = threats.meleeClose.filter((m) => m.isDangerousMelee);
     const shouldFleeLethalMelee =
       dangerousLethalMelee.some(
         (m) =>
-          (m.entity.name === 'vindicator' && (!hasStrongGear || health < 14)) ||
-          (m.entity.name === 'wither_skeleton' && (dangerousLethalMelee.length >= 2 || health < 11))
+          (m.entity.name === 'vindicator' && (loadout.tier !== 'tank' || (health < 13 && !loadout.hasTotem))) ||
+          (m.entity.name === 'wither_skeleton' &&
+            (loadout.tier === 'fragile' || dangerousLethalMelee.length >= 2 || (health < 11 && !loadout.hasTotem))) ||
+          ((m.entity.name === 'cave_spider' || m.entity.name === 'vex') &&
+            loadout.tier === 'fragile' &&
+            activePackCount >= 2)
       );
 
+    const shouldAvoidWitchInPack =
+      loadout.tier === 'fragile' &&
+      rangedDangerous.some((r) => r.entity.name === 'witch' && r.dist <= 10.5) &&
+      (activePackCount >= 2 || health <= 14);
+
     const isOverwhelmedPack =
-      threats.meleeClose.length + rangedDangerous.length >= 4 && health <= 12;
+      activePackCount > loadout.maxBrawlThreats ||
+      (loadout.tier === 'standard' && threats.meleeClose.length >= 2 && rangedDangerous.length >= 2);
 
     const needSpaceToEat =
-      health <= 9.5 && hasEdibleFoodNow && threats.allActiveThreats.length > 0;
+      health <= (loadout.tier === 'fragile' ? 11.5 : 9.5) &&
+      hasEdibleFoodNow &&
+      threats.allActiveThreats.length > 0;
 
     const unreachableShooter =
       threats.meleeClose.length === 0 &&
@@ -1519,7 +1876,7 @@ function createSurvivalController(bot, deps) {
       rangedReachable.length === 0 &&
       (threats.rangedActive[0].los || threats.recentlyDamaged);
 
-    // PHÁT HIỆN BỊ KẸT GÓC/CÂY KHI ĐANG RÚT: Nếu kẹt không di chuyển được >= 0.4 block trong 700ms -> HỦY CHẠY, QUAY LẠI ĐÁNH PHÁ VÒNG VÂY!
+    // PHÁT HIỆN BỊ KẸT GÓC/CÂY KHI ĐANG RÚT: Nếu kẹt không di chuyển được >= 0.42 block trong 700ms -> HỦY CHẠY, QUAY LẠI ĐÁNH PHÁ VÒNG VÂY!
     if (now < retreatUntil) {
       if (retreatProgressAt === 0) {
         retreatProgressAt = now;
@@ -1542,19 +1899,27 @@ function createSurvivalController(bot, deps) {
 
     const canTriggerRetreat =
       now >= corneredFightUntil &&
-      (shouldFleeLethalMelee || isOverwhelmedPack || needSpaceToEat || unreachableShooter);
+      (shouldFleeLethalMelee || shouldAvoidWitchInPack || isOverwhelmedPack || needSpaceToEat || unreachableShooter);
 
     if (canTriggerRetreat) {
       if (now >= retreatUntil) {
-        retreatUntil = now + (needSpaceToEat ? 1600 : 2100);
+        retreatUntil = now + (needSpaceToEat ? 1600 : loadout.tier === 'fragile' ? 2300 : 1900);
         if (needSpaceToEat) {
           logStageOnce('RETREAT_EAT', `Máu thấp (${Math.round(health)}/20) — tách khoảng trống ăn hồi máu.`);
         } else if (shouldFleeLethalMelee) {
-          logStageOnce('FLEE_LETHAL', `Gặp quái sát thương mạnh (${dangerousLethalMelee[0].entity.name}) — giữ khoảng cách an toàn.`);
+          logStageOnce(
+            'FLEE_LETHAL',
+            `Gặp quái sát thương mạnh (${dangerousLethalMelee[0].entity.name}) không cân kèo đồ (${loadout.tier}) — giữ khoảng cách an toàn.`
+          );
+        } else if (shouldAvoidWitchInPack) {
+          logStageOnce('FLEE_WITCH', `Đồ còn yếu (${loadout.tier}) gặp Witch ném độc — tách khỏi tầm thuốc.`);
         } else if (unreachableShooter) {
           logStageOnce('DODGE_HIGH_RANGED', `Quái tầm xa (${threats.rangedActive[0].entity.name}) đứng chỗ không với tới — chạy thoát tầm bắn.`);
         } else {
-          logStageOnce('DISENGAGE_PACK', `Bị vây đông (${threats.meleeClose.length + rangedDangerous.length} quái) — chạy tách đàn trước khi phản công.`);
+          logStageOnce(
+            'DISENGAGE_PACK',
+            `Bị vây ${activePackCount} quái vượt ngưỡng trang bị (${loadout.tier}, giáp ${loadout.armorPoints}, tối đa ${loadout.maxBrawlThreats}) — tách đàn kéo lẻ trước khi đánh!`
+          );
         }
       }
     }
@@ -1577,19 +1942,16 @@ function createSurvivalController(bot, deps) {
         peelState = tryEmergencyPeelHit(pos, closestMelee, now);
       }
 
-      const hasShieldBreakerNear = Boolean(
-        closestMelee && closestMelee.entity.name === 'vindicator' && closestMelee.dist <= 4.5
-      );
       if (
         !peelState &&
         closestRanged &&
         closestRanged.entity.name !== 'witch' &&
-        !hasShieldBreakerNear &&
-        hasShieldInOffhand() &&
+        !axeThreatNear &&
+        loadout.hasUsableShield &&
         threats.incomingProjectile &&
         (!closestMelee || closestMelee.dist > 3.2)
       ) {
-        if (raiseShieldBriefly(randomInt(260, 400), now)) {
+        if (raiseShieldBriefly(randomInt(240, 360), now)) {
           setLookTarget(
             Math.atan2(-(closestRanged.entity.position.x - pos.x), -(closestRanged.entity.position.z - pos.z)),
             0
@@ -1597,14 +1959,18 @@ function createSurvivalController(bot, deps) {
         }
       }
 
-      let awayAllYaw = computeMultiThreatAwayYaw(pos, [...threats.allActiveThreats, ...threats.creepers]);
+      const retreatThreats = [...threats.allActiveThreats, ...threats.creepers];
+      const retreatSpread = computeThreatAngularSpread(pos, retreatThreats);
+      let awayAllYaw = retreatSpread.isSurrounded
+        ? retreatSpread.openGapYaw
+        : computeMultiThreatAwayYaw(pos, retreatThreats);
       if (threats.rangedActive.length > 0 || threats.incomingProjectile) {
-        awayAllYaw = normalizeAngle(awayAllYaw + rangedZigZagDir * 0.72);
+        awayAllYaw = normalizeAngle(awayAllYaw + rangedZigZagDir * 0.65);
       }
 
       const steered = steerTowardYaw3D(awayAllYaw, true, !shieldActive && !peelState, false);
       if (!steered) {
-        // Đường rút bị bịt kín -> hủy rút ngay lập tức, quay lại đánh!
+        // Đường rút bị bịt kín -> hủy rút ngay lập tức, quay lại đánh phá vòng vây!
         retreatUntil = 0;
         corneredFightUntil = now + 3500;
       } else {
@@ -1637,8 +2003,11 @@ function createSurvivalController(bot, deps) {
       activeShooterToDodge = rangedDangerous[0] || null;
     } else if (rangedReachable.length > 0) {
       const shooter = rangedReachable[0];
-      // Witch hồi máu & ném thuốc: vẫn áp sát đánh dứt điểm nhanh nếu <= 11 block và có vũ khí; ngoài 11 block bỏ qua
-      if (shooter.entity.name !== 'witch' || (shooter.dist <= 11.5 && hasWeapon)) {
+      // Witch hồi máu & ném thuốc: chỉ áp sát hạ nhanh khi có vũ khí & không ở thế đồ yếu bị vây
+      if (
+        shooter.entity.name !== 'witch' ||
+        (shooter.dist <= 11.5 && hasWeapon && (loadout.tier !== 'fragile' || activePackCount === 1))
+      ) {
         primary = shooter;
         combatMode = 'ranged_rush';
         activeShooterToDodge = shooter;
@@ -1651,7 +2020,8 @@ function createSurvivalController(bot, deps) {
       !closestCreeper.unreachable &&
       closestCreeper.dist <= 7.5 &&
       hasWeapon &&
-      health > 10 &&
+      (health > 10 || loadout.hasTotem) &&
+      threats.meleeClose.length === 0 &&
       now >= creeperRetreatUntil
     ) {
       primary = closestCreeper;
@@ -1736,19 +2106,39 @@ function createSurvivalController(bot, deps) {
     }
 
     const nearbyMeleePack = meleeReachable.filter((c) => c.dist <= 5.4);
+    const nearbyCombatPack = [...nearbyMeleePack, ...threats.creepers.filter((c) => c.dist <= 5.5)];
     const isPackFight = nearbyMeleePack.length >= 2;
+    const packSpread = computeThreatAngularSpread(pos, nearbyCombatPack);
 
-    // Giơ khiên chớp nhoáng 240-360ms CHỈ khi có mũi tên bay sát mặt (< 6.5 block) và xạ thủ còn xa > 3.8 block
+    // PHÁ VÒNG VÂY (Arc-Strafe Funneling): Nếu đang đánh bầy mà bị kẹp từ 2 phía (> 123°), KHÔNG đứng giữa chịu đánh sau lưng!
+    // Chạy vòng ra khe hở rộng nhất để gom toàn bộ bầy về 1 phía trước mặt, đồng thời vẫn phản đòn con áp sát <= 3.05 block!
+    if (isPackFight && packSpread.isSurrounded) {
+      clearChasePath();
+      let unwrapPeel = false;
+      if (nearbyMeleePack[0] && nearbyMeleePack[0].dist <= 3.05) {
+        unwrapPeel = tryEmergencyPeelHit(pos, nearbyMeleePack[0], now);
+      }
+      logStageOnce(
+        'UNWRAP_PACK',
+        `Bị kẹp sườn (${nearbyCombatPack.length} quái) — lách vòng cung gom đàn về 1 hướng trước mặt!`
+      );
+      if (steerTowardYaw3D(packSpread.openGapYaw, true, !unwrapPeel, false)) {
+        return true;
+      }
+    }
+
+    // Giơ khiên chớp nhoáng 220-340ms CHỈ khi THỰC SỰ cầm khiên còn bền, KHÔNG bị rìu vô hiệu hóa, không có đối thủ cầm rìu cạnh bên!
     if (
       activeShooterToDodge &&
       activeShooterToDodge.entity.name !== 'witch' &&
       dist > 3.8 &&
-      hasShieldInOffhand() &&
+      !axeThreatNear &&
+      loadout.hasUsableShield &&
       threats.incomingProjectile &&
       threats.incomingProjectile.dist <= 6.8 &&
       (!meleeReachable[0] || meleeReachable[0].dist > 3.3)
     ) {
-      if (raiseShieldBriefly(randomInt(240, 360), now)) {
+      if (raiseShieldBriefly(randomInt(220, 340), now)) {
         const sdx = activeShooterToDodge.entity.position.x - pos.x;
         const sdz = activeShooterToDodge.entity.position.z - pos.z;
         setLookTarget(Math.atan2(-sdx, -sdz), 0);
@@ -1773,17 +2163,14 @@ function createSurvivalController(bot, deps) {
       combatStrafeUntil = now + (isRangedTarget ? randomInt(280, 480) : randomInt(380, 700));
     }
 
+    // Lá chắn thịt (Meat-Shield): Khi đánh quái cận chiến giữa lúc có Skeleton/Pillager bắn -> lách để đưa quái cận chiến chắn ngang tia tên!
     let antiArrowStrafeDir = combatStrafeDir;
     if (combatMode === 'mixed_peel' && activeShooterToDodge?.entity?.position) {
-      const shooterYaw = Math.atan2(
-        -(activeShooterToDodge.entity.position.x - pos.x),
-        -(activeShooterToDodge.entity.position.z - pos.z)
-      );
-      const rel = normalizeAngle(shooterYaw - bot.entity.yaw);
-      antiArrowStrafeDir = Math.abs(rel) < 0.7 ? rangedZigZagDir : rel > 0 ? -1 : 1;
+      const meatDir = computeMeatShieldStrafeDir(pos, primary, activeShooterToDodge, normalizeAngle);
+      antiArrowStrafeDir = meatDir === null ? rangedZigZagDir : meatDir;
     }
 
-    // 7. Điều khiển chân chuẩn PvP (FULL SPRINT-STRAFE khi lao vào xạ thủ, W-tap spacing với cận chiến/Creeper!)
+    // 7. Điều khiển chân chuẩn PvP (FULL SPRINT-STRAFE khi lao vào xạ thủ, W-tap spacing & Sweeping Cleave với bầy quái!)
     if (!los || aim.surfaceDist3D > 3.05) {
       clearShieldIfAttackReady(now);
       if (isRangedTarget && los) {
@@ -1812,7 +2199,7 @@ function createSurvivalController(bot, deps) {
         steerTowardPointSmart(target.position, shouldSprintApproach, los);
       }
     } else if (isRangedTarget) {
-      // ĐÃ ÁP SÁT XẠ THỦ (<= 3.05 block): Quấn vòng tròn gắt quanh xạ thủ + W-tap + nhảy chí mạng khi an toàn!
+      // ĐÃ ÁP SÁT XẠ THỦ (<= 3.05 block): Quấn vòng tròn gắt quanh xạ thủ + W-tap dứt điểm nhanh!
       clearChasePath();
       const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
       const rightYaw = normalizeAngle(bot.entity.yaw - Math.PI / 2);
@@ -1833,7 +2220,7 @@ function createSurvivalController(bot, deps) {
       bot.setControlState('left', false);
       bot.setControlState('right', false);
     } else if (isPackFight) {
-      // Bị 2-3 quái cận chiến vây: vừa đánh con gần nhất vừa lùi/lách vòng cung gom đàn thành 1 hàng
+      // Đánh bầy 2-5 quái đã gom gọn trước mặt: giữ chân trên mặt đất để kích hoạt chém quét (Sweeping Edge), vừa lùi vừa đưa quái chắn tên!
       const awayPackYaw = computeMultiThreatAwayYaw(pos, nearbyMeleePack);
       clearChasePath();
       if (dist < 2.95) {
@@ -1842,10 +2229,15 @@ function createSurvivalController(bot, deps) {
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
         bot.setControlState('back', false);
-        const sideYaw = normalizeAngle(bot.entity.yaw + (antiArrowStrafeDir < 0 ? Math.PI / 2 : -Math.PI / 2));
-        if (isDirectionSafeStep(bot, pos, sideYaw, 0.9, false).safe) {
-          bot.setControlState('left', antiArrowStrafeDir < 0);
-          bot.setControlState('right', antiArrowStrafeDir > 0);
+        if (antiArrowStrafeDir === 0) {
+          bot.setControlState('left', false);
+          bot.setControlState('right', false);
+        } else {
+          const sideYaw = normalizeAngle(bot.entity.yaw + (antiArrowStrafeDir < 0 ? Math.PI / 2 : -Math.PI / 2));
+          if (isDirectionSafeStep(bot, pos, sideYaw, 0.9, false).safe) {
+            bot.setControlState('left', antiArrowStrafeDir < 0);
+            bot.setControlState('right', antiArrowStrafeDir > 0);
+          }
         }
       }
     } else if (dist < minSafeDist || now < postHitBackUntil) {
@@ -1882,8 +2274,15 @@ function createSurvivalController(bot, deps) {
       lastAttackAt = now;
       nextAttackCooldownMs = computeNextCooldownMs();
 
-      // W-tap sprint-reset đúng tick tung đòn để tối đa lực đẩy lùi hợp lệ
-      if (!isPackFight && dist >= (isRangedTarget ? 1.6 : 2.1)) {
+      // Trong đánh bầy khi cầm KIẾM: tắt sprint ngay nhịp chém trên mặt đất để Minecraft Java kích hoạt CHÉM QUÉT (Sweeping Attack) hất cả cụm!
+      // Trong 1v1 hoặc cầm rìu: W-tap bật sprint đúng nhịp đánh để tối đa lực đẩy lùi!
+      if (isPackFight && loadout.isSword) {
+        try {
+          bot.setControlState('sprint', false);
+        } catch {
+          // ignore
+        }
+      } else if (dist >= (isRangedTarget ? 1.6 : 2.1)) {
         wTapUntil = now + 100;
         try {
           bot.setControlState('back', false);
@@ -1969,6 +2368,7 @@ function createSurvivalController(bot, deps) {
 
   function resetOnSpawn() {
     releaseShield();
+    shieldDisabledUntil = 0;
     isEating = false;
     eatKiteStartedAt = 0;
     activeMobId = null;
@@ -1992,6 +2392,7 @@ function createSurvivalController(bot, deps) {
 
   function stop() {
     releaseShield();
+    shieldDisabledUntil = 0;
     isEating = false;
     eatKiteStartedAt = 0;
     activeMobId = null;
@@ -2028,8 +2429,13 @@ function createSurvivalController(bot, deps) {
 module.exports = {
   createSurvivalController,
   getWeaponBaseCooldownMs,
+  getWeaponTier,
+  getShieldRemainingDurability,
+  assessCombatLoadout,
   computeOptimalHitboxAim,
   computeMultiThreatAwayYaw,
+  computeThreatAngularSpread,
+  computeMeatShieldStrafeDir,
   EXTREME_AVOID_MOBS,
   HAZARD_ENTITIES,
   RANGED_HOSTILES,
