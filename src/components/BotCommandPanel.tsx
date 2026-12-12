@@ -5,7 +5,9 @@ import {
   PackageCheck,
   Pickaxe,
   Send,
+  ShieldAlert,
   Square,
+  Swords,
   Terminal,
   UserRound,
 } from 'lucide-react';
@@ -18,7 +20,7 @@ interface BotCommandPanelProps {
   onSendCommand: (command: string, sender?: string) => Promise<void>;
 }
 
-type BuilderTab = 'mine' | 'move' | 'help';
+type BuilderTab = 'mine' | 'move' | 'pvp' | 'help';
 
 const QUICK_BLOCK_IDS = [
   'oak_log',
@@ -64,6 +66,9 @@ export function BotCommandPanel({
 
   // Giao cho người khác khi người yêu cầu thoát server
   const [altReceiver, setAltReceiver] = useState('');
+
+  // Quick builder: PvP Quản trị viên
+  const [pvpTarget, setPvpTarget] = useState('');
 
   const botReady = statusKind === 'running';
   const effectiveDefaultOwner = defaultOwner.split(/[,\s]+/).filter(Boolean)[0] || '';
@@ -152,6 +157,16 @@ export function BotCommandPanel({
     void dispatch(y ? `!goto ${x} ${y} ${z}` : `!goto ${x} ${z}`);
   };
 
+  const handlePvpAttackSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const target = pvpTarget.trim();
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(target)) {
+      setLocalError('Tên mục tiêu PvP phải dài 3–16 ký tự (chỉ gồm chữ, số và dấu gạch dưới).');
+      return;
+    }
+    void dispatch(`!danh ${target}`);
+  };
+
   return (
     <section
       id="commands"
@@ -196,6 +211,17 @@ export function BotCommandPanel({
           </button>
           <button
             type="button"
+            onClick={() => setTab('pvp')}
+            className={`min-h-[34px] cursor-pointer whitespace-nowrap rounded-md px-3 text-[12px] font-medium transition-colors ${
+              tab === 'pvp'
+                ? 'bg-[#2a1515] text-[#f0706b]'
+                : 'text-[#9cb0a5] hover:text-[#e8f1ec]'
+            }`}
+          >
+            PvP
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('help')}
             className={`min-h-[34px] cursor-pointer whitespace-nowrap rounded-md px-3 text-[12px] font-medium transition-colors ${
               tab === 'help'
@@ -214,7 +240,9 @@ export function BotCommandPanel({
           className={`mt-4 rounded-lg border p-3.5 ${
             activeTask.waitingOffline
               ? 'border-[#e3b341]/50 bg-[#1f1a0f]'
-              : 'border-[#27d884]/35 bg-[#102018]'
+              : activeTask.type === 'pvp'
+                ? 'border-[#f0706b]/50 bg-[#221212]'
+                : 'border-[#27d884]/35 bg-[#102018]'
           }`}
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -224,18 +252,22 @@ export function BotCommandPanel({
                   className={`font-semibold ${
                     activeTask.waitingOffline
                       ? 'text-[#e3b341]'
-                      : activeTask.type === 'hold' || activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa'
-                        ? 'text-[#3fd8ee]'
-                        : 'text-[#27d884]'
+                      : activeTask.type === 'pvp'
+                        ? 'text-[#f0706b]'
+                        : activeTask.type === 'hold' || activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa'
+                          ? 'text-[#3fd8ee]'
+                          : 'text-[#27d884]'
                   }`}
                 >
                   {activeTask.waitingOffline
                     ? 'Đang giữ đồ chờ người yêu cầu quay lại'
-                    : activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa'
-                      ? 'Đang đứng yên chờ chấp nhận /tpa'
-                      : activeTask.type === 'hold'
-                        ? 'Đang đứng yên tại chỗ (sẵn sàng nhận đồ)'
-                        : 'Đang thực thi lệnh'}
+                    : activeTask.type === 'pvp'
+                      ? 'Đang chiến đấu PvP theo lệnh quản trị viên'
+                      : activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa'
+                        ? 'Đang đứng yên chờ chấp nhận /tpa'
+                        : activeTask.type === 'hold'
+                          ? 'Đang đứng yên tại chỗ (sẵn sàng nhận đồ)'
+                          : 'Đang thực thi lệnh'}
                 </span>
                 <span className="text-[#5b7166]" aria-hidden="true">
                   ·
@@ -607,6 +639,85 @@ export function BotCommandPanel({
         </div>
       ) : null}
 
+      {tab === 'pvp' ? (
+        <div className="mt-4 space-y-4 border-t border-[#1e2e26] pt-4">
+          <div className="rounded-lg border border-[#2a3b32] bg-[#142019] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#e8f1ec]">
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-[#f0706b]" aria-hidden="true" />
+                  <span>Chế độ PvP phản công (Chỉ quản trị viên)</span>
+                </div>
+                <p className="mt-1 text-[12px] text-[#9cb0a5]">
+                  Khi bật, bất kỳ ai tấn công bot đều bị đánh trả (kể cả quản trị viên đang Sinh tồn; tự bỏ qua nếu đối phương ở chế độ Sáng tạo).
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!botReady || busy}
+                  onClick={() => void dispatch('!pvp on')}
+                  className="min-h-[40px] cursor-pointer whitespace-nowrap rounded-lg bg-[#f0706b] px-3.5 py-2 text-[12px] font-bold text-[#1c0807] transition-colors hover:bg-[#f58580] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Bật PvP (!pvp on)
+                </button>
+                <button
+                  type="button"
+                  disabled={!botReady || busy}
+                  onClick={() => void dispatch('!pvp off')}
+                  className="min-h-[40px] cursor-pointer whitespace-nowrap rounded-lg border border-[#24372d] bg-[#0d1511] px-3.5 py-2 text-[12px] font-semibold text-[#b9cbc1] transition-colors hover:border-[#27d884] hover:text-[#27d884] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Tắt PvP (!pvp off)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <form onSubmit={handlePvpAttackSubmit} className="flex flex-col gap-2 sm:flex-row sm:items-end">
+            <div className="flex-1">
+              <label
+                htmlFor="cmd-pvp-target"
+                className="mb-1 inline-flex items-center gap-1.5 text-[12px] font-medium text-[#b9cbc1]"
+              >
+                <Swords className="h-3.5 w-3.5 text-[#f0706b]" aria-hidden="true" />
+                Ra lệnh tấn công người chơi cụ thể (!danh)
+              </label>
+              <input
+                id="cmd-pvp-target"
+                type="text"
+                maxLength={16}
+                value={pvpTarget}
+                onChange={(e) => setPvpTarget(e.target.value)}
+                placeholder="Nhập tên người chơi mục tiêu"
+                className="min-h-[42px] w-full rounded-lg border border-[#24372d] bg-[#142019] px-3 py-2 font-mono text-[13px] text-[#e8f1ec] placeholder-[#5b7166] focus:border-[#f0706b]"
+              />
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="submit"
+                disabled={!botReady || busy || !pvpTarget.trim()}
+                className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#f0706b] px-4 py-2 text-[13px] font-bold text-[#1c0807] transition-colors hover:bg-[#f58580] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Swords className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Tấn công (!danh)</span>
+              </button>
+              <button
+                type="button"
+                disabled={!botReady || busy}
+                onClick={() => void dispatch('!stop')}
+                className="min-h-[42px] cursor-pointer whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-3.5 py-2 text-[13px] font-medium text-[#9cb0a5] transition-colors hover:border-[#3fd8ee] hover:text-[#3fd8ee] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Dừng (!stop)
+              </button>
+            </div>
+          </form>
+
+          <p className="text-[12px] leading-relaxed text-[#8ca397]">
+            Bot tự tận dụng trang bị có trong túi: đập Chùy (Mace) khi đang rơi trúng mục tiêu dưới chân, bay Elytra + pháo hoa, lướt Đinh ba Riptide, ném Đinh ba Loyalty, rìu phá khiên, tự đổi Totem và đáp đất giảm/triệt tiêu sát thương rơi (ưu tiên nước, tuyết bột, slime, mạng nhện, wind charge trước rơm).
+          </p>
+        </div>
+      ) : null}
+
       {tab === 'help' ? (
         <div className="mt-4 border-t border-[#1e2e26] pt-4 text-[12px] leading-relaxed text-[#9cb0a5]">
           <p className="mb-2.5 text-[#b9cbc1]">
@@ -646,8 +757,16 @@ export function BotCommandPanel({
               <span className="font-sans text-[#9cb0a5]">Dừng đào ngay và mang đồ về thả trước mặt</span>
             </div>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+              <span className="text-[#f0706b]">!pvp [on | off]</span>
+              <span className="font-sans text-[#9cb0a5]">Chỉ quản trị viên: bật/tắt phản công khi bị đánh (bỏ qua người ở Sáng tạo)</span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+              <span className="text-[#f0706b]">!danh &lt;tên&gt;</span>
+              <span className="font-sans text-[#9cb0a5]">Chỉ quản trị viên: khóa mục tiêu tấn công toàn lực một người chơi</span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
               <span className="text-[#f0706b]">!stop / !dung</span>
-              <span className="font-sans text-[#9cb0a5]">Dừng đi và đứng yên tại chỗ (tự nhặt đồ ném gần & tự mặc giáp)</span>
+              <span className="font-sans text-[#9cb0a5]">Dừng đi / dừng PvP và đứng yên tại chỗ (tự nhặt đồ & mặc giáp)</span>
             </div>
             <div className="flex flex-wrap justify-between gap-2 py-1">
               <span className="text-[#27d884]">!tiep / !resume</span>

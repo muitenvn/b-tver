@@ -699,6 +699,7 @@ function attachSmartBehaviors(bot) {
       homePos = newHome;
     },
     allowedChatOwners: CONFIG.commandOwners,
+    getSurvivalController: () => survivalController,
     onCommandStateChanged: () => {
       emitMapSnapshot2D();
     },
@@ -965,6 +966,10 @@ function attachSmartBehaviors(bot) {
     setLookTarget: setLookTargetSafe,
     setHomePos: (newHome) => {
       homePos = newHome;
+    },
+    allowedChatOwners: CONFIG.commandOwners,
+    onPvpHuntEnded: (name, reason) => {
+      commandEngine.onPvpHuntEnded(name, reason);
     },
   });
 
@@ -1322,10 +1327,18 @@ function attachSmartBehaviors(bot) {
     if (!alive || shuttingDown || carvingBusy || blockPlacer.isBusy()) return;
     if (!bot.entity || !bot.entity.position) return;
     if (humanizer.isInWarmup(Date.now())) return;
+
+    // Ưu tiên tuyệt đối 20 TPS mọi lúc (kể cả khi đi bình thường): MLG đáp đất giảm/triệt tiêu sát thương rơi
+    if (survivalController.tickSafeLanding()) {
+      clearActivePath();
+      return;
+    }
+
     if (!survivalController.hasNearbyThreat()) return;
 
     humanizer.enforcePhysicsSanity();
-    const emergencyOnly = commandEngine.isBusy();
+    const activeCmd = commandEngine.getPublicState();
+    const emergencyOnly = commandEngine.isBusy() && activeCmd?.type !== 'pvp';
     const selfDefenseOnly = CONFIG.enableSpawnChest && spawnChestRefiller.hasStableSpawnFood();
     if (survivalController.tick({ emergencyOnly, selfDefenseOnly })) {
       clearActivePath();
@@ -1414,9 +1427,11 @@ function attachSmartBehaviors(bot) {
       return;
     }
 
-    // 1.1. Ưu tiên thực thi lệnh tường minh từ người dùng (bao gồm !stop đứng yên nhận đồ — vẫn tự ăn & né Creeper khẩn cấp!)
+    // 1.1. Ưu tiên thực thi lệnh tường minh từ người dùng (bao gồm !stop đứng yên nhận đồ và !danh PvP)
     if (commandEngine.isBusy()) {
-      if (survivalController.tick({ emergencyOnly: true })) {
+      const activeCmd = commandEngine.getPublicState();
+      const emergencyOnly = activeCmd?.type !== 'pvp';
+      if (survivalController.tick({ emergencyOnly })) {
         return;
       }
       commandEngine.tick(pos, now);

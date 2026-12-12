@@ -33,6 +33,8 @@ const {
   isDirectionSafeStep,
 } = require('./navigation3d');
 
+const { isPlayerCreativeOrSpectator } = require('./pvpSkills');
+
 const BLOCK_NAME_REGEX = /^[a-z0-9_]{1,48}$/;
 const PLAYER_NAME_REGEX = /^[A-Za-z0-9_]{3,16}$/;
 
@@ -83,6 +85,10 @@ const KNOWN_COMMAND_VERBS = new Set([
   'tuchoi',
   'tpcancel',
   'huytpa',
+  'pvp',
+  'danh',
+  'attack',
+  'tancong',
 ]);
 
 const UNBREAKABLE_OR_INVALID_BLOCKS = new Set([
@@ -261,6 +267,38 @@ function parseCommandText(rawInput, context = {}) {
     return { ok: true, action: 'tpcancel' };
   }
 
+  // 4c. Lệnh PvP (CHỈ QUẢN TRỊ VIÊN): !pvp [on|off|bat|tat|<ten>], !danh <ten>, !attack <ten>
+  if (verb === 'pvp') {
+    if (tokens.length === 1) {
+      return { ok: true, action: 'pvp_toggle' };
+    }
+    const arg1Norm = stripDiacriticsLower(tokens[1]);
+    if (arg1Norm === 'on' || arg1Norm === 'bat' || arg1Norm === 'mo' || arg1Norm === 'enable' || arg1Norm === '1') {
+      return { ok: true, action: 'pvp_mode', enabled: true };
+    }
+    if (arg1Norm === 'off' || arg1Norm === 'tat' || arg1Norm === 'dung' || arg1Norm === 'disable' || arg1Norm === '0') {
+      return { ok: true, action: 'pvp_mode', enabled: false };
+    }
+    if (PLAYER_NAME_REGEX.test(tokens[1])) {
+      return { ok: true, action: 'pvp_attack', targetPlayer: tokens[1] };
+    }
+    return {
+      ok: false,
+      error: 'Cú pháp PvP: !pvp (bật/tắt phản công), !pvp on, !pvp off hoặc !danh <tên_người_chơi>.',
+    };
+  }
+
+  if (verb === 'danh' || verb === 'attack' || verb === 'tancong') {
+    const targetPlayer = tokens[1] ? String(tokens[1]).trim() : '';
+    if (!targetPlayer) {
+      return { ok: false, error: 'Thiếu tên mục tiêu cần đánh. Ví dụ: !danh TenNguoiChoi' };
+    }
+    if (!PLAYER_NAME_REGEX.test(targetPlayer)) {
+      return { ok: false, error: 'Tên mục tiêu không hợp lệ (3–16 ký tự chữ, số hoặc _).' };
+    }
+    return { ok: true, action: 'pvp_attack', targetPlayer };
+  }
+
   // 5. Đi tới tọa độ (!goto x z | !goto x y z | !toado x [y] z)
   if (verb === 'goto' || verb === 'toado' || verb === 'tp') {
     if (tokens.length === 3) {
@@ -387,7 +425,7 @@ function parseCommandText(rawInput, context = {}) {
 
   return {
     ok: false,
-    error: `Không nhận diện được lệnh "${tokens[0]}". Các lệnh hợp lệ: !di, !den, !goto, !dao <block> [số], !ve, !dung, !trangthai.`,
+    error: `Không nhận diện được lệnh "${tokens[0]}". Các lệnh hợp lệ: !di, !den, !goto, !dao <block> [số], !ve, !pvp, !danh <tên>, !dung, !trangthai.`,
   };
 }
 
@@ -405,6 +443,7 @@ function createCommandEngine(bot, deps) {
     setHomePos,
     allowedChatOwners = [],
     onCommandStateChanged,
+    getSurvivalController,
   } = deps;
 
   const ownerSet = new Set(
@@ -732,6 +771,10 @@ function createCommandEngine(bot, deps) {
   }
 
   function cancelTask(reason) {
+    const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+    if (activeTask && activeTask.type === 'pvp' && surv && typeof surv.clearPvpTargets === 'function') {
+      surv.clearPvpTargets(reason || 'Đã dừng mục tiêu PvP');
+    }
     if (!activeTask) {
       if (reason) log('CMD', reason);
       return;
@@ -746,6 +789,38 @@ function createCommandEngine(bot, deps) {
     }
     if (reason) {
       log('CMD', `${reason} (đã dừng: ${prevSummary}).`);
+    }
+    notifyChanged();
+  }
+
+  function isAdminAuthorizedForPvp(fromChat, sender) {
+    if (!fromChat) return { ok: true };
+    if (ownerSet.size === 0) {
+      return {
+        ok: false,
+        error: 'Chưa cấu hình Quản trị viên (COMMAND_OWNERS) trên bảng điều khiển nên lệnh PvP qua chat đang bị khóa.',
+      };
+    }
+    if (!sender || !ownerSet.has(sender.toLowerCase())) {
+      return {
+        ok: false,
+        error: 'Chỉ quản trị viên mới được phép sử dụng lệnh PvP này.',
+      };
+    }
+    return { ok: true };
+  }
+
+  function onPvpHuntEnded(targetName, reason) {
+    if (!activeTask || activeTask.type !== 'pvp') return;
+    if (targetName && activeTask.targetPlayer && targetName.toLowerCase() !== activeTask.targetPlayer.toLowerCase()) {
+      return;
+    }
+    const req = activeTask.requester;
+    const endedName = activeTask.targetPlayer || targetName || 'mục tiêu';
+    activeTask = null;
+    clearCmdPath();
+    if (req) {
+      safeWhisper(req, `Đã dừng PvP với ${endedName}: ${reason || 'mục tiêu không còn hợp lệ'}.`, true);
     }
     notifyChanged();
   }
@@ -861,6 +936,75 @@ function createCommandEngine(bot, deps) {
       lastTrustedRequester = { name: sender, lower: sender.toLowerCase(), at: now };
     }
 
+    // Lệnh PvP: CHỈ QUẢN TRỊ VIÊN (Web Console hoặc COMMAND_OWNERS)
+    if (parsed.action === 'pvp_toggle' || parsed.action === 'pvp_mode' || parsed.action === 'pvp_attack') {
+      const auth = isAdminAuthorizedForPvp(fromChat, sender);
+      if (!auth.ok) {
+        log('PVP', `Từ chối lệnh PvP từ ${sender || 'không rõ'}: ${auth.error}`);
+        return { ok: false, error: auth.error };
+      }
+
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      if (!surv) {
+        return { ok: false, error: 'Bộ chiến đấu PvP chưa sẵn sàng.' };
+      }
+
+      if (parsed.action === 'pvp_toggle' || parsed.action === 'pvp_mode') {
+        const nextEnabled =
+          parsed.action === 'pvp_toggle' ? !surv.isPvpModeEnabled() : Boolean(parsed.enabled);
+        surv.setPvpMode(nextEnabled);
+        if (!nextEnabled && activeTask && activeTask.type === 'pvp') {
+          surv.clearPvpTargets('Đã tắt chế độ PvP');
+          cancelTask('Đã tắt chế độ PvP');
+        }
+        return {
+          ok: true,
+          message: nextEnabled
+            ? 'Đã BẬT chế độ PvP phản công (ai đánh bot sẽ bị quật lại, trừ quản trị viên đang Sáng tạo).'
+            : 'Đã TẮT chế độ PvP phản công.',
+        };
+      }
+
+      if (parsed.action === 'pvp_attack') {
+        const requestedTarget = parsed.targetPlayer;
+        if (bot.username && requestedTarget.toLowerCase() === String(bot.username).toLowerCase()) {
+          return { ok: false, error: 'Bot không thể tự tấn công chính mình.' };
+        }
+        const found = findOnlinePlayerEntry(requestedTarget);
+        if (!found) {
+          const errMsg = `Không thấy người chơi "${requestedTarget}" đang trực tuyến trên máy chủ.`;
+          log('PVP', errMsg);
+          return { ok: false, error: errMsg };
+        }
+        if (isPlayerCreativeOrSpectator(bot, found.name)) {
+          const errMsg = `"${found.name}" đang ở chế độ Sáng tạo/Khán giả nên bot không tấn công.`;
+          log('PVP', errMsg);
+          return { ok: false, error: errMsg };
+        }
+
+        clearCmdPath();
+        surv.setPvpHuntTarget(found.name);
+        const targetEntPos = found.player?.entity?.position || lastKnownPlayerPositions.get(found.name.toLowerCase()) || null;
+        activeTask = {
+          id: nextTaskId++,
+          type: 'pvp',
+          state: 'fighting',
+          summary: `Đang PvP mục tiêu ${found.name} (toàn lực: Chùy/Cánh/Đinh ba/Phá khiên)`,
+          targetPlayer: found.name,
+          requester: sender || primaryOwnerName || null,
+          goalPos: targetEntPos ? { x: targetEntPos.x, y: targetEntPos.y, z: targetEntPos.z } : null,
+          startedAt: now,
+          lastProgressAt: now,
+          lastProgressPos: { x: pos.x, z: pos.z },
+        };
+        notifyChanged();
+        return {
+          ok: true,
+          message: `Đã khóa mục tiêu PvP toàn lực vào ${found.name}! Gõ !stop để dừng.`,
+        };
+      }
+    }
+
     if (parsed.action === 'tpa') {
       const requestedName = parsed.targetPlayer || sender || primaryOwnerName || null;
       const found = findOnlinePlayerEntry(requestedName);
@@ -943,6 +1087,10 @@ function createCommandEngine(bot, deps) {
 
     if (parsed.action === 'stop') {
       const hadTask = Boolean(activeTask && activeTask.type !== 'hold');
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      if (surv && typeof surv.clearPvpTargets === 'function') {
+        surv.clearPvpTargets('Đã hủy khóa mục tiêu PvP theo lệnh !stop');
+      }
       clearCmdPath();
       try {
         bot.clearControlStates();
@@ -982,8 +1130,10 @@ function createCommandEngine(bot, deps) {
     }
 
     if (parsed.action === 'status') {
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      const pvpStatusText = surv?.isPvpModeEnabled?.() ? ' | PvP phản công: BẬT' : '';
       if (!activeTask) {
-        const msg = `Bot đang ở chế độ tự do tại (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)}).`;
+        const msg = `Bot đang ở chế độ tự do tại (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)})${pvpStatusText}.`;
         log('CMD', msg);
         return { ok: true, message: msg };
       }
@@ -991,7 +1141,7 @@ function createCommandEngine(bot, deps) {
         ? ` | Tiến độ: ${activeTask.collected}${activeTask.targetCount ? `/${activeTask.targetCount}` : ''} ${activeTask.blockName}`
         : '';
       const offlineText = activeTask.waitingOffline ? ' | Đang chờ người yêu cầu vào lại server' : '';
-      const msg = `Lệnh #${activeTask.id}: ${activeTask.summary}${progressText}${offlineText}.`;
+      const msg = `Lệnh #${activeTask.id}: ${activeTask.summary}${progressText}${offlineText}${pvpStatusText}.`;
       log('CMD', msg);
       return { ok: true, message: msg };
     }
@@ -1238,6 +1388,16 @@ function createCommandEngine(bot, deps) {
 
   function onPlayerLeft(player) {
     if (!player || !player.username || !activeTask) return;
+    if (
+      activeTask.type === 'pvp' &&
+      activeTask.targetPlayer &&
+      player.username.toLowerCase() === activeTask.targetPlayer.toLowerCase()
+    ) {
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      surv?.clearPvpTargets?.(`${activeTask.targetPlayer} đã thoát khỏi server`);
+      onPvpHuntEnded(activeTask.targetPlayer, 'mục tiêu đã thoát khỏi server');
+      return;
+    }
     if (
       activeTask.requester &&
       player.username.toLowerCase() === activeTask.requester.toLowerCase()
@@ -1968,6 +2128,47 @@ function createCommandEngine(bot, deps) {
     }
 
     // -------------------------------------------------------------------------
+    // 0c. Lệnh PvP mục tiêu từ quản trị viên (!danh <tên> / !pvp <tên>)
+    // -------------------------------------------------------------------------
+    if (activeTask.type === 'pvp') {
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      const pvpState = surv?.getPvpState?.();
+      if (!pvpState || !pvpState.huntTarget) {
+        activeTask = null;
+        clearCmdPath();
+        notifyChanged();
+        return false;
+      }
+
+      const found = findOnlinePlayerEntry(activeTask.targetPlayer);
+      if (!found) {
+        surv.clearPvpTargets(`${activeTask.targetPlayer} đã thoát khỏi server`);
+        onPvpHuntEnded(activeTask.targetPlayer, 'mục tiêu đã thoát khỏi server');
+        return true;
+      }
+
+      if (isPlayerCreativeOrSpectator(bot, found.name)) {
+        surv.clearPvpTargets(`${found.name} đang ở chế độ Sáng tạo/Khán giả`);
+        onPvpHuntEnded(found.name, 'mục tiêu đang ở chế độ Sáng tạo/Khán giả');
+        return true;
+      }
+
+      const targetEnt = found.player?.entity;
+      if (targetEnt && targetEnt.position) {
+        const tp = targetEnt.position;
+        activeTask.goalPos = { x: tp.x, y: tp.y, z: tp.z };
+        const dist = Math.hypot(tp.x - pos.x, tp.z - pos.z);
+        // Nếu mục tiêu ở ngoài tầm đánh 32 block của survivalController -> chủ động chạy đuổi theo!
+        if (dist > 30) {
+          navigateTowardTarget(pos, activeTask.goalPos, now, 6.0);
+        }
+      } else if (activeTask.goalPos) {
+        navigateTowardTarget(pos, activeTask.goalPos, now, 4.0);
+      }
+      return true;
+    }
+
+    // -------------------------------------------------------------------------
     // A. Lệnh đi tới tọa độ / hướng (!goto, !di)
     // -------------------------------------------------------------------------
     if (activeTask.type === 'goto') {
@@ -2316,6 +2517,7 @@ function createCommandEngine(bot, deps) {
     onPlayerJoined,
     onPlayerLeft,
     onServerMessage,
+    onPvpHuntEnded,
     tick,
     isBusy,
     getPublicState,
