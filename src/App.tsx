@@ -5,7 +5,6 @@ import {
   Clock,
   Dices,
   Loader2,
-  Package,
   Play,
   RotateCcw,
   Server,
@@ -18,7 +17,6 @@ import type {
   BotLogEntry,
   BotMapSnapshot,
   BotSessionRecord,
-  BotShipperSummary,
   BotStatusKind,
   FeedbackNotice,
 } from './types';
@@ -60,7 +58,6 @@ export default function App() {
   const [logs, setLogs] = useState<BotLogEntry[]>([]);
   const [history, setHistory] = useState<BotSessionRecord[]>([]);
   const [mapData, setMapData] = useState<BotMapSnapshot | null>(null);
-  const [shipperSummary, setShipperSummary] = useState<BotShipperSummary | null>(null);
 
   const [statusLoading, setStatusLoading] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -108,7 +105,6 @@ export default function App() {
       setLogs(data.logs);
       setHistory(data.history);
       setMapData(data.map ?? null);
-      setShipperSummary(data.shipper ?? null);
       setStatusError(null);
       setLastSyncedAt(Date.now());
     } catch (err) {
@@ -542,83 +538,6 @@ export default function App() {
               onSendCommand={handleSendCommand}
             />
 
-            {isRunningOrInit && shipperSummary?.enabled ? (
-              <section
-                className="rounded-xl border border-[#1e2e26] bg-[#0d1511] p-5"
-                aria-label="Trạng thái giao hàng Shipper"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e2e26] pb-3.5">
-                  <div className="flex items-center gap-2">
-                    <Package className="h-4 w-4 shrink-0 text-[#3fd8ee]" aria-hidden="true" />
-                    <h2 className="text-[15px] font-semibold text-[#e8f1ec]">
-                      Trạng thái Shipper giao hàng miễn phí
-                    </h2>
-                  </div>
-                  <span className="font-mono text-[12px] text-[#9cb0a5]">
-                    {shipperSummary.queuedOrders.length > 0
-                      ? `Hàng đợi: ${shipperSummary.queuedOrders.length} đơn`
-                      : 'Hàng đợi trống'}
-                  </span>
-                </div>
-
-                <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="rounded-lg border border-[#1e2e26] bg-[#142019] p-3">
-                    <p className="text-[12px] font-medium text-[#9cb0a5]">Bot chính</p>
-                    {shipperSummary.primaryOrder ? (
-                      <div className="mt-1 space-y-0.5 text-[13px] text-[#e8f1ec]">
-                        <p className="font-mono text-[#27d884]">
-                          #{shipperSummary.primaryOrder.orderId}: {shipperSummary.primaryOrder.sender} →{' '}
-                          {shipperSummary.primaryOrder.recipient}
-                        </p>
-                        <p className="text-[12px] text-[#9cb0a5]">
-                          Hàng: {shipperSummary.primaryOrder.cargoSummary}
-                          {shipperSummary.primaryOrder.waitingOffline ? ' · Đang giữ chờ quay lại' : ''}
-                        </p>
-                      </div>
-                    ) : (
-                      <p className="mt-1 text-[13px] text-[#7c9487]">
-                        Sẵn sàng nhận đơn <span className="font-mono text-[#e8f1ec]">!ship</span>
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="rounded-lg border border-[#1e2e26] bg-[#142019] p-3">
-                    <p className="text-[12px] font-medium text-[#9cb0a5]">
-                      Bot phụ #2 {shipperSummary.helperUsername ? `(${shipperSummary.helperUsername})` : ''}
-                    </p>
-                    {shipperSummary.helperRunning ? (
-                      shipperSummary.helperOrder ? (
-                        <div className="mt-1 space-y-0.5 text-[13px] text-[#e8f1ec]">
-                          <p className="font-mono text-[#3fd8ee]">
-                            #{shipperSummary.helperOrder.orderId}: {shipperSummary.helperOrder.sender} →{' '}
-                            {shipperSummary.helperOrder.recipient}
-                          </p>
-                          <p className="text-[12px] text-[#9cb0a5]">
-                            Hàng: {shipperSummary.helperOrder.cargoSummary}
-                            {shipperSummary.helperOrder.waitingOffline ? ' · Đang giữ chờ quay lại' : ''}
-                          </p>
-                        </div>
-                      ) : (
-                        <p className="mt-1 text-[13px] text-[#e3b341]">
-                          Đang vào máy chủ / chờ đơn phụ (tự thoát sau 60s rảnh)
-                        </p>
-                      )
-                    ) : (
-                      <p className="mt-1 text-[13px] text-[#7c9487]">
-                        Đang nghỉ · Tự cử đi khi có đơn chồng đơn
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                <p className="mt-3 text-[12px] leading-relaxed text-[#7c9487]">
-                  Mọi người chơi gõ <span className="font-mono text-[#e8f1ec]">!ship &lt;tên_người_nhận&gt;</span>,
-                  thả đồ cho bot rồi gõ <span className="font-mono text-[#e8f1ec]">!xacnhan</span> để giao miễn phí
-                  hoặc <span className="font-mono text-[#e8f1ec]">!thuhoi</span> để nhận lại đúng số đồ vừa đưa.
-                </p>
-              </section>
-            ) : null}
-
             {/* Thông số máy chủ & phiên chơi */}
             <section
               id="server"
@@ -874,14 +793,6 @@ export default function App() {
                     </div>
                   ) : null}
                 </ToggleRow>
-
-                <ToggleRow
-                  id="toggle-shipper"
-                  label="Chế độ Shipper giao hàng miễn phí (công khai + tự cử bot thứ 2)"
-                  description="Mở cho mọi người chơi dùng !ship <tên_người_nhận>, !xacnhan, !thuhoi. Ghi sổ chính xác phần đồ người gửi vừa thả (thu hồi trả đúng số đó, không đụng đồ gốc của bot); tự cử thêm 1 bot phụ khi nhiều đơn rồi tự thoát sau 60 giây rảnh."
-                  checked={botConfig.enable_shipper}
-                  onChange={(val) => updateBotField('enable_shipper', val)}
-                />
 
                 <ToggleRow
                   id="toggle-spawn-chest"

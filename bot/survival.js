@@ -98,6 +98,88 @@ const WEAPON_PRIORITY = [
   'trident',
 ];
 
+const ARMOR_SLOTS = [
+  {
+    dest: 'head',
+    slotIndex: 5,
+    priority: [
+      'netherite_helmet',
+      'diamond_helmet',
+      'turtle_helmet',
+      'iron_helmet',
+      'chainmail_helmet',
+      'golden_helmet',
+      'leather_helmet',
+    ],
+  },
+  {
+    dest: 'torso',
+    slotIndex: 6,
+    priority: [
+      'netherite_chestplate',
+      'diamond_chestplate',
+      'iron_chestplate',
+      'chainmail_chestplate',
+      'golden_chestplate',
+      'leather_chestplate',
+    ],
+  },
+  {
+    dest: 'legs',
+    slotIndex: 7,
+    priority: [
+      'netherite_leggings',
+      'diamond_leggings',
+      'iron_leggings',
+      'chainmail_leggings',
+      'golden_leggings',
+      'leather_leggings',
+    ],
+  },
+  {
+    dest: 'feet',
+    slotIndex: 8,
+    priority: [
+      'netherite_boots',
+      'diamond_boots',
+      'iron_boots',
+      'chainmail_boots',
+      'golden_boots',
+      'leather_boots',
+    ],
+  },
+];
+
+function getItemEnchantBonus(item) {
+  if (!item) return 0;
+  try {
+    if (Array.isArray(item.enchants) && item.enchants.length > 0) {
+      return Math.min(0.45, item.enchants.length * 0.12);
+    }
+    const nbtEnch = item.nbt?.value?.Enchantments?.value?.value;
+    if (Array.isArray(nbtEnch) && nbtEnch.length > 0) {
+      return Math.min(0.45, nbtEnch.length * 0.12);
+    }
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+function getArmorScore(item, priorityList) {
+  if (!item || !item.name) return -1;
+  const idx = priorityList.indexOf(item.name);
+  if (idx === -1) return -1;
+  return (priorityList.length - idx) * 10 + getItemEnchantBonus(item);
+}
+
+function getWeaponScore(item) {
+  if (!item || !item.name) return -1;
+  const idx = WEAPON_PRIORITY.indexOf(item.name);
+  if (idx === -1) return -1;
+  return (WEAPON_PRIORITY.length - idx) * 10 + getItemEnchantBonus(item);
+}
+
 // Hộp 3D 20 x 4 x 20 tính từ vị trí bot: X trong [-10, +10], Z trong [-10, +10], Y trong [-2, +2]
 const HUNT_HALF_XZ = 10;
 const HUNT_HALF_Y = 2;
@@ -287,6 +369,8 @@ function createSurvivalController(bot, deps) {
     }
   }
 
+  let equipBusy = false;
+
   function hasShieldInOffhand() {
     try {
       const offhandSlot = bot.inventory?.slots?.[45];
@@ -296,27 +380,89 @@ function createSurvivalController(bot, deps) {
     }
   }
 
-  async function equipBestGearIfAvailable() {
-    if (isEating) return;
+  function hasTotemInOffhand() {
+    try {
+      const offhandSlot = bot.inventory?.slots?.[45];
+      return Boolean(offhandSlot && offhandSlot.name === 'totem_of_undying');
+    } catch {
+      return false;
+    }
+  }
+
+  async function equipBestArmorIfAvailable() {
+    if (isEating || !bot.inventory || typeof bot.equip !== 'function') return false;
+    let changed = false;
     try {
       const items = bot.inventory.items();
-      for (let i = 0; i < WEAPON_PRIORITY.length; i++) {
-        const found = items.find((it) => it.name === WEAPON_PRIORITY[i]);
-        if (found) {
-          if (!bot.heldItem || bot.heldItem.name !== found.name) {
-            await bot.equip(found, 'hand');
+      if (!items || items.length === 0) return false;
+
+      for (let s = 0; s < ARMOR_SLOTS.length; s++) {
+        const spec = ARMOR_SLOTS[s];
+        const worn = bot.inventory.slots?.[spec.slotIndex] || null;
+        const wornScore = getArmorScore(worn, spec.priority);
+
+        let bestItem = null;
+        let bestScore = wornScore;
+        for (let i = 0; i < items.length; i++) {
+          const cand = items[i];
+          const sc = getArmorScore(cand, spec.priority);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestItem = cand;
           }
-          break;
         }
-      }
-      if (!hasShieldInOffhand()) {
-        const shield = items.find((it) => it.name === 'shield');
-        if (shield) {
-          await bot.equip(shield, 'off-hand');
+
+        if (bestItem) {
+          await bot.equip(bestItem, spec.dest);
+          changed = true;
+          log('GEAR', `Đã tự mặc giáp: ${bestItem.name} (${spec.dest}).`);
+          await new Promise((r) => setTimeout(r, 90));
         }
       }
     } catch {
-      // Không có vũ khí/khiên thì dùng tay không bình thường
+      // Bỏ qua nếu server từ chối đổi slot lúc đang bận
+    }
+    return changed;
+  }
+
+  async function equipBestGearIfAvailable(options = {}) {
+    if (isEating || equipBusy || !bot.inventory || typeof bot.equip !== 'function') return;
+    const includeWeapon = options.includeWeapon !== false;
+    equipBusy = true;
+    try {
+      await equipBestArmorIfAvailable();
+
+      const items = bot.inventory.items();
+      if (includeWeapon && items && items.length > 0) {
+        const heldScore = getWeaponScore(bot.heldItem);
+        let bestWeapon = null;
+        let bestWeaponScore = heldScore;
+        for (let i = 0; i < items.length; i++) {
+          const sc = getWeaponScore(items[i]);
+          if (sc > bestWeaponScore) {
+            bestWeaponScore = sc;
+            bestWeapon = items[i];
+          }
+        }
+        if (bestWeapon) {
+          await bot.equip(bestWeapon, 'hand');
+          log('GEAR', `Đã trang bị vũ khí tốt nhất: ${bestWeapon.name}.`);
+        }
+      }
+
+      if (!hasTotemInOffhand() && !hasShieldInOffhand() && items && items.length > 0) {
+        const totem = items.find((it) => it.name === 'totem_of_undying');
+        const shield = items.find((it) => it.name === 'shield');
+        const offhandPick = totem || shield;
+        if (offhandPick) {
+          await bot.equip(offhandPick, 'off-hand');
+          log('GEAR', `Đã cầm tay phụ: ${offhandPick.name}.`);
+        }
+      }
+    } catch {
+      // Không có vũ khí/giáp/khiên thì dùng đồ hiện có bình thường
+    } finally {
+      equipBusy = false;
     }
   }
 
@@ -1513,6 +1659,7 @@ function createSurvivalController(bot, deps) {
     tick,
     resetOnSpawn,
     stop,
+    equipBestArmorAndGear: (opts) => equipBestGearIfAvailable(opts),
     isBusy: () => isEating || activeMobId !== null || Date.now() < retreatUntil,
     isCombatUrgent: () => isEating || activeMobId !== null || Date.now() < retreatUntil,
     hasNearbyThreat,

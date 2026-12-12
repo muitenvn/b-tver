@@ -222,10 +222,18 @@ export function BotCommandPanel({
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px]">
                 <span
                   className={`font-semibold ${
-                    activeTask.waitingOffline ? 'text-[#e3b341]' : 'text-[#27d884]'
+                    activeTask.waitingOffline
+                      ? 'text-[#e3b341]'
+                      : activeTask.type === 'hold'
+                        ? 'text-[#3fd8ee]'
+                        : 'text-[#27d884]'
                   }`}
                 >
-                  {activeTask.waitingOffline ? 'Đang giữ đồ chờ người yêu cầu quay lại' : 'Đang thực thi lệnh'}
+                  {activeTask.waitingOffline
+                    ? 'Đang giữ đồ chờ người yêu cầu quay lại'
+                    : activeTask.type === 'hold'
+                      ? 'Đang đứng yên tại chỗ (sẵn sàng nhận đồ)'
+                      : 'Đang thực thi lệnh'}
                 </span>
                 <span className="text-[#5b7166]" aria-hidden="true">
                   ·
@@ -258,15 +266,26 @@ export function BotCommandPanel({
                   <span>Về giao đồ</span>
                 </button>
               ) : null}
-              <button
-                type="button"
-                disabled={!botReady || busy}
-                onClick={() => void dispatch('!dung')}
-                className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-[#f0706b]/50 bg-[#221212] px-3 py-1.5 text-[12px] font-semibold text-[#f0706b] transition-colors hover:border-[#f0706b] disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Square className="h-3 w-3 shrink-0 fill-current" aria-hidden="true" />
-                <span>Dừng lệnh</span>
-              </button>
+              {activeTask.type === 'hold' ? (
+                <button
+                  type="button"
+                  disabled={!botReady || busy}
+                  onClick={() => void dispatch('!tiep')}
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md bg-[#27d884] px-3.5 py-1.5 text-[12px] font-bold text-[#05140d] transition-colors hover:bg-[#35e491] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <span>Đi tiếp (!tiep)</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!botReady || busy}
+                  onClick={() => void dispatch('!stop')}
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-[#f0706b]/50 bg-[#221212] px-3 py-1.5 text-[12px] font-semibold text-[#f0706b] transition-colors hover:border-[#f0706b] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Square className="h-3 w-3 shrink-0 fill-current" aria-hidden="true" />
+                  <span>Đứng yên (!stop)</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -317,6 +336,17 @@ export function BotCommandPanel({
           <Send className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>Gửi lệnh</span>
         </button>
+        {activeTask?.type !== 'hold' ? (
+          <button
+            type="button"
+            disabled={!botReady || busy}
+            onClick={() => void dispatch('!stop')}
+            className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#3fd8ee]/45 bg-[#102428] px-3.5 py-2 text-[13px] font-semibold text-[#3fd8ee] transition-colors hover:border-[#3fd8ee] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Square className="h-3 w-3 shrink-0 fill-current" aria-hidden="true" />
+            <span>Đứng yên</span>
+          </button>
+        ) : null}
       </form>
 
       {/* Nội dung từng tab hỗ trợ nhập lệnh nhanh */}
@@ -582,9 +612,13 @@ export function BotCommandPanel({
               <span className="text-[#3fd8ee]">!ve [tên]</span>
               <span className="font-sans text-[#9cb0a5]">Dừng đào ngay và mang đồ về thả trước mặt</span>
             </div>
+            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+              <span className="text-[#f0706b]">!stop / !dung</span>
+              <span className="font-sans text-[#9cb0a5]">Dừng đi và đứng yên tại chỗ (tự nhặt đồ ném gần & tự mặc giáp)</span>
+            </div>
             <div className="flex flex-wrap justify-between gap-2 py-1">
-              <span className="text-[#f0706b]">!dung</span>
-              <span className="font-sans text-[#9cb0a5]">Hủy lệnh hiện tại, quay lại chế độ bình thường</span>
+              <span className="text-[#27d884]">!tiep / !resume</span>
+              <span className="font-sans text-[#9cb0a5]">Tắt đứng yên để bot tiếp tục đi lại bình thường</span>
             </div>
           </div>
           <p className="mt-2.5 text-[#8ca397]">

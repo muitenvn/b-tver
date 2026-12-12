@@ -39,8 +39,17 @@ const PLAYER_NAME_REGEX = /^[A-Za-z0-9_]{3,16}$/;
 const KNOWN_COMMAND_VERBS = new Set([
   'dung',
   'stop',
+  'dungyen',
+  'hold',
+  'stay',
   'huy',
   'cancel',
+  'tiep',
+  'tieptuc',
+  'resume',
+  'chay',
+  'free',
+  'tudo',
   'trangthai',
   'status',
   'info',
@@ -163,9 +172,29 @@ function parseCommandText(rawInput, context = {}) {
   const tokens = withoutPrefix.split(/\s+/).filter(Boolean);
   const verb = stripDiacriticsLower(tokens[0]);
 
-  // 1. Dừng / Hủy lệnh
-  if (verb === 'dung' || verb === 'stop' || verb === 'huy' || verb === 'cancel') {
+  // 1. Dừng & Đứng yên tại chỗ (để người chơi dễ ném đồ / trang bị)
+  if (
+    verb === 'dung' ||
+    verb === 'stop' ||
+    verb === 'dungyen' ||
+    verb === 'hold' ||
+    verb === 'stay' ||
+    verb === 'huy' ||
+    verb === 'cancel'
+  ) {
     return { ok: true, action: 'stop' };
+  }
+
+  // 1b. Cho bot đi lại bình thường sau khi đứng yên (!tiep / !resume)
+  if (
+    verb === 'tiep' ||
+    verb === 'tieptuc' ||
+    verb === 'resume' ||
+    verb === 'chay' ||
+    verb === 'free' ||
+    verb === 'tudo'
+  ) {
+    return { ok: true, action: 'resume' };
   }
 
   // 2. Xem trạng thái
@@ -690,12 +719,43 @@ function createCommandEngine(bot, deps) {
     const now = Date.now();
 
     if (parsed.action === 'stop') {
-      if (!activeTask) {
-        log('CMD', 'Không có lệnh nào đang chạy.');
-        return { ok: true, message: 'Không có lệnh nào đang chạy.' };
+      const hadTask = Boolean(activeTask && activeTask.type !== 'hold');
+      clearCmdPath();
+      try {
+        bot.clearControlStates();
+      } catch {
+        // ignore
       }
-      cancelTask('Nhận lệnh dừng từ người dùng');
-      return { ok: true, message: 'Đã dừng lệnh hiện tại.' };
+      activeTask = {
+        id: nextTaskId++,
+        type: 'hold',
+        state: 'holding',
+        summary: 'Đang đứng yên tại chỗ (sẵn sàng nhặt đồ, gõ !tiep để đi lại)',
+        goalPos: { x: pos.x, y: pos.y, z: pos.z },
+        requester: sender || primaryOwnerName || null,
+        startedAt: now,
+        lastFullWarnAt: 0,
+      };
+      log(
+        'CMD',
+        hadTask
+          ? 'Đã hủy nhiệm vụ cũ và đứng yên tại chỗ (sẵn sàng nhận đồ — gõ !tiep để đi lại).'
+          : 'Bot đã đứng yên tại chỗ (sẵn sàng nhận đồ — gõ !tiep để đi lại).'
+      );
+      notifyChanged();
+      return {
+        ok: true,
+        message: 'Đã dừng và đứng yên tại chỗ để bạn ném đồ. Gõ !tiep khi muốn tôi đi lại bình thường.',
+      };
+    }
+
+    if (parsed.action === 'resume') {
+      if (!activeTask) {
+        log('CMD', 'Bot đang tự do di chuyển sẵn rồi.');
+        return { ok: true, message: 'Tôi đang đi lại bình thường sẵn rồi.' };
+      }
+      cancelTask('Nhận lệnh !tiep — quay lại chế độ đi lại bình thường');
+      return { ok: true, message: 'Đã tắt đứng yên, tiếp tục đi lại bình thường.' };
     }
 
     if (parsed.action === 'status') {
@@ -1156,6 +1216,24 @@ function createCommandEngine(bot, deps) {
     return bestBlock;
   }
 
+  function findAnyNearbyDroppedItem(pos, maxDist = 5.0) {
+    if (!bot.entities) return null;
+    let best = null;
+    let bestDist = maxDist;
+    for (const ent of Object.values(bot.entities)) {
+      if (!ent || !ent.position) continue;
+      const isItem = ent.name === 'item' || ent.type === 'object' || ent.displayName === 'Item';
+      if (!isItem) continue;
+      const d = Math.hypot(ent.position.x - pos.x, ent.position.z - pos.z);
+      const dy = Math.abs(ent.position.y - pos.y);
+      if (d < bestDist && dy <= 2.4) {
+        bestDist = d;
+        best = ent;
+      }
+    }
+    return best;
+  }
+
   function findNearbyDroppedItem(pos, dropItemNames) {
     if (!bot.entities || !dropItemNames) return null;
     let best = null;
@@ -1324,6 +1402,58 @@ function createCommandEngine(bot, deps) {
     if (now < reactionDelayUntil) {
       bot.setControlState('forward', false);
       bot.setControlState('sprint', false);
+      return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // 0. Lệnh ĐỨNG YÊN TẠI CHỖ (!stop / !dung) — đứng yên cho chủ ném đồ, tự bước lại nhặt vật phẩm rơi gần
+    // -------------------------------------------------------------------------
+    if (activeTask.type === 'hold') {
+      const nearbyDrop = findAnyNearbyDroppedItem(pos, 5.2);
+      if (nearbyDrop && nearbyDrop.position) {
+        const emptySlots =
+          bot.inventory && typeof bot.inventory.emptySlotCount === 'function'
+            ? bot.inventory.emptySlotCount()
+            : 1;
+        if (emptySlots <= 0) {
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+          if (activeTask.requester && now - (activeTask.lastFullWarnAt || 0) >= 15000) {
+            activeTask.lastFullWarnAt = now;
+            safeWhisper(
+              activeTask.requester,
+              'Túi đồ tôi đang đầy (hết ô trống) nên không nhặt thêm được đồ!',
+              true
+            );
+          }
+          return true;
+        }
+        const dropDist = Math.hypot(nearbyDrop.position.x - pos.x, nearbyDrop.position.z - pos.z);
+        if (dropDist > 0.6) {
+          navigateTowardTarget(pos, nearbyDrop.position, now, 0.55);
+          return true;
+        }
+      }
+
+      bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('jump', false);
+      clearCmdPath();
+
+      // Quay mặt nhìn người yêu cầu nếu họ đứng gần (< 9 block)
+      const ownerEntry = findOnlinePlayerEntry(activeTask.requester);
+      if (ownerEntry?.player?.entity?.position) {
+        const op = ownerEntry.player.entity.position;
+        const od = Math.hypot(op.x - pos.x, op.z - pos.z);
+        if (od <= 9.0) {
+          const lookYaw = Math.atan2(-(op.x - pos.x), -(op.z - pos.z));
+          const lookPitch = Math.max(-0.45, Math.min(0.45, Math.atan2((op.y + 1.55) - (pos.y + 1.62), Math.max(0.4, od))));
+          setLookTarget(lookYaw, lookPitch);
+        }
+      }
       return true;
     }
 
