@@ -19,38 +19,66 @@ const {
 
 const CHEST_BLOCK_NAMES = new Set(['chest', 'trapped_chest', 'barrel']);
 
+const HARMFUL_SPAWN_FOODS = new Set([
+  'spider_eye',
+  'pufferfish',
+  'poisonous_potato',
+  'chorus_fruit',
+  'suspicious_stew',
+]);
+
 const SPAWN_FOOD_PRIORITY = [
+  'golden_carrot',
   'cooked_beef',
   'cooked_porkchop',
   'cooked_mutton',
-  'cooked_chicken',
-  'cooked_rabbit',
-  'cooked_cod',
   'cooked_salmon',
-  'bread',
+  'rabbit_stew',
+  'cooked_chicken',
+  'cooked_cod',
+  'cooked_rabbit',
   'baked_potato',
-  'golden_carrot',
+  'pumpkin_pie',
+  'bread',
+  'mushroom_stew',
+  'beetroot_soup',
+  'golden_apple',
+  'enchanted_golden_apple',
+  'honey_bottle',
   'apple',
   'carrot',
-  'melon_slice',
-  'sweet_berries',
-  'cookie',
-  'pumpkin_pie',
   'beef',
   'porkchop',
   'mutton',
+  'rabbit',
+  'cod',
+  'salmon',
+  'melon_slice',
+  'sweet_berries',
+  'glow_berries',
+  'cookie',
+  'potato',
+  'beetroot',
+  'dried_kelp',
+  'tropical_fish',
   'chicken',
   'rotten_flesh',
 ];
 
 const SPAWN_FOOD_SET = new Set(SPAWN_FOOD_PRIORITY);
 
+function isSafeEdibleFood(bot, itemName) {
+  if (!itemName || HARMFUL_SPAWN_FOODS.has(itemName)) return false;
+  if (SPAWN_FOOD_SET.has(itemName)) return true;
+  return Boolean(bot.registry?.foodsByName?.[itemName]);
+}
+
 function countInventoryFood(bot) {
   if (!bot.inventory || typeof bot.inventory.items !== 'function') return 0;
   let total = 0;
   const items = bot.inventory.items();
   for (let i = 0; i < items.length; i++) {
-    if (SPAWN_FOOD_SET.has(items[i].name)) {
+    if (isSafeEdibleFood(bot, items[i].name)) {
       total += items[i].count;
     }
   }

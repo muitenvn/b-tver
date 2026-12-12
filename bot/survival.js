@@ -98,28 +98,63 @@ const INCOMING_PROJECTILES = new Set([
   'shulker_bullet',
 ]);
 
-const GOOD_FOOD_NAMES = new Set([
-  'cooked_beef',
-  'cooked_porkchop',
-  'cooked_mutton',
-  'cooked_chicken',
-  'cooked_rabbit',
-  'cooked_cod',
-  'cooked_salmon',
-  'bread',
-  'baked_potato',
-  'golden_carrot',
-  'apple',
-  'carrot',
-  'melon_slice',
-  'sweet_berries',
-  'cookie',
-  'pumpkin_pie',
-  'beef',
-  'porkchop',
-  'mutton',
+// Thực phẩm có tác dụng phụ xấu -> KHÔNG bao giờ tự ăn
+const HARMFUL_FOOD_NAMES = new Set([
+  'spider_eye',
+  'pufferfish',
+  'poisonous_potato',
+  'chorus_fruit',
+  'suspicious_stew',
+]);
+
+// Thực phẩm dự phòng (chỉ ăn khi hết sạch thức ăn bình thường)
+const LAST_RESORT_FOOD_NAMES = new Set([
+  'rotten_flesh',
   'chicken',
 ]);
+
+// Thức ăn hồi máu khẩn cấp (có thể ăn ngay cả khi thanh đói đã đầy 20/20!)
+const EMERGENCY_HEAL_FOODS = new Set([
+  'enchanted_golden_apple',
+  'golden_apple',
+]);
+
+// Danh sách dự phòng đầy đủ mọi thức ăn an toàn trong Minecraft (dùng kèm bot.registry.foodsByName)
+const FALLBACK_SAFE_FOOD_PRIORITY = {
+  enchanted_golden_apple: 100,
+  golden_apple: 95,
+  golden_carrot: 92,
+  cooked_beef: 90,
+  cooked_porkchop: 90,
+  cooked_mutton: 86,
+  cooked_salmon: 84,
+  rabbit_stew: 82,
+  cooked_chicken: 78,
+  cooked_cod: 76,
+  cooked_rabbit: 76,
+  baked_potato: 74,
+  pumpkin_pie: 72,
+  bread: 70,
+  mushroom_stew: 68,
+  beetroot_soup: 68,
+  honey_bottle: 65,
+  apple: 58,
+  carrot: 56,
+  beef: 54,
+  porkchop: 54,
+  mutton: 52,
+  rabbit: 50,
+  cod: 48,
+  salmon: 48,
+  melon_slice: 46,
+  sweet_berries: 46,
+  glow_berries: 46,
+  cookie: 45,
+  potato: 44,
+  beetroot: 44,
+  dried_kelp: 42,
+  tropical_fish: 40,
+};
 
 const WEAPON_PRIORITY = [
   'netherite_sword',
@@ -340,8 +375,14 @@ function createSurvivalController(bot, deps) {
   let targetBestDist = Infinity;
   let lastStageLogged = '';
 
-  // Trạng thái chiến thuật: lùi hồi máu, W-tap đẩy lùi, khiên tay phụ, né tên zig-zag & cảm biến bị bắn
+  // Trạng thái chiến thuật: lùi hồi máu, W-tap đẩy lùi, Creeper hit-and-run, khiên tay phụ, né tên zig-zag
   let retreatUntil = 0;
+  let retreatProgressAt = 0;
+  let retreatLastX = 0;
+  let retreatLastZ = 0;
+  let corneredFightUntil = 0;
+  let creeperRetreatUntil = 0;
+  const creeperCloseSince = new Map();
   let wTapUntil = 0;
   let postHitBackUntil = 0;
   let shieldBlockingUntil = 0;
@@ -548,7 +589,29 @@ function createSurvivalController(bot, deps) {
 
   /**
    * Kiểm tra tầm nhìn 3D nhanh từ 1 điểm bất kỳ tới 1 mục tiêu (4 điểm mẫu).
+   * Bỏ qua cỏ cao/hoa/lá cây/tuyết mỏng để không bị chặn giả khi đang đánh nhau dưới tán cây!
    */
+  function isOpaqueCombatBlocker(blk) {
+    if (!blk || !blk.name) return false;
+    if (isPassableBlock(blk)) return false;
+    const n = blk.name;
+    if (
+      n.includes('leaves') ||
+      n === 'vine' ||
+      n === 'sweet_berry_bush' ||
+      n === 'cobweb' ||
+      n.includes('grass') ||
+      n.includes('fern') ||
+      n.includes('flower') ||
+      n.includes('sapling') ||
+      n === 'snow' ||
+      n === 'sugar_cane'
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   function hasLineOfSightFromPoint(fromPos, targetPos, targetHeight = 1.8) {
     if (!getBlockSafe || !isPassableBlock || !fromPos || !targetPos) return true;
     const eyeX = fromPos.x;
@@ -565,7 +628,7 @@ function createSurvivalController(bot, deps) {
       const sy = eyeY + (tgtY - eyeY) * t;
       const sz = eyeZ + (tgtZ - eyeZ) * t;
       const blk = getBlockSafe(bot, sx, sy, sz);
-      if (blk && !isPassableBlock(blk)) {
+      if (isOpaqueCombatBlocker(blk)) {
         return false;
       }
     }
@@ -573,7 +636,7 @@ function createSurvivalController(bot, deps) {
   }
 
   /**
-   * Kiểm tra tầm nhìn 3D nhanh (4 điểm mẫu) tránh đánh xuyên tường/hàng rào.
+   * Kiểm tra tầm nhìn 3D nhanh (4 điểm mẫu) tránh đánh xuyên tường gạch/đá, nhưng không chặn ở cự ly cận mặt.
    */
   function hasLineOfSightToEntity(pos, target) {
     if (!target || !target.position) return true;
@@ -582,41 +645,30 @@ function createSurvivalController(bot, deps) {
   }
 
   /**
-   * Quét siêu nhanh 8 hướng (tốn < 0.2ms) để tìm chỗ nấp sau thân cây / gò đất / góc tường
-   * cắt đứt ngay tầm ngắm của Skeleton / Pillager / Bogged / Witch mà không phải chạy đuổi xa!
+   * Kiểm tra Creeper có đang phồng lên chuẩn bị phát nổ hay không (tương thích đa phiên bản MC 1.16–1.21).
    */
-  function findQuickCoverYaw(pos, shooterEntity) {
-    if (!shooterEntity?.position || !getBlockSafe || !isPassableBlock) return null;
-    const shooterPos = shooterEntity.position;
-    const shooterHeight =
-      typeof shooterEntity.height === 'number' && shooterEntity.height > 0.3 ? shooterEntity.height : 1.8;
-    const awayFromShooter = Math.atan2(-(pos.x - shooterPos.x), -(pos.z - shooterPos.z));
-
-    let bestYaw = null;
-    let bestScore = -Infinity;
-    const offsets = [0, 0.55, -0.55, 1.1, -1.1, 1.57, -1.57];
-    for (let i = 0; i < offsets.length; i++) {
-      const candYaw = normalizeAngle(awayFromShooter + offsets[i]);
-      const stepCheck = isDirectionSafeStep(bot, pos, candYaw, 1.05, true);
-      if (!stepCheck.safe) continue;
-
-      // Kiểm tra điểm cách 3.5 và 5.2 block xem có khuất tầm bắn xạ thủ không
-      for (const probeDist of [3.4, 5.2]) {
-        const px = pos.x - Math.sin(candYaw) * probeDist;
-        const pz = pos.z - Math.cos(candYaw) * probeDist;
-        const testPos = { x: px, y: pos.y, z: pz };
-        if (!hasLineOfSightFromPoint(testPos, shooterPos, shooterHeight)) {
-          const distFromShooter = Math.hypot(px - shooterPos.x, pz - shooterPos.z);
-          const score = 40 - probeDist * 3.5 + distFromShooter * 0.6 - Math.abs(offsets[i]) * 2.5;
-          if (score > bestScore) {
-            bestScore = score;
-            bestYaw = candYaw;
-          }
-          break;
-        }
+  function isCreeperFusing(creeperEntity, dist, now) {
+    if (!creeperEntity) return false;
+    try {
+      const meta = creeperEntity.metadata;
+      if (Array.isArray(meta)) {
+        // MC 1.17-1.21: index 16 = fuse state (1 = fusing, -1 = idle), index 18 = ignited
+        if (meta[16] === 1 || meta[18] === true) return true;
       }
+    } catch {
+      // ignore
     }
-    return bestYaw;
+    if (dist <= 3.35) {
+      const firstClose = creeperCloseSince.get(creeperEntity.id) || now;
+      if (!creeperCloseSince.has(creeperEntity.id)) {
+        creeperCloseSince.set(creeperEntity.id, now);
+      }
+      // Nếu đứng dính quá sát Creeper lâu hơn 650ms -> coi như sắp nổ, phải giãn cách ngay!
+      if (now - firstClose >= 650) return true;
+    } else {
+      creeperCloseSince.delete(creeperEntity.id);
+    }
+    return false;
   }
 
   function computeNextCooldownMs() {
@@ -682,24 +734,23 @@ function createSurvivalController(bot, deps) {
   }
 
   // ---------------------------------------------------------------------------
-  // Lái địa hình 3D liên tục bằng quạt tia (không dừng khựng khi xoay hướng)
+  // Lái địa hình 3D toàn vòng 360° trong chiến đấu (KHÔNG đâm cây/kẹt góc, KHÔNG ép openSky!)
   // ---------------------------------------------------------------------------
-  function steerTowardYaw3D(desiredYaw, allowSprint = false, overrideLook = true) {
+  function steerTowardYaw3D(desiredYaw, allowSprint = false, overrideLook = true, allowCarve = false) {
     if (!bot.entity || !bot.entity.position) return false;
     const pos = bot.entity.position;
     const now = Date.now();
-    const currentlyUnderSky = isOpenToSky(bot, pos.x, Math.floor(pos.y + 0.15), pos.z, 20);
 
     if (steerProgressAt === 0) {
       steerProgressAt = now;
       steerLastX = pos.x;
       steerLastZ = pos.z;
-    } else if (now - steerProgressAt >= 2000) {
+    } else if (now - steerProgressAt >= 1800) {
       const moved = Math.hypot(pos.x - steerLastX, pos.z - steerLastZ);
       steerProgressAt = now;
       steerLastX = pos.x;
       steerLastZ = pos.z;
-      if (!isEating && moved < 0.25 && now - lastSteerCarveAt >= 1600) {
+      if (allowCarve && !isEating && moved < 0.25 && now - lastSteerCarveAt >= 1800) {
         lastSteerCarveAt = now;
         clearChasePath();
         void carveEscapeStep3D(desiredYaw, 'đập khối vượt vật cản');
@@ -707,7 +758,8 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    const offsetsDeg = [0, 22, -22, 48, -48, 78, -78, 115, -115];
+    // Quét ĐỦ 360° để khi gặp gốc cây hoặc góc tường thì lập tức lách vòng qua, tuyệt đối không đâm đầu vô cây!
+    const offsetsDeg = [0, 24, -24, 50, -50, 82, -82, 115, -115, 148, -148, 180];
     let best = null;
 
     for (let i = 0; i < offsetsDeg.length; i++) {
@@ -715,7 +767,7 @@ function createSurvivalController(bot, deps) {
       const fx = -Math.sin(yaw);
       const fz = -Math.cos(yaw);
       let simY = Math.floor(pos.y + 0.15);
-      let score = -Math.abs(offsetsDeg[i]) * 0.45;
+      let score = -Math.abs(offsetsDeg[i]) * 0.42;
       let firstKind = 'flat';
       let steps = 0;
 
@@ -736,27 +788,15 @@ function createSurvivalController(bot, deps) {
             score = -500;
             steps = 0;
           } else {
-            score -= (3 - s) * 16;
+            score -= (3 - s) * 18;
           }
           break;
         }
         steps++;
-        score += 22;
+        score += 24;
 
-        const stepOpenSky = isOpenToSky(bot, tx, col.nextY, tz, 20);
-        if (currentlyUnderSky && !stepOpenSky) {
-          score -= s === 0 ? 72 : s === 1 ? 50 : 32;
-        } else if (!currentlyUnderSky && stepOpenSky) {
-          score += 80;
-        }
-
-        if (!currentlyUnderSky) {
-          if (col.kind === 'step_up') score += 22;
-          if (col.kind === 'step_down') score -= 26;
-        } else {
-          if (col.kind === 'step_up') score -= 3;
-          if (col.kind === 'step_down') score -= 7;
-        }
+        if (col.kind === 'step_up') score -= 3;
+        if (col.kind === 'step_down') score -= 6;
 
         simY = col.nextY;
       }
@@ -767,7 +807,7 @@ function createSurvivalController(bot, deps) {
     }
 
     if (!best || best.steps === 0) {
-      if (!isEating && now - lastSteerCarveAt >= 1400) {
+      if (allowCarve && !isEating && now - lastSteerCarveAt >= 1600) {
         lastSteerCarveAt = now;
         clearChasePath();
         void carveEscapeStep3D(desiredYaw, 'mở đường bậc thang 3D');
@@ -784,38 +824,35 @@ function createSurvivalController(bot, deps) {
       pos,
       best.yaw,
       best.firstKind,
-      allowSprint && best.steps >= 2,
-      true
+      allowSprint && best.steps >= 1,
+      false
     );
     return true;
   }
 
   /**
-   * Di chuyển thông minh tới mục tiêu bằng Micro-A* 3D GIỮ ĐÀ LIÊN TỤC:
-   * - Không dừng chân chờ tính đường
-   * - Bỏ qua ngay các điểm nút phía sau lưng sau khi tính lại để không bao giờ giật lùi/khựng nhịp
-   * - Nếu cần cua gấp, dùng applyNonStopMovement để chân vẫn đi liên tục trong lúc xoay đầu
+   * Di chuyển thông minh tới mục tiêu bằng Micro-A* 3D GIỮ ĐÀ LIÊN TỤC (cho phép chui qua tán cây/mái hiên để đánh quái!):
    */
   function steerTowardPointSmart(targetPos, allowSprint = false, keepAimAtTarget = false) {
     if (!bot.entity || !bot.entity.position || !targetPos) return false;
     const pos = bot.entity.position;
     const now = Date.now();
 
-    const goalMoved = Math.hypot(targetPos.x - chaseGoalX, targetPos.z - chaseGoalZ) > 1.85;
+    const goalMoved = Math.hypot(targetPos.x - chaseGoalX, targetPos.z - chaseGoalZ) > 1.65;
     const needReplan =
       chasePath.length === 0 ||
       chasePathIdx >= chasePath.length ||
-      (now - chasePathPlanAt >= 420 && goalMoved) ||
-      now - chasePathPlanAt >= 1200;
+      (now - chasePathPlanAt >= 360 && goalMoved) ||
+      now - chasePathPlanAt >= 1000;
 
     if (needReplan) {
       chasePathPlanAt = now;
       chaseGoalX = targetPos.x;
       chaseGoalZ = targetPos.z;
       const plan = findPath3D(bot, pos, targetPos, {
-        avoidCaves: true,
-        maxNodes: 120,
-        maxRange: 18,
+        avoidCaves: false,
+        maxNodes: 140,
+        maxRange: 20,
         goalRadius: 1.5,
         checkAdjacentHazards: false,
       });
@@ -869,8 +906,8 @@ function createSurvivalController(bot, deps) {
       const dz = steerZ - pos.z;
       const moveYaw = Math.atan2(-dx, -dz);
 
-      const nearSafe = isDirectionSafeStep(bot, pos, moveYaw, 0.78, true);
-      const midSafe = isDirectionSafeStep(bot, pos, moveYaw, 1.15, true);
+      const nearSafe = isDirectionSafeStep(bot, pos, moveYaw, 0.78, false);
+      const midSafe = isDirectionSafeStep(bot, pos, moveYaw, 1.15, false);
 
       if (nearSafe.safe) {
         if (!keepAimAtTarget) {
@@ -889,7 +926,7 @@ function createSurvivalController(bot, deps) {
           moveYaw,
           firstKind,
           allowSprint && midSafe.safe && midSafe.kind === 'flat',
-          true
+          false
         );
         return true;
       }
@@ -899,26 +936,68 @@ function createSurvivalController(bot, deps) {
 
     const dx = targetPos.x - pos.x;
     const dz = targetPos.z - pos.z;
-    return steerTowardYaw3D(Math.atan2(-dx, -dz), allowSprint, !keepAimAtTarget);
+    return steerTowardYaw3D(Math.atan2(-dx, -dz), allowSprint, !keepAimAtTarget, false);
   }
 
   // ---------------------------------------------------------------------------
-  // 1. Tự động ăn VỪA ĂN VỪA DI CHUYỂN (tuyệt đối không đứng yên chịu đấm!)
+  // 1. Nhận diện ĐỘNG MỌI LOẠI THỨC ĂN người chơi đưa (kể cả Táo Vàng, khoai, súp, tảo, quả mọng...)
   // ---------------------------------------------------------------------------
+  function getFoodItemScore(item) {
+    if (!item || !item.name) return -1;
+    const name = item.name;
+    if (HARMFUL_FOOD_NAMES.has(name)) return -1;
+    if (LAST_RESORT_FOOD_NAMES.has(name)) return 5;
+    if (FALLBACK_SAFE_FOOD_PRIORITY[name] !== undefined) {
+      return FALLBACK_SAFE_FOOD_PRIORITY[name];
+    }
+    const foodDef = bot.registry?.foodsByName?.[name];
+    if (foodDef) {
+      const pts = Number(foodDef.foodPoints || 2);
+      const sat = Number(foodDef.saturation || 1);
+      return Math.min(89, Math.max(20, Math.round(pts * 6 + sat * 2)));
+    }
+    return -1;
+  }
+
   function findEdibleFood() {
     try {
       const items = bot.inventory.items();
+      if (!items || items.length === 0) return null;
       const foodLevel = typeof bot.food === 'number' ? bot.food : 20;
       const healthLevel = typeof bot.health === 'number' ? bot.health : 20;
 
-      if (foodLevel <= 16 || (healthLevel <= 14 && foodLevel < 19)) {
-        const goodFood = items.find((i) => GOOD_FOOD_NAMES.has(i.name));
-        if (goodFood) return goodFood;
+      // Ưu tiên 1: Nếu máu thấp (<= 13) và có Táo Vàng -> ăn NGAY kể cả khi thanh đói đang đầy 20/20!
+      if (healthLevel <= 13) {
+        const gapple =
+          items.find((i) => i.name === 'golden_apple') ||
+          items.find((i) => i.name === 'enchanted_golden_apple');
+        if (gapple) return gapple;
       }
 
-      if (foodLevel <= 14 || (healthLevel <= 14 && foodLevel < 18)) {
-        const rotten = items.find((i) => i.name === 'rotten_flesh');
-        if (rotten) return rotten;
+      const needFood = foodLevel <= 17 || (healthLevel <= 15 && foodLevel < 20);
+      if (!needFood) return null;
+
+      let bestGood = null;
+      let bestGoodScore = 10;
+      let lastResort = null;
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const sc = getFoodItemScore(it);
+        if (sc < 0) continue;
+        // Không tiêu tốn Táo Vàng chỉ vì hơi đói nhẹ khi máu còn khỏe (> 13)
+        if (EMERGENCY_HEAL_FOODS.has(it.name) && healthLevel > 13 && foodLevel > 10) continue;
+        if (sc <= 10) {
+          if (!lastResort) lastResort = it;
+        } else if (sc > bestGoodScore) {
+          bestGoodScore = sc;
+          bestGood = it;
+        }
+      }
+
+      if (bestGood) return bestGood;
+      if (lastResort && (foodLevel <= 15 || (healthLevel <= 14 && foodLevel < 19))) {
+        return lastResort;
       }
     } catch {
       // ignore
@@ -954,7 +1033,7 @@ function createSurvivalController(bot, deps) {
     return best;
   }
 
-  function findClosestImmediateThreat(maxMeleeDist = 8.5, maxRangedDist = 15.5) {
+  function findClosestImmediateThreat(maxMeleeDist = 8.5, maxRangedDist = 16.5) {
     if (!bot.entity || !bot.entity.position) return null;
     const pos = bot.entity.position;
     let closest = null;
@@ -974,9 +1053,9 @@ function createSurvivalController(bot, deps) {
       const limit = isExtreme ? 16.5 : isHazardEnt ? 5.2 : isRanged ? maxRangedDist : maxMeleeDist;
       const maxDy = isRanged || isExtreme ? 6.5 : 3.5;
       if (d > limit || dy > maxDy) continue;
-      if (isRanged && d > 10.5 && !hasLineOfSightToEntity(pos, e)) continue;
+      if (isRanged && d > 11.5 && !hasLineOfSightToEntity(pos, e)) continue;
 
-      const effDist = isExtreme || isHazardEnt ? d * 0.75 : isRanged ? d * 1.15 : d;
+      const effDist = isExtreme || isHazardEnt ? d * 0.75 : isRanged ? d * 1.05 : d;
       if (effDist < bestEffectiveDist) {
         bestEffectiveDist = effDist;
         closest = { entity: e, dist: d, isRanged, isCreeper, isExtreme, isHazardEnt };
@@ -987,15 +1066,14 @@ function createSurvivalController(bot, deps) {
 
   /**
    * Chạy mỗi nhịp TRONG KHI ĐANG ĂN (bot.consume()):
-   * - Nếu có quái tầm xa hoặc tên đang bay tới -> di chuyển chéo zig-zag né tên trong lúc ăn!
-   * - Nếu có nhiều quái -> chạy tránh trọng tâm toàn bộ đàn quái, tuyệt đối không đứng yên chịu đấm.
+   * - Di chuyển né quái theo địa hình 360° (không bị kẹt cây/mái hiên).
    */
   function moveWhileEatingTick(pos) {
     const now = Date.now();
     bot.setControlState('sprint', false);
     if (now > rangedZigZagUntil) {
       rangedZigZagDir = -rangedZigZagDir;
-      rangedZigZagUntil = now + randomInt(450, 780);
+      rangedZigZagUntil = now + randomInt(420, 720);
     }
 
     const threats = collectCombatThreats(now, true);
@@ -1003,22 +1081,20 @@ function createSurvivalController(bot, deps) {
     if (allNear.length > 0) {
       let escapeYaw = computeMultiThreatAwayYaw(pos, allNear);
       if (threats.rangedActive.length > 0 || threats.incomingProjectile) {
-        // Bẻ góc chéo ±55° khỏi đường đạn để không ăn tên sau lưng khi đang nhai thức ăn
-        escapeYaw = normalizeAngle(escapeYaw + rangedZigZagDir * 0.96);
+        escapeYaw = normalizeAngle(escapeYaw + rangedZigZagDir * 0.9);
       }
-      steerTowardYaw3D(escapeYaw, false, true);
+      steerTowardYaw3D(escapeYaw, false, true, false);
       return;
     }
 
-    // Không có quái gần -> vẫn đi bộ chậm về phía an toàn thoáng trước mặt thay vì đứng chết dí
     const forwardYaw = bot.entity.yaw;
-    if (isDirectionSafeStep(bot, pos, forwardYaw, 0.95, true).safe) {
+    if (isDirectionSafeStep(bot, pos, forwardYaw, 0.95, false).safe) {
       bot.setControlState('back', false);
       bot.setControlState('left', false);
       bot.setControlState('right', false);
       bot.setControlState('forward', true);
     } else {
-      steerTowardYaw3D(normalizeAngle(forwardYaw + 0.9), false, true);
+      steerTowardYaw3D(normalizeAngle(forwardYaw + 0.9), false, true, false);
     }
   }
 
@@ -1033,20 +1109,27 @@ function createSurvivalController(bot, deps) {
     clearChasePath();
 
     try {
-      // KHÔNG gọi clearControlStates()! Chỉ tắt sprint để ăn hợp lệ mà chân vẫn tiếp tục bước đi!
       bot.setControlState('sprint', false);
       await bot.equip(foodItem, 'hand');
-      log('FOOD', `Đói (${bot.food}/20, máu ${Math.round(bot.health ?? 20)}/20) — đang vừa đi vừa ăn ${foodItem.name}...`);
-      await bot.consume();
-      log('FOOD', `Đã ăn xong ${foodItem.name} (độ no: ${bot.food}/20).`);
-      nextEatRetryAt = Date.now() + 2400;
+      log('FOOD', `Đang vừa di chuyển vừa ăn ${foodItem.name} (đói ${bot.food}/20, máu ${Math.round(bot.health ?? 20)}/20)...`);
+      // Kẹp timeout tối đa 3.2s để isEating không bao giờ bị treo nếu server hủy nhịp ăn
+      await Promise.race([
+        bot.consume(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('eat_timeout')), 3200)),
+      ]);
+      log('FOOD', `Đã ăn xong ${foodItem.name} (độ no: ${bot.food}/20, máu: ${Math.round(bot.health ?? 20)}/20).`);
+      nextEatRetryAt = Date.now() + 1800;
       return true;
     } catch {
-      nextEatRetryAt = Date.now() + 3400;
+      try {
+        if (typeof bot.deactivateItem === 'function') bot.deactivateItem();
+      } catch {
+        // ignore
+      }
+      nextEatRetryAt = Date.now() + 2600;
       return false;
     } finally {
       isEating = false;
-      // Trang bị lại vũ khí ngay sau khi ăn xong
       equipBestGearIfAvailable().catch(() => {});
     }
   }
@@ -1114,8 +1197,19 @@ function createSurvivalController(bot, deps) {
       const dist = Math.hypot(dxAbs, dzAbs);
 
       if (e.name === 'creeper') {
-        if (dist <= 7.2 && dyAbs <= 4.5) {
-          creepers.push({ entity: e, dist, dy: dyAbs, isRanged: false, isCreeper: true });
+        if (dist <= 9.5 && dyAbs <= 4.5) {
+          const fusing = isCreeperFusing(e, dist, now);
+          const entry = {
+            entity: e,
+            dist,
+            dy: dyAbs,
+            isRanged: false,
+            isCreeper: true,
+            fusing,
+            unreachable: unreachableTargets.has(e.id),
+          };
+          creepers.push(entry);
+          allActiveThreats.push(entry);
         }
         continue;
       }
@@ -1139,11 +1233,10 @@ function createSurvivalController(bot, deps) {
       }
 
       if (RANGED_HOSTILES.has(e.name)) {
-        const maxRanged = recentlyDamaged || incomingProjectile ? 18.0 : 14.8;
+        const maxRanged = recentlyDamaged || incomingProjectile ? 19.5 : 16.5;
         if (dist > maxRanged || dyAbs > 6.5) continue;
         const los = hasLineOfSightToEntity(pos, e);
-        // Nếu quái tầm xa đang nhìn thấy bot (có thể bắn!) hoặc ở gần <= 9.5 block -> ĐƯA VÀO DANH SÁCH NGUY HIỂM
-        if (!los && dist > 9.5 && !recentlyDamaged) continue;
+        if (!los && dist > 11.5 && !recentlyDamaged) continue;
         const isToxic = e.name === 'witch' || e.name === 'bogged';
         const entry = {
           entity: e,
@@ -1154,7 +1247,7 @@ function createSurvivalController(bot, deps) {
           isToxic,
           los,
           unreachable: unreachableTargets.has(e.id),
-          score: 52 - dist * 2.2 + (los ? 10 : -15) + (isToxic ? 7 : 0),
+          score: 58 - dist * 2.1 + (los ? 12 : -10) + (isToxic ? 6 : 0),
         };
         rangedActive.push(entry);
         allActiveThreats.push(entry);
@@ -1165,10 +1258,9 @@ function createSurvivalController(bot, deps) {
         const isBaby = Boolean(e.isBaby || (typeof e.height === 'number' && e.height < 1.2));
         const isDangerousMelee =
           e.name === 'vindicator' || e.name === 'wither_skeleton' || e.name === 'cave_spider' || e.name === 'vex';
-        const detectRadius = isDangerousMelee ? 9.0 : 6.5;
-        // Tự vệ với MỌI quái cận chiến trong bán kính phát hiện
+        const detectRadius = isDangerousMelee ? 9.5 : 8.0;
         if (dist <= detectRadius && dyAbs <= 3.8) {
-          const los = dist <= 6.5 ? hasLineOfSightToEntity(pos, e) : true;
+          const los = dist <= 7.0 ? hasLineOfSightToEntity(pos, e) : true;
           const entry = {
             entity: e,
             dist,
@@ -1179,12 +1271,12 @@ function createSurvivalController(bot, deps) {
             los,
             unreachable: unreachableTargets.has(e.id),
             score:
-              56 -
-              dist * 4.2 +
-              (dist <= 3.3 ? 18 : 0) +
+              62 -
+              dist * 4.4 +
+              (dist <= 3.4 ? 22 : 0) +
               (isBaby ? 9 : 0) +
-              (isDangerousMelee ? 12 : 0) +
-              (los ? 4 : -18),
+              (isDangerousMelee ? 10 : 0) +
+              (los ? 4 : -14),
           };
           meleeClose.push(entry);
           allActiveThreats.push(entry);
@@ -1243,19 +1335,18 @@ function createSurvivalController(bot, deps) {
   }
 
   /**
-   * Lùi / lách ngang an toàn (không lùi xuống vực/lava/cửa hang và KHÔNG đứng yên).
-   * Hỗ trợ ép ưu tiên hướng lách ngang vuông góc với đường bắn của quái tầm xa!
+   * Lùi / lách ngang PvP (KHÔNG ép openSky để không bao giờ bị tán cây khóa chân!)
    */
   function performSafeBackpedalOrStrafe(pos, awayYaw, preferredStrafeDir = null) {
     const strafePref = preferredStrafeDir !== null ? preferredStrafeDir : combatStrafeDir;
     const backYaw = normalizeAngle(bot.entity.yaw + Math.PI);
-    const backSafe = isDirectionSafeStep(bot, pos, backYaw, 0.92, true).safe;
+    const backSafe = isDirectionSafeStep(bot, pos, backYaw, 0.92, false).safe;
     if (backSafe) {
       bot.setControlState('forward', false);
       bot.setControlState('sprint', false);
       bot.setControlState('back', true);
       const sideYaw = normalizeAngle(bot.entity.yaw + (strafePref < 0 ? Math.PI / 2 : -Math.PI / 2));
-      const sideSafe = isDirectionSafeStep(bot, pos, sideYaw, 0.9, true).safe;
+      const sideSafe = isDirectionSafeStep(bot, pos, sideYaw, 0.9, false).safe;
       bot.setControlState('left', sideSafe && strafePref < 0);
       bot.setControlState('right', sideSafe && strafePref > 0);
       return true;
@@ -1264,8 +1355,8 @@ function createSurvivalController(bot, deps) {
     bot.setControlState('back', false);
     const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
     const rightYaw = normalizeAngle(bot.entity.yaw - Math.PI / 2);
-    const leftSafe = isDirectionSafeStep(bot, pos, leftYaw, 0.95, true).safe;
-    const rightSafe = isDirectionSafeStep(bot, pos, rightYaw, 0.95, true).safe;
+    const leftSafe = isDirectionSafeStep(bot, pos, leftYaw, 0.95, false).safe;
+    const rightSafe = isDirectionSafeStep(bot, pos, rightYaw, 0.95, false).safe;
 
     if (leftSafe || rightSafe) {
       bot.setControlState('forward', false);
@@ -1276,18 +1367,17 @@ function createSurvivalController(bot, deps) {
       return true;
     }
 
-    return steerTowardYaw3D(awayYaw, false, false);
+    return steerTowardYaw3D(awayYaw, false, false, false);
   }
 
   /**
-   * Tung 1 đòn đẩy lùi phòng thủ tức thì vào quái cận chiến đang áp sát <= 2.96 block
-   * (dùng khi đang rút lui hoặc tách bầy để không bị quái bám lưng cắn liên tục).
+   * Đòn đẩy lùi phòng thủ tức thì vào BẤT KỲ quái nào đang áp sát <= 3.05 block (xoay mặt thẳng để đánh trúng thật!).
    */
-  function tryEmergencyPeelHit(pos, meleeCandidate, now) {
-    if (!meleeCandidate || !meleeCandidate.entity?.position) return false;
-    const mob = meleeCandidate.entity;
-    const aim = computeOptimalHitboxAim(pos, mob, meleeCandidate.isBaby);
-    if (aim.surfaceDist3D > 2.96 || !hasLineOfSightToEntity(pos, mob)) return false;
+  function tryEmergencyPeelHit(pos, candidate, now) {
+    if (!candidate || !candidate.entity?.position) return false;
+    const mob = candidate.entity;
+    const aim = computeOptimalHitboxAim(pos, mob, Boolean(candidate.isBaby));
+    if (aim.surfaceDist3D > 3.05 || !hasLineOfSightToEntity(pos, mob)) return false;
 
     const cooldownReady = now - lastAttackAt >= nextAttackCooldownMs;
     if (!cooldownReady) return false;
@@ -1295,7 +1385,7 @@ function createSurvivalController(bot, deps) {
     setLookTarget(aim.aimYaw, aim.aimPitch);
     const yawErr = Math.abs(normalizeAngle(aim.aimYaw - bot.entity.yaw));
     const pitchErr = Math.abs(aim.aimPitch - bot.entity.pitch);
-    if (yawErr < 0.42 && pitchErr < 0.55) {
+    if (yawErr < 0.62 && pitchErr < 0.65) {
       releaseShield();
       lastAttackAt = now;
       nextAttackCooldownMs = computeNextCooldownMs();
@@ -1306,7 +1396,8 @@ function createSurvivalController(bot, deps) {
       }
       return true;
     }
-    return false;
+    // Trả về 'aiming' để không bị overrideLook ghi đè quay đầu đi nơi khác trên cùng tick!
+    return 'aiming';
   }
 
   function handleZombieCombatTick(emergencyOnly = false, selfDefenseOnly = false) {
@@ -1321,22 +1412,24 @@ function createSurvivalController(bot, deps) {
 
     if (now > rangedZigZagUntil) {
       rangedZigZagDir = -rangedZigZagDir;
-      rangedZigZagUntil = now + randomInt(440, 780);
+      rangedZigZagUntil = now + randomInt(360, 620);
     }
 
     const threats = collectCombatThreats(now, selfDefenseOnly);
 
-    // Nếu phát hiện tên/đạn đang bay tới -> đảo hướng zig-zag tức thì & giơ khiên nếu có
-    if (threats.incomingProjectile && now - lastProjectileFlipAt >= 360) {
+    // Đảo chiều né ngay khi phát hiện mũi tên bay tới
+    if (threats.incomingProjectile && now - lastProjectileFlipAt >= 320) {
       lastProjectileFlipAt = now;
       rangedZigZagDir = -rangedZigZagDir;
-      rangedZigZagUntil = now + randomInt(420, 700);
+      rangedZigZagUntil = now + randomInt(360, 600);
     }
 
     const armorPoints = getEquippedArmorPoints();
-    const hasStrongGear = armorPoints >= 14 && getWeaponScore(bot.heldItem) >= 90;
+    const hasWeapon = getWeaponScore(bot.heldItem) >= 20;
+    const hasStrongGear = armorPoints >= 12 && getWeaponScore(bot.heldItem) >= 80;
+    const hasEdibleFoodNow = Boolean(findEdibleFood());
 
-    // 1. Ưu tiên TỐI THƯỢNG: Né Creeper, vùng thuốc độc/răng Evoker/cá nóc & quái SIÊU NGUY HIỂM (Warden, Ravager, Evoker, Piglin Brute...)
+    // 1. Ưu tiên TỐI THƯỢNG: Tránh vùng thuốc độc/răng Evoker/cá nóc & quái SIÊU NGUY HIỂM (Warden, Ravager, Evoker, Piglin Brute...)
     if (threats.hazardEntities.length > 0) {
       releaseShield();
       clearChasePath();
@@ -1349,7 +1442,7 @@ function createSurvivalController(bot, deps) {
         'AVOID_HAZARD',
         `Tránh vùng nguy hiểm (${threats.hazardEntities[0].entity.name}) — bước ra ngoài bán kính an toàn.`
       );
-      steerTowardYaw3D(awayHazYaw, true, true);
+      steerTowardYaw3D(awayHazYaw, true, true, false);
       return true;
     }
 
@@ -1365,105 +1458,103 @@ function createSurvivalController(bot, deps) {
         'FLEE_EXTREME',
         `Phát hiện quái siêu nguy hiểm (${threats.extremeThreats[0].entity.name}) — không giao chiến, chạy thoát ngay!`
       );
-      steerTowardYaw3D(normalizeAngle(awayExtYaw + rangedZigZagDir * 0.45), true, true);
+      steerTowardYaw3D(normalizeAngle(awayExtYaw + rangedZigZagDir * 0.4), true, true, false);
       return true;
     }
 
-    if (threats.creepers.length > 0 && threats.creepers[0].dist <= 6.5) {
-      releaseShield();
-      clearChasePath();
-      const avoidList = [...threats.creepers, ...threats.meleeClose, ...threats.rangedActive];
-      let escapeYaw = computeMultiThreatAwayYaw(pos, avoidList);
-      if (threats.rangedActive.length > 0) {
-        escapeYaw = normalizeAngle(escapeYaw + rangedZigZagDir * 0.55);
+    // 1b. Xử lý CREEPER kiểu PvP THẬT (Đánh đẩy lùi W-tap + Lùi giãn cách ngắt ngòi nổ, CHỈ chạy hẳn khi đang phồng sắp nổ hoặc bị vây!)
+    const closestCreeper = threats.creepers[0] || null;
+    if (closestCreeper) {
+      const creeperSwelling = closestCreeper.fusing || closestCreeper.dist < 2.25;
+      const creeperInResetRetreat = now < creeperRetreatUntil && closestCreeper.dist < 6.4;
+      const unsafeToDuelCreeper =
+        emergencyOnly ||
+        !config.enableMobCombat ||
+        !hasWeapon ||
+        health <= 9 ||
+        threats.meleeClose.length >= 2 ||
+        threats.creepers.length >= 2;
+
+      if (creeperSwelling || creeperInResetRetreat || (unsafeToDuelCreeper && closestCreeper.dist <= 6.8)) {
+        releaseShield();
+        clearChasePath();
+        const awayYaw = computeMultiThreatAwayYaw(pos, [...threats.creepers, ...threats.meleeClose]);
+        logStageOnce(
+          'KITE_CREEPER',
+          creeperInResetRetreat
+            ? 'Vừa hất văng Creeper — lùi giãn cách ngắt ngòi nổ rồi phản công tiếp!'
+            : 'Creeper đang phồng/áp sát — chạy giãn cách an toàn ngắt ngòi nổ!'
+        );
+        steerTowardYaw3D(awayYaw, true, true, false);
+        return true;
       }
-      logStageOnce('FLEE_CREEPER', 'Có Creeper gần — chạy giãn cách né nổ an toàn.');
-      steerTowardYaw3D(escapeYaw, true, true);
-      return true;
     }
 
     const meleeReachable = threats.meleeClose.filter((m) => !m.unreachable);
-    const rangedReachable = threats.rangedActive.filter((r) => !r.unreachable && r.dy <= 2.4);
-    const rangedDangerous = threats.rangedActive.filter((r) => r.los || r.dist <= 11.5);
-    const totalImmediateCount = threats.meleeClose.length + rangedDangerous.length;
+    const rangedReachable = threats.rangedActive.filter((r) => !r.unreachable && r.dy <= 3.5);
+    const rangedDangerous = threats.rangedActive.filter((r) => r.los || r.dist <= 13.5);
 
-    // 1.5. Đánh giá quái ĐỘC / ILLAGER CỰC ĐAU (Vindicator rìu phá khiên, Cave Spider, Wither Skeleton, Witch):
-    // Nếu gặp Vindicator mà chưa đủ giáp cứng/máu khỏe, hoặc gặp >=2 con độc/wither -> chủ động rút giãn cách!
+    // 1.5. Chỉ rút lui khi THỰC SỰ HỢP LÝ (không bao giờ chạy vòng tròn vô nghĩa đến chết khi vẫn đánh trả được!):
+    //  - Gặp Vindicator khi không có giáp mạnh & máu < 14
+    //  - Bị vây >= 4 quái cùng lúc
+    //  - Máu thấp (<= 9.5) VÀ CÓ ĐỒ ĂN ĐỂ HỒI MÁU (chạy tạo khoảng trống 1.5s để ăn, không phải chạy suông!)
+    //  - Xạ thủ đứng tít trên vách đá cao / không tới được (unreachable hoặc dy > 3.5)
     const dangerousLethalMelee = threats.meleeClose.filter((m) => m.isDangerousMelee);
     const shouldFleeLethalMelee =
       dangerousLethalMelee.some(
         (m) =>
-          (m.entity.name === 'vindicator' && (!hasStrongGear || health < 16)) ||
-          ((m.entity.name === 'wither_skeleton' || m.entity.name === 'cave_spider') &&
-            (dangerousLethalMelee.length >= 2 || health < 14))
+          (m.entity.name === 'vindicator' && (!hasStrongGear || health < 14)) ||
+          (m.entity.name === 'wither_skeleton' && (dangerousLethalMelee.length >= 2 || health < 11))
       );
 
-    // 2. Xử lý tình huống QUÁ TẢI / BỊ BẮN CHÉO / MÁU THẤP / XẠ THỦ Ở XA -> CẮT TẦM NHÌN HOẶC RÚT LUI THÔNG MINH!
-    const isCrossfireOrSwarm =
-      rangedDangerous.length >= 2 ||
-      (rangedDangerous.length >= 1 && threats.meleeClose.length >= 2) ||
-      threats.meleeClose.length >= 3 ||
-      (health <= 11.5 && totalImmediateCount >= 2);
+    const isOverwhelmedPack =
+      threats.meleeClose.length + rangedDangerous.length >= 4 && health <= 12;
 
-    const lowHpUnderFire =
-      (health <= 8.5 && threats.allActiveThreats.length > 0) ||
-      (emergencyOnly && health <= 12.5 && (rangedDangerous.length > 0 || threats.recentlyDamaged));
+    const needSpaceToEat =
+      health <= 9.5 && hasEdibleFoodNow && threats.allActiveThreats.length > 0;
 
-    // Giải pháp tối ưu cho quái tầm xa (Skeleton / Pillager / Bogged tên độc / Witch):
-    // - KHÔNG chạy đuổi 12–18 block ăn thêm tên tốn thời gian!
-    // - Nếu xạ thủ ở XA (Skeleton/Pillager > 10.0 block, Bogged > 7.5 block, Witch > 5.5 block),
-    //   HOẶC đứng chênh cao/vướng địa hình, HOẶC máu < 13 -> NẤP SAU VẬT CẢN CẮT TẦM NGẮM hoặc CHẠY CHÉO RA NGOÀI TẦM BẮN!
-    // - Chỉ lao vào đánh dứt điểm nhanh khi xạ thủ ở GẦN và đứng lẻ!
-    const soloShooter =
-      threats.meleeClose.length === 0 && threats.rangedActive.length > 0 ? threats.rangedActive[0] : null;
-    const maxWorthRushDist =
-      !config.enableMobCombat || !soloShooter
-        ? 0
-        : soloShooter.entity.name === 'witch'
-          ? hasStrongGear && health >= 16
-            ? 5.5
-            : 0
-          : soloShooter.entity.name === 'bogged'
-            ? hasStrongGear && health >= 15
-              ? 7.5
-              : 4.5
-            : health >= 13
-              ? 10.0
-              : 5.5;
+    const unreachableShooter =
+      threats.meleeClose.length === 0 &&
+      threats.rangedActive.length > 0 &&
+      rangedReachable.length === 0 &&
+      (threats.rangedActive[0].los || threats.recentlyDamaged);
 
-    const shouldBreakLosInsteadOfChasing = Boolean(
-      !emergencyOnly &&
-        soloShooter &&
-        (soloShooter.los || threats.recentlyDamaged || threats.incomingProjectile) &&
-        (soloShooter.dist > maxWorthRushDist ||
-          soloShooter.dy > 2.4 ||
-          soloShooter.unreachable ||
-          rangedReachable.length === 0)
-    );
+    // PHÁT HIỆN BỊ KẸT GÓC/CÂY KHI ĐANG RÚT: Nếu kẹt không di chuyển được >= 0.4 block trong 700ms -> HỦY CHẠY, QUAY LẠI ĐÁNH PHÁ VÒNG VÂY!
+    if (now < retreatUntil) {
+      if (retreatProgressAt === 0) {
+        retreatProgressAt = now;
+        retreatLastX = pos.x;
+        retreatLastZ = pos.z;
+      } else if (now - retreatProgressAt >= 700) {
+        const moved = Math.hypot(pos.x - retreatLastX, pos.z - retreatLastZ);
+        retreatProgressAt = now;
+        retreatLastX = pos.x;
+        retreatLastZ = pos.z;
+        if (moved < 0.42 && threats.allActiveThreats.length > 0) {
+          retreatUntil = 0;
+          corneredFightUntil = now + 3500;
+          log('COMBAT', 'Bị kẹt góc/vướng cây khi rút — hủy chạy, quay lại phản công phá vòng vây ngay!');
+        }
+      }
+    } else {
+      retreatProgressAt = 0;
+    }
 
-    if (shouldFleeLethalMelee || isCrossfireOrSwarm || lowHpUnderFire || shouldBreakLosInsteadOfChasing) {
+    const canTriggerRetreat =
+      now >= corneredFightUntil &&
+      (shouldFleeLethalMelee || isOverwhelmedPack || needSpaceToEat || unreachableShooter);
+
+    if (canTriggerRetreat) {
       if (now >= retreatUntil) {
-        retreatUntil = now + (shouldBreakLosInsteadOfChasing ? randomInt(1600, 2400) : randomInt(2500, 3600));
-        if (shouldFleeLethalMelee) {
-          logStageOnce(
-            'FLEE_LETHAL',
-            `Gặp quái sát thương/độc mạnh (${dangerousLethalMelee[0].entity.name}) — chạy giãn cách an toàn!`
-          );
-        } else if (shouldBreakLosInsteadOfChasing && soloShooter) {
-          logStageOnce(
-            'BREAK_LOS_RANGED',
-            `Quái tầm xa (${soloShooter.entity.name}, cách ${soloShooter.dist.toFixed(1)} block) quá xa/nguy hiểm để đuổi — tìm vật cản cắt tầm bắn hoặc chạy chéo thoát tầm!`
-          );
-        } else if (isCrossfireOrSwarm) {
-          logStageOnce(
-            'DISENGAGE_MULTI',
-            `Phát hiện ${totalImmediateCount} quái vây/bắn chéo (${rangedDangerous.length} tầm xa, ${threats.meleeClose.length} cận chiến) — chạy zig-zag tách lẻ tránh bị hội đồng!`
-          );
+        retreatUntil = now + (needSpaceToEat ? 1600 : 2100);
+        if (needSpaceToEat) {
+          logStageOnce('RETREAT_EAT', `Máu thấp (${Math.round(health)}/20) — tách khoảng trống ăn hồi máu.`);
+        } else if (shouldFleeLethalMelee) {
+          logStageOnce('FLEE_LETHAL', `Gặp quái sát thương mạnh (${dangerousLethalMelee[0].entity.name}) — giữ khoảng cách an toàn.`);
+        } else if (unreachableShooter) {
+          logStageOnce('DODGE_HIGH_RANGED', `Quái tầm xa (${threats.rangedActive[0].entity.name}) đứng chỗ không với tới — chạy thoát tầm bắn.`);
         } else {
-          logStageOnce(
-            'LOW_HP_RETREAT',
-            `Máu thấp (${Math.round(health)}/20) — chạy giãn cách zig-zag để vừa đi vừa ăn hồi máu.`
-          );
+          logStageOnce('DISENGAGE_PACK', `Bị vây đông (${threats.meleeClose.length + rangedDangerous.length} quái) — chạy tách đàn trước khi phản công.`);
         }
       }
     }
@@ -1473,18 +1564,24 @@ function createSurvivalController(bot, deps) {
       const closestMelee = threats.meleeClose[0] || null;
       const closestRanged = threats.rangedActive[0] || null;
 
-      // Nếu đã giãn cách đủ xa quái cận chiến & có đồ ăn -> vừa chạy zig-zag vừa ăn hồi máu ngay!
-      if ((!closestMelee || closestMelee.dist >= 4.2) && findEdibleFood() && now >= nextEatRetryAt) {
+      // Nếu có đồ ăn và đã đủ khoảng trống -> vừa đi vừa ăn hồi máu ngay!
+      if ((!closestMelee || closestMelee.dist >= 3.8) && findEdibleFood() && now >= nextEatRetryAt) {
         void tryAutoEat();
         moveWhileEatingTick(pos);
         return true;
       }
 
-      // Khi rút lui khỏi xạ thủ (KHÔNG phải Witch thuốc xuyên khiên & KHÔNG có Vindicator rìu phá khiên gần) -> giơ khiên đỡ tên bay tới
+      // Nếu có quái áp sát lưng <= 3.05 block -> XOAY ĐẦU ĐẨY LÙI THẬT (không bị overrideLook ghi đè!)
+      let peelState = false;
+      if (config.enableMobCombat && closestMelee && closestMelee.dist <= 3.05) {
+        peelState = tryEmergencyPeelHit(pos, closestMelee, now);
+      }
+
       const hasShieldBreakerNear = Boolean(
         closestMelee && closestMelee.entity.name === 'vindicator' && closestMelee.dist <= 4.5
       );
       if (
+        !peelState &&
         closestRanged &&
         closestRanged.entity.name !== 'witch' &&
         !hasShieldBreakerNear &&
@@ -1492,7 +1589,7 @@ function createSurvivalController(bot, deps) {
         threats.incomingProjectile &&
         (!closestMelee || closestMelee.dist > 3.2)
       ) {
-        if (raiseShieldBriefly(randomInt(300, 460), now)) {
+        if (raiseShieldBriefly(randomInt(260, 400), now)) {
           setLookTarget(
             Math.atan2(-(closestRanged.entity.position.x - pos.x), -(closestRanged.entity.position.z - pos.z)),
             0
@@ -1500,68 +1597,66 @@ function createSurvivalController(bot, deps) {
         }
       }
 
-      // Nếu đang né xạ thủ đứng lẻ -> ưu tiên nấp sau cây/gò đất cắt tầm ngắm trong ~1 giây!
-      let awayAllYaw = null;
-      if (!closestMelee && closestRanged && closestRanged.los) {
-        awayAllYaw = findQuickCoverYaw(pos, closestRanged.entity);
-      }
-      if (awayAllYaw === null) {
-        awayAllYaw = computeMultiThreatAwayYaw(pos, [...threats.allActiveThreats, ...threats.creepers]);
-        if (threats.rangedActive.length > 0 || threats.incomingProjectile) {
-          // Chạy chéo ±48° để vừa thoát tầm 17 block thật nhanh vừa né tên sau lưng!
-          awayAllYaw = normalizeAngle(awayAllYaw + rangedZigZagDir * 0.84);
-        }
+      let awayAllYaw = computeMultiThreatAwayYaw(pos, [...threats.allActiveThreats, ...threats.creepers]);
+      if (threats.rangedActive.length > 0 || threats.incomingProjectile) {
+        awayAllYaw = normalizeAngle(awayAllYaw + rangedZigZagDir * 0.72);
       }
 
-      // Vừa rút vừa đẩy lùi nhanh nếu có con cận chiến áp sát lưng <= 2.95 block (không dừng lại đánh nhau!)
-      let peeled = false;
-      if (!emergencyOnly && closestMelee && closestMelee.dist <= 3.05) {
-        peeled = tryEmergencyPeelHit(pos, closestMelee, now);
+      const steered = steerTowardYaw3D(awayAllYaw, true, !shieldActive && !peelState, false);
+      if (!steered) {
+        // Đường rút bị bịt kín -> hủy rút ngay lập tức, quay lại đánh!
+        retreatUntil = 0;
+        corneredFightUntil = now + 3500;
+      } else {
+        return true;
       }
-
-      steerTowardYaw3D(awayAllYaw, true, !shieldActive && !peeled);
-      return true;
     }
 
-    // Nếu đang ở chế độ emergencyOnly (đang làm lệnh người dùng) mà bị bắn lẻ nhưng máu vẫn khỏe:
-    // không bỏ dở nhiệm vụ!
-    if (emergencyOnly || !config.enableMobCombat) return false;
+    // Trong chế độ emergencyOnly (đang làm lệnh người dùng như !stop/!dao/!den):
+    // VẪN TỰ VỆ PHẢN CÔNG nếu bị quái áp sát <= 4.5 block hoặc vừa bị bắn/đánh trúng!
+    const attackedUrgently =
+      threats.recentlyDamaged ||
+      (meleeReachable.length > 0 && meleeReachable[0].dist <= 4.5) ||
+      (rangedReachable.length > 0 && rangedReachable[0].dist <= 8.5);
+    if (!config.enableMobCombat) return false;
+    if (emergencyOnly && !attackedUrgently) return false;
 
-    // 3. CHỌN MỤC TIÊU THÔNG MINH THEO CHIẾN THUẬT ĐA MỤC TIÊU:
-    //    - Ưu tiên A: Vừa có quái cận chiến gần VỪA có quái tầm xa -> HẠ/ĐẨY LÙI CẬN CHIẾN TRƯỚC (kết hợp đi ngang né tên!)
-    //    - Ưu tiên B: Có quái cận chiến áp sát -> tự vệ đẩy lùi con gần nhất ngay
-    //    - Ưu tiên C: Quái tầm xa đứng lẻ TRONG TẦM ĐÁNH NHANH (<= maxWorthRushDist) -> ÁP SÁT NHANH DỨT ĐIỂM GỌN!
-    //    - Ưu tiên D: Săn Zombie trên mặt đất (nếu không ở chế độ tự vệ thuần)
+    // 3. CHỌN MỤC TIÊU PvP CHỦ ĐỘNG (PHẢN CÔNG MẠNH MẼ — KHÔNG CHẠY TRỐN NHÁT GAN!):
+    //    - Ưu tiên A: Quái cận chiến gần <= 4.2 block -> Đánh đẩy lùi ngay (kể cả khi đang có Skeleton ở xa)
+    //    - Ưu tiên B: Quái tầm xa (Skeleton, Stray, Pillager, Bogged, Witch...) trong tầm <= 16.5 block -> SPRINT-STRAFE ÁP SÁT HẠ GỤC NHANH!
+    //    - Ưu tiên C: Quái cận chiến trong tầm phát hiện -> Combo W-tap đẩy lùi hạ gục
+    //    - Ưu tiên D: Creeper solo trong tầm <= 7.5 block (khi có vũ khí & khỏe) -> Hit-and-run W-tap hạ gục không nổ!
+    //    - Ưu tiên E: Săn Zombie trên mặt đất (nếu không ở chế độ tự vệ thuần)
     let primary = null;
-    let combatMode = 'melee'; // 'melee' | 'mixed_peel' | 'ranged_rush'
+    let combatMode = 'melee'; // 'melee' | 'mixed_peel' | 'ranged_rush' | 'creeper_kite'
     let activeShooterToDodge = null;
 
-    if (meleeReachable.length > 0 && rangedDangerous.length > 0) {
+    if (meleeReachable.length > 0 && meleeReachable[0].dist <= 4.2) {
       primary = meleeReachable[0];
-      combatMode = 'mixed_peel';
-      activeShooterToDodge = rangedDangerous[0];
+      combatMode = rangedDangerous.length > 0 ? 'mixed_peel' : 'melee';
+      activeShooterToDodge = rangedDangerous[0] || null;
+    } else if (rangedReachable.length > 0) {
+      const shooter = rangedReachable[0];
+      // Witch hồi máu & ném thuốc: vẫn áp sát đánh dứt điểm nhanh nếu <= 11 block và có vũ khí; ngoài 11 block bỏ qua
+      if (shooter.entity.name !== 'witch' || (shooter.dist <= 11.5 && hasWeapon)) {
+        primary = shooter;
+        combatMode = 'ranged_rush';
+        activeShooterToDodge = shooter;
+      }
     } else if (meleeReachable.length > 0) {
       primary = meleeReachable[0];
       combatMode = 'melee';
-    } else if (rangedReachable.length > 0 && rangedReachable[0].dist <= maxWorthRushDist) {
-      const shooter = rangedReachable[0];
-      // Không lao vào xạ thủ nếu có Creeper đứng cản gần xạ thủ!
-      const creeperNearShooter = threats.creepers.some(
-        (c) =>
-          Math.hypot(
-            c.entity.position.x - shooter.entity.position.x,
-            c.entity.position.z - shooter.entity.position.z
-          ) <= 6.2
-      );
-      if (creeperNearShooter) {
-        const awayYaw = computeMultiThreatAwayYaw(pos, [...threats.creepers, shooter]);
-        steerTowardYaw3D(normalizeAngle(awayYaw + rangedZigZagDir * 0.75), true, true);
-        return true;
-      }
-      primary = shooter;
-      combatMode = 'ranged_rush';
-      activeShooterToDodge = shooter;
-    } else if (!selfDefenseOnly && threats.huntZombies.length > 0) {
+    } else if (
+      closestCreeper &&
+      !closestCreeper.unreachable &&
+      closestCreeper.dist <= 7.5 &&
+      hasWeapon &&
+      health > 10 &&
+      now >= creeperRetreatUntil
+    ) {
+      primary = closestCreeper;
+      combatMode = 'creeper_kite';
+    } else if (!selfDefenseOnly && !emergencyOnly && threats.huntZombies.length > 0) {
       primary = threats.huntZombies[0];
       combatMode = 'melee';
     }
@@ -1580,7 +1675,7 @@ function createSurvivalController(bot, deps) {
         bot.setControlState('sprint', false);
       }
 
-      if (!selfDefenseOnly && now < postCombatLootUntil) {
+      if (!selfDefenseOnly && !emergencyOnly && now < postCombatLootUntil) {
         const drop = findNearbySurfaceDrop(6.8);
         if (drop && drop.position) {
           logStageOnce('LOOT_FLESH', 'Đang nhặt vật phẩm rơi trên mặt đất...');
@@ -1591,7 +1686,7 @@ function createSurvivalController(bot, deps) {
       return false;
     }
 
-    // 4. Đổi mục tiêu tức thì (Dynamic Peel) nếu đang đuổi con xa mà có con cận chiến khác áp sát mặt <= 3.1 block!
+    // 4. Đổi mục tiêu tức thì (Dynamic Peel) nếu đang đuổi con xa mà có con cận chiến khác áp sát mặt <= 3.15 block!
     if (meleeReachable.length > 0 && primary.entity.id !== meleeReachable[0].entity.id) {
       const urgentFlanker = meleeReachable[0];
       if (urgentFlanker.dist <= 3.15 && urgentFlanker.dist < primary.dist - 0.3) {
@@ -1604,21 +1699,24 @@ function createSurvivalController(bot, deps) {
     const dist = primary.dist;
     const isBaby = Boolean(primary.isBaby);
     const isRangedTarget = Boolean(primary.isRanged);
+    const isCreeperTarget = Boolean(primary.isCreeper);
 
-    // 5. Khóa mục tiêu sắc bén (xoay mặt nhìn thẳng trước khi đánh — hợp lệ 100%, không đánh sau lưng)
+    // 5. Khóa mục tiêu & tự cầm vũ khí tốt nhất ngay lập tức
     if (activeMobId !== target.id) {
       activeMobId = target.id;
       targetAcquiredAt = now;
-      targetFirstSwingAt = now + randomInt(30, 65);
+      targetFirstSwingAt = now + randomInt(15, 40);
       targetBestDist = dist;
       clearChasePath();
       nextAttackCooldownMs = computeNextCooldownMs();
       const modeDesc =
         combatMode === 'ranged_rush'
-          ? 'chạy zig-zag né tên áp sát phản công'
-          : combatMode === 'mixed_peel'
-            ? 'hạ quái cận chiến trước trong khi đi ngang né tên'
-            : 'giữ combo đẩy lùi chuẩn tầm';
+          ? 'sprint chéo áp sát tiêu diệt xạ thủ'
+          : combatMode === 'creeper_kite'
+            ? 'đánh W-tap đẩy lùi ngắt ngòi nổ Creeper'
+            : combatMode === 'mixed_peel'
+              ? 'hạ quái cận chiến trước trong khi đi ngang né tên'
+              : 'combo W-tap đẩy lùi chuẩn PvP';
       log(
         'COMBAT',
         `Khóa mục tiêu ${isBaby ? 'Zombie con' : target.name} (cách ${dist.toFixed(1)} block) — ${modeDesc}.`
@@ -1628,9 +1726,9 @@ function createSurvivalController(bot, deps) {
       if (dist < targetBestDist - 0.45) {
         targetBestDist = dist;
         targetAcquiredAt = now;
-      } else if (dist > 3.5 && now - targetAcquiredAt > 5200) {
-        unreachableTargets.set(target.id, now + 14000);
-        log('COMBAT', `Không tiếp cận được ${target.name} sau 5.2 giây (vướng tường/vách đá) — tạm bỏ qua.`);
+      } else if (dist > 3.6 && now - targetAcquiredAt > 5000) {
+        unreachableTargets.set(target.id, now + 12000);
+        log('COMBAT', `Không tiếp cận được ${target.name} sau 5 giây (vướng tường/vách đá) — tạm bỏ qua.`);
         activeMobId = null;
         clearChasePath();
         return false;
@@ -1640,15 +1738,17 @@ function createSurvivalController(bot, deps) {
     const nearbyMeleePack = meleeReachable.filter((c) => c.dist <= 5.4);
     const isPackFight = nearbyMeleePack.length >= 2;
 
-    // Giơ khiên đỡ nhanh nếu đang đối mặt xạ thủ ở xa và có mũi tên đang bay tới
+    // Giơ khiên chớp nhoáng 240-360ms CHỈ khi có mũi tên bay sát mặt (< 6.5 block) và xạ thủ còn xa > 3.8 block
     if (
       activeShooterToDodge &&
-      dist > 3.6 &&
+      activeShooterToDodge.entity.name !== 'witch' &&
+      dist > 3.8 &&
       hasShieldInOffhand() &&
       threats.incomingProjectile &&
+      threats.incomingProjectile.dist <= 6.8 &&
       (!meleeReachable[0] || meleeReachable[0].dist > 3.3)
     ) {
-      if (raiseShieldBriefly(randomInt(340, 520), now)) {
+      if (raiseShieldBriefly(randomInt(240, 360), now)) {
         const sdx = activeShooterToDodge.entity.position.x - pos.x;
         const sdz = activeShooterToDodge.entity.position.z - pos.z;
         setLookTarget(Math.atan2(-sdx, -sdz), 0);
@@ -1658,22 +1758,21 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // 6. Ngắm đúng điểm gần nhất trên hộp va chạm (AABB) kèm dự đoán vận tốc 1.5 tick
+    // 6. Ngắm chính xác vào bề mặt AABB mục tiêu kèm dự đoán vận tốc 1.5 tick
     const aim = computeOptimalHitboxAim(pos, target, isBaby);
-    const aimYaw = normalizeAngle(aim.aimYaw + randomBetween(-0.018, 0.018));
-    const aimPitch = Math.max(-1.05, Math.min(1.05, aim.aimPitch + randomBetween(-0.014, 0.014)));
+    const aimYaw = normalizeAngle(aim.aimYaw + randomBetween(-0.015, 0.015));
+    const aimPitch = Math.max(-1.05, Math.min(1.05, aim.aimPitch + randomBetween(-0.012, 0.012)));
     setLookTarget(aimYaw, aimPitch);
 
-    const los = hasLineOfSightToEntity(pos, target);
-    const minSafeDist = isRangedTarget ? 1.55 : isBaby ? 2.6 : 2.52;
-    const maxLegalSurfaceReach = 2.96;
+    const los = dist <= 2.9 ? true : hasLineOfSightToEntity(pos, target);
+    const minSafeDist = isRangedTarget ? 1.55 : isCreeperTarget ? 2.55 : isBaby ? 2.55 : 2.48;
+    const maxLegalSurfaceReach = 2.98;
 
     if (now > combatStrafeUntil) {
       combatStrafeDir = Math.random() < 0.5 ? -1 : 1;
-      combatStrafeUntil = now + (isRangedTarget ? randomInt(300, 520) : randomInt(380, 760));
+      combatStrafeUntil = now + (isRangedTarget ? randomInt(280, 480) : randomInt(380, 700));
     }
 
-    // Nếu đang ở chế độ mixed_peel (vừa đánh cận chiến vừa né xạ thủ) -> ép hướng lách ngang vuông góc tia bắn xạ thủ!
     let antiArrowStrafeDir = combatStrafeDir;
     if (combatMode === 'mixed_peel' && activeShooterToDodge?.entity?.position) {
       const shooterYaw = Math.atan2(
@@ -1681,44 +1780,60 @@ function createSurvivalController(bot, deps) {
         -(activeShooterToDodge.entity.position.z - pos.z)
       );
       const rel = normalizeAngle(shooterYaw - bot.entity.yaw);
-      // Lách ngang vuông góc với hướng xạ thủ + đảo chiều định kỳ để cắt đường đạn
       antiArrowStrafeDir = Math.abs(rel) < 0.7 ? rangedZigZagDir : rel > 0 ? -1 : 1;
     }
 
-    // 7. Điều khiển vị trí chiến thuật theo từng tình huống
+    // 7. Điều khiển chân chuẩn PvP (FULL SPRINT-STRAFE khi lao vào xạ thủ, W-tap spacing với cận chiến/Creeper!)
     if (!los || aim.surfaceDist3D > 3.05) {
       clearShieldIfAttackReady(now);
-      if (isRangedTarget && los && dist > 3.1 && dist <= 10.5) {
-        // PHẢN CÔNG QUÁI TẦM XA Ở GẦN: Sprint chéo góc hẹp (±28°–34°) để đóng khoảng cách CỰC NHANH trong < 2 giây!
+      if (isRangedTarget && los) {
+        // SPRINT-STRAFE PvP THẬT: Nhìn thẳng vào Skeleton + giữ W + Sprint + lách A/D liên tục ở tốc độ chạy nước rút!
         const directYaw = Math.atan2(-(target.position.x - pos.x), -(target.position.z - pos.z));
-        const zigZagAngle = dist > 6.0 ? 0.56 : 0.42;
-        const approachYaw = normalizeAngle(directYaw + rangedZigZagDir * zigZagAngle);
-        const zigSafe = isDirectionSafeStep(bot, pos, approachYaw, 1.05, true);
-        if (zigSafe.safe) {
+        const forwardSafe = isDirectionSafeStep(bot, pos, directYaw, 1.0, false);
+        if (forwardSafe.safe) {
           clearChasePath();
-          applyNonStopMovement(pos, approachYaw, zigSafe.kind, true, true);
+          const sideYaw = normalizeAngle(directYaw + (rangedZigZagDir < 0 ? Math.PI / 2 : -Math.PI / 2));
+          const sideSafe = isDirectionSafeStep(bot, pos, sideYaw, 0.9, false).safe;
+          bot.setControlState('sneak', false);
+          bot.setControlState('back', false);
+          bot.setControlState('forward', true);
+          bot.setControlState('sprint', !shieldActive && forwardSafe.kind === 'flat');
+          bot.setControlState('left', sideSafe && rangedZigZagDir < 0);
+          bot.setControlState('right', sideSafe && rangedZigZagDir > 0);
+          if (forwardSafe.kind === 'step_up' && bot.entity.onGround) {
+            triggerShortJump(230);
+          }
         } else {
-          steerTowardPointSmart(target.position, true, true);
+          // Bị cây/đá chắn trước mặt -> Micro-A* 3D luồn lách vòng qua cây cực nhanh!
+          steerTowardPointSmart(target.position, true, false);
         }
       } else {
-        const shouldSprintApproach = dist > 3.8 && !isPackFight;
+        const shouldSprintApproach = dist > 3.2 && !isPackFight;
         steerTowardPointSmart(target.position, shouldSprintApproach, los);
       }
     } else if (isRangedTarget) {
-      // ĐÃ ÁP SÁT QUÁI TẦM XA (<= 3.05 block): Quấn vòng tròn gắt quanh xạ thủ để làm loạn góc bắn của nó!
+      // ĐÃ ÁP SÁT XẠ THỦ (<= 3.05 block): Quấn vòng tròn gắt quanh xạ thủ + W-tap + nhảy chí mạng khi an toàn!
       clearChasePath();
       const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
       const rightYaw = normalizeAngle(bot.entity.yaw - Math.PI / 2);
-      const leftSafe = isDirectionSafeStep(bot, pos, leftYaw, 0.9, true).safe;
-      const rightSafe = isDirectionSafeStep(bot, pos, rightYaw, 0.9, true).safe;
+      const leftSafe = isDirectionSafeStep(bot, pos, leftYaw, 0.9, false).safe;
+      const rightSafe = isDirectionSafeStep(bot, pos, rightYaw, 0.9, false).safe;
       const goLeft = leftSafe && (!rightSafe || rangedZigZagDir < 0);
       bot.setControlState('back', dist < minSafeDist);
-      bot.setControlState('forward', dist > 2.25);
-      bot.setControlState('sprint', now < wTapUntil && dist > 2.1);
+      bot.setControlState('forward', dist > 2.15);
+      bot.setControlState('sprint', now < wTapUntil && dist > 1.9);
       bot.setControlState('left', goLeft && leftSafe);
       bot.setControlState('right', !goLeft && rightSafe);
+    } else if (isCreeperTarget) {
+      // ĐÃ VÀO TẦM CHÉM CREEPER (<= 3.05 block): Đứng mép tầm với, chuẩn bị tung đòn W-tap hất văng!
+      clearChasePath();
+      bot.setControlState('back', dist < 2.5);
+      bot.setControlState('forward', dist > 2.8);
+      bot.setControlState('sprint', true);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
     } else if (isPackFight) {
-      // Bị 2 quái cận chiến vây: thả diều lùi ra khỏi trọng tâm CẢ ĐÀN để dồn thành 1 hàng và đẩy lùi từng con
+      // Bị 2-3 quái cận chiến vây: vừa đánh con gần nhất vừa lùi/lách vòng cung gom đàn thành 1 hàng
       const awayPackYaw = computeMultiThreatAwayYaw(pos, nearbyMeleePack);
       clearChasePath();
       if (dist < 2.95) {
@@ -1728,49 +1843,48 @@ function createSurvivalController(bot, deps) {
         bot.setControlState('sprint', false);
         bot.setControlState('back', false);
         const sideYaw = normalizeAngle(bot.entity.yaw + (antiArrowStrafeDir < 0 ? Math.PI / 2 : -Math.PI / 2));
-        if (isDirectionSafeStep(bot, pos, sideYaw, 0.9, true).safe) {
+        if (isDirectionSafeStep(bot, pos, sideYaw, 0.9, false).safe) {
           bot.setControlState('left', antiArrowStrafeDir < 0);
           bot.setControlState('right', antiArrowStrafeDir > 0);
         }
       }
     } else if (dist < minSafeDist || now < postHitBackUntil) {
-      // Quái cận chiến áp sát dưới 2.52 block hoặc vừa tung đòn -> LÙI + LÁCH NGANG NGAY (ưu tiên né đường bắn nếu có xạ thủ!)
       clearChasePath();
       const awayYaw = Math.atan2(-(pos.x - target.position.x), -(pos.z - target.position.z));
       performSafeBackpedalOrStrafe(pos, awayYaw, antiArrowStrafeDir);
     } else {
-      // Vùng combo vàng: bám chân trên mặt đất (KHÔNG nhảy đánh!) + W-tap đẩy lùi + đi ngang né tên nếu có xạ thủ
+      // Vùng combo vàng 2.5–2.98 block: W-tap đẩy lùi + strafe mượt
       clearChasePath();
       const wTapping = now < wTapUntil;
       bot.setControlState('back', false);
-      bot.setControlState('forward', wTapping && dist > 2.58);
-      bot.setControlState('sprint', wTapping && dist > 2.62 && !shieldActive);
+      bot.setControlState('forward', wTapping && dist > 2.52);
+      bot.setControlState('sprint', wTapping && dist > 2.56 && !shieldActive);
 
       let finalStrafe = antiArrowStrafeDir;
       if (finalStrafe === -1) {
         const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
-        if (!isDirectionSafeStep(bot, pos, leftYaw, 0.95, true).safe) finalStrafe = 0;
+        if (!isDirectionSafeStep(bot, pos, leftYaw, 0.95, false).safe) finalStrafe = 0;
       } else if (finalStrafe === 1) {
         const rightYaw = normalizeAngle(bot.entity.yaw - Math.PI / 2);
-        if (!isDirectionSafeStep(bot, pos, rightYaw, 0.95, true).safe) finalStrafe = 0;
+        if (!isDirectionSafeStep(bot, pos, rightYaw, 0.95, false).safe) finalStrafe = 0;
       }
       bot.setControlState('left', finalStrafe === -1);
       bot.setControlState('right', finalStrafe === 1);
     }
 
-    // 8. Tung đòn chuẩn xác tuyệt đối (hợp lệ 100%: xoay mặt đúng mục tiêu & trong tầm <= 2.96 block AABB)
+    // 8. Tung đòn chuẩn xác tuyệt đối (xoay mặt hợp lệ & đủ hồi chiêu 100%)
     const yawErr = Math.abs(normalizeAngle(aimYaw - bot.entity.yaw));
     const pitchErr = Math.abs(aimPitch - bot.entity.pitch);
     const cooldownReady = now - lastAttackAt >= nextAttackCooldownMs && now >= targetFirstSwingAt;
 
-    if (los && aim.surfaceDist3D <= maxLegalSurfaceReach && yawErr < 0.36 && pitchErr < 0.48 && cooldownReady) {
+    if (los && aim.surfaceDist3D <= maxLegalSurfaceReach && yawErr < 0.58 && pitchErr < 0.62 && cooldownReady) {
       releaseShield();
       lastAttackAt = now;
       nextAttackCooldownMs = computeNextCooldownMs();
 
       // W-tap sprint-reset đúng tick tung đòn để tối đa lực đẩy lùi hợp lệ
-      if (!isPackFight && dist >= (isRangedTarget ? 1.8 : 2.35)) {
-        wTapUntil = now + 95;
+      if (!isPackFight && dist >= (isRangedTarget ? 1.6 : 2.1)) {
+        wTapUntil = now + 100;
         try {
           bot.setControlState('back', false);
           bot.setControlState('forward', true);
@@ -1786,9 +1900,12 @@ function createSurvivalController(bot, deps) {
         // ignore
       }
 
-      // Với quái cận chiến: lùi nhẹ sau đòn để né tầm cắn; với quái tầm xa: tiếp tục áp sát vòng tròn không thả khoảng trống cho nó bắn!
-      if (!isRangedTarget && dist < 2.85) {
-        postHitBackUntil = now + randomInt(190, 270);
+      if (isCreeperTarget) {
+        // Vừa tung đòn hất văng Creeper -> lập tức lùi giãn cách ~850ms để ngòi nổ tắt hẳn!
+        creeperRetreatUntil = now + 850;
+        creeperCloseSince.delete(target.id);
+      } else if (!isRangedTarget && dist < 2.85) {
+        postHitBackUntil = now + randomInt(160, 230);
       }
     }
 
@@ -1812,28 +1929,37 @@ function createSurvivalController(bot, deps) {
       return true;
     }
 
-    // Ưu tiên 1: Tự ăn khi đói (nếu quái cận chiến đang đứng sát < 3.8 block thì chạy bứt ra tối đa 1.1s rồi vừa đi vừa ăn ngay!)
-    if (findEdibleFood() && now >= nextEatRetryAt) {
-      const threat = findClosestImmediateThreat(3.8, 0);
-      if (threat && threat.entity?.position) {
-        if (eatKiteStartedAt === 0) eatKiteStartedAt = now;
-        if (now - eatKiteStartedAt < 1100) {
-          const awayYaw = Math.atan2(
-            -(pos.x - threat.entity.position.x),
-            -(pos.z - threat.entity.position.z)
-          );
-          steerTowardYaw3D(awayYaw, true, true);
-          return true;
+    // Ưu tiên 1: Tự ăn thông minh — nếu đang có quái gần mà máu còn khỏe (> 13) & thanh đói > 9 thì ĐÁNH XONG MỚI ĂN!
+    const edibleNow = findEdibleFood();
+    if (edibleNow && now >= nextEatRetryAt) {
+      const hpNow = typeof bot.health === 'number' ? bot.health : 20;
+      const foodNow = typeof bot.food === 'number' ? bot.food : 20;
+      const nearbyFight = findClosestImmediateThreat(8.5, 14.5);
+      const urgentEat = hpNow <= 13 || foodNow <= 9 || !nearbyFight;
+
+      if (urgentEat) {
+        const threat = findClosestImmediateThreat(3.8, 0);
+        if (threat && threat.entity?.position) {
+          if (eatKiteStartedAt === 0) eatKiteStartedAt = now;
+          if (now - eatKiteStartedAt < 900) {
+            const awayYaw = Math.atan2(
+              -(pos.x - threat.entity.position.x),
+              -(pos.z - threat.entity.position.z)
+            );
+            steerTowardYaw3D(awayYaw, true, true, false);
+            return true;
+          }
         }
+        void tryAutoEat();
+        moveWhileEatingTick(pos);
+        return true;
       }
-      void tryAutoEat();
-      moveWhileEatingTick(pos);
-      return true;
+      eatKiteStartedAt = 0;
     } else {
       eatKiteStartedAt = 0;
     }
 
-    // Ưu tiên 2: Né Creeper, rút lui zig-zag khi bị vây/bắn chéo, phản công quái tầm xa & tự vệ/săn quái cận chiến
+    // Ưu tiên 2: Phản công PvP (xạ thủ, Creeper hit-and-run, cận chiến W-tap) & né vùng độc/quái siêu nguy hiểm
     if (handleZombieCombatTick(Boolean(options.emergencyOnly), Boolean(options.selfDefenseOnly))) {
       return true;
     }
@@ -1849,6 +1975,10 @@ function createSurvivalController(bot, deps) {
     targetAcquiredAt = 0;
     targetBestDist = Infinity;
     retreatUntil = 0;
+    retreatProgressAt = 0;
+    corneredFightUntil = 0;
+    creeperRetreatUntil = 0;
+    creeperCloseSince.clear();
     wTapUntil = 0;
     postHitBackUntil = 0;
     lastKnownHealth = typeof bot.health === 'number' ? bot.health : 20;
@@ -1866,6 +1996,10 @@ function createSurvivalController(bot, deps) {
     eatKiteStartedAt = 0;
     activeMobId = null;
     retreatUntil = 0;
+    retreatProgressAt = 0;
+    corneredFightUntil = 0;
+    creeperRetreatUntil = 0;
+    creeperCloseSince.clear();
     wTapUntil = 0;
     postHitBackUntil = 0;
     clearChasePath();
@@ -1874,7 +2008,7 @@ function createSurvivalController(bot, deps) {
   function hasNearbyThreat() {
     if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
     const now = Date.now();
-    if (isEating || activeMobId !== null || now < retreatUntil || now - lastDamagedAt <= 6500) {
+    if (isEating || activeMobId !== null || now < retreatUntil || now < creeperRetreatUntil || now - lastDamagedAt <= 6500) {
       return true;
     }
     return Boolean(findClosestImmediateThreat(9.5, 16.5));

@@ -1289,10 +1289,10 @@ function attachSmartBehaviors(bot) {
 
     const inspecting = goalEngine.getActiveGoal()?.state === 'inspecting';
     const combatUrgent = Boolean(survivalController && survivalController.isCombatUrgent());
-    const maxYawVel = combatUrgent ? 0.85 : inspecting ? 0.14 : 0.28;
-    const maxPitchVel = combatUrgent ? 0.45 : inspecting ? 0.09 : 0.16;
-    const stiffness = combatUrgent ? 0.62 : inspecting ? 0.16 : 0.25;
-    const damping = combatUrgent ? 0.25 : inspecting ? 0.56 : 0.5;
+    const maxYawVel = combatUrgent ? 1.28 : inspecting ? 0.14 : 0.28;
+    const maxPitchVel = combatUrgent ? 0.68 : inspecting ? 0.09 : 0.16;
+    const stiffness = combatUrgent ? 0.78 : inspecting ? 0.16 : 0.25;
+    const damping = combatUrgent ? 0.16 : inspecting ? 0.56 : 0.5;
 
     const desiredYawVel = Math.max(-maxYawVel, Math.min(maxYawVel, dyaw * stiffness));
     const desiredPitchVel = Math.max(-maxPitchVel, Math.min(maxPitchVel, dpitch * stiffness));
@@ -1325,8 +1325,7 @@ function attachSmartBehaviors(bot) {
     if (!survivalController.hasNearbyThreat()) return;
 
     humanizer.enforcePhysicsSanity();
-    const chestBusy = CONFIG.enableSpawnChest && spawnChestRefiller.isBusy();
-    const emergencyOnly = commandEngine.isBusy() || chestBusy;
+    const emergencyOnly = commandEngine.isBusy();
     const selfDefenseOnly = CONFIG.enableSpawnChest && spawnChestRefiller.hasStableSpawnFood();
     if (survivalController.tick({ emergencyOnly, selfDefenseOnly })) {
       clearActivePath();
@@ -1540,10 +1539,9 @@ function attachSmartBehaviors(bot) {
       caveEscapeYaw = null;
     }
 
-    // 1.5. Bộ điều phối sinh tồn: tự ăn khi đói, né Creeper, săn Zombie (hoặc chỉ tự vệ nếu đã có thịt từ rương spawn)
-    const chestBusy = CONFIG.enableSpawnChest && spawnChestRefiller.isBusy();
+    // 1.5. Bộ điều phối sinh tồn: tự ăn khi đói, PvP phản công quái (luôn ưu tiên cao hơn đi mở rương spawn!)
     const stableSpawnFood = CONFIG.enableSpawnChest && spawnChestRefiller.hasStableSpawnFood();
-    if (survivalController.tick({ emergencyOnly: chestBusy, selfDefenseOnly: stableSpawnFood })) {
+    if (survivalController.tick({ emergencyOnly: false, selfDefenseOnly: stableSpawnFood })) {
       clearActivePath();
       goalEngine.clearGoal();
       return;
