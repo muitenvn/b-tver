@@ -2,11 +2,14 @@
 
 // =============================================================================
 // Bộ điều khiển chiến đấu PvE & sinh tồn nâng cao (KHÔNG tìm tài nguyên/chế tạo)
-// - Chỉ săn Zombie trên mặt đất trong hộp 3D 20 x 4 (độ cao) x 20 quanh bot
-// - KHÔNG nhảy lên đánh khi Zombie đang ở gần (giữ chân bám đất để đẩy lùi & né đòn chắc tay)
-// - Vừa ăn vừa di chuyển liên tục (kite-eat): tuyệt đối không đứng yên cho quái đấm khi đang ăn
-// - Chạy & đổi hướng không khựng: tự lùi/lách ngang ngay trong lúc xoay góc, giữ đà khi tính lại đường
-// - Canh đúng hồi chiêu từng loại vũ khí MC 1.9+, kiểm tra tầm nhìn 3D không đánh xuyên tường
+// - Phản công & né đòn quái tầm xa (Skeleton, Stray, Pillager, Witch, Blaze...):
+//   nhận biết tức thì khi bị bắn/mất máu, chạy zig-zag né tên, áp sát khóa vòng tròn
+// - Xử lý đa mục tiêu không bị đánh lén ("đánh con này bị con khác đánh"):
+//   + Bị 2+ xạ thủ bắn chéo hoặc 3+ quái vây -> rút giãn cách zig-zag tách lẻ, chỉ hất văng con áp sát
+//   + Vừa có quái tầm xa vừa có quái cận chiến -> hạ/đẩy lùi quái cận chiến TRƯỚC trong khi đi ngang né tên
+//   + Đang đánh 1 con mà con khác áp sát <= 3.0 block -> lập tức xoay đẩy lùi con gần nhất
+// - Chỉ chủ động săn Zombie trên mặt đất (hộp 20x4x20); tự vệ toàn diện 360° với mọi quái thù địch
+// - KHÔNG nhảy lên đánh khi quái cận chiến ở gần; VỪA ĂN VỪA DI CHUYỂN zig-zag né tên
 // =============================================================================
 
 const ZOMBIE_TARGETS = new Set([
@@ -16,18 +19,45 @@ const ZOMBIE_TARGETS = new Set([
   'zombie_villager',
 ]);
 
-const IMMEDIATE_DANGER_MOBS = new Set([
+const RANGED_HOSTILES = new Set([
+  'skeleton',
+  'stray',
+  'bogged',
+  'pillager',
+  'witch',
+  'blaze',
+  'breeze',
+]);
+
+const MELEE_HOSTILES = new Set([
   'zombie',
   'husk',
   'drowned',
   'zombie_villager',
-  'skeleton',
-  'stray',
   'spider',
   'cave_spider',
-  'pillager',
   'vindicator',
-  'witch',
+  'slime',
+  'magma_cube',
+  'phantom',
+  'silverfish',
+  'hoglin',
+  'piglin_brute',
+]);
+
+const IMMEDIATE_DANGER_MOBS = new Set([
+  ...RANGED_HOSTILES,
+  ...MELEE_HOSTILES,
+]);
+
+const INCOMING_PROJECTILES = new Set([
+  'arrow',
+  'spectral_arrow',
+  'trident',
+  'potion',
+  'small_fireball',
+  'wind_charge',
+  'llama_spit',
 ]);
 
 const GOOD_FOOD_NAMES = new Set([
@@ -132,6 +162,32 @@ function computeOptimalHitboxAim(pos, target, isBaby) {
   };
 }
 
+/**
+ * Tính hướng chạy giãn cách tổng hợp tránh TẤT CẢ mối đe dọa xung quanh (trọng số lũy thừa theo khoảng cách)
+ * để không bao giờ chạy né con này mà đâm thẳng vào mặt con khác.
+ */
+function computeMultiThreatAwayYaw(pos, threats) {
+  let repX = 0;
+  let repZ = 0;
+  for (let i = 0; i < threats.length; i++) {
+    const t = threats[i];
+    const tp = t.entity?.position || t.position;
+    if (!tp) continue;
+    const dx = pos.x - tp.x;
+    const dz = pos.z - tp.z;
+    const dist = Math.max(0.8, Math.hypot(dx, dz));
+    const isCreeper = (t.entity?.name || t.name) === 'creeper';
+    const baseWeight = isCreeper ? 2.4 : t.isRanged ? 1.15 : 1.45;
+    const w = baseWeight / Math.pow(dist, 1.45);
+    repX += (dx / dist) * w;
+    repZ += (dz / dist) * w;
+  }
+  if (Math.hypot(repX, repZ) < 1e-4) {
+    return 0;
+  }
+  return Math.atan2(-repX, -repZ);
+}
+
 function createSurvivalController(bot, deps) {
   const {
     config,
@@ -164,15 +220,34 @@ function createSurvivalController(bot, deps) {
   let targetBestDist = Infinity;
   let lastStageLogged = '';
 
-  // Trạng thái chiến thuật: lùi hồi máu, W-tap đẩy lùi, khiên tay phụ
+  // Trạng thái chiến thuật: lùi hồi máu, W-tap đẩy lùi, khiên tay phụ, né tên zig-zag & cảm biến bị bắn
   let retreatUntil = 0;
   let wTapUntil = 0;
   let postHitBackUntil = 0;
   let shieldBlockingUntil = 0;
   let shieldCooldownUntil = 0;
   let shieldActive = false;
+  let lastKnownHealth = typeof bot.health === 'number' ? bot.health : 20;
+  let lastDamagedAt = 0;
+  let rangedZigZagDir = Math.random() < 0.5 ? -1 : 1;
+  let rangedZigZagUntil = 0;
+  let lastProjectileFlipAt = 0;
 
-  // Bỏ qua tạm thời Zombie bị tường/hàng rào chặn không tới được trong 14 giây
+  if (bot && typeof bot.on === 'function') {
+    bot.on('health', () => {
+      if (!isAlive() || isShuttingDown()) return;
+      const h = typeof bot.health === 'number' ? bot.health : lastKnownHealth;
+      if (h < lastKnownHealth - 0.1) {
+        lastDamagedAt = Date.now();
+        // Đảo chiều né ngay khi trúng tên/đòn để cắt hướng ngắm của quái tầm xa
+        rangedZigZagDir = -rangedZigZagDir;
+        rangedZigZagUntil = lastDamagedAt + randomInt(420, 740);
+      }
+      lastKnownHealth = h;
+    });
+  }
+
+  // Bỏ qua tạm thời quái bị tường/hàng rào/vách đá chặn không tới được trong 14 giây
   const unreachableTargets = new Map();
 
   // Bộ nhớ đường đi Micro-A* 3D giữ đà mượt (không xóa đường gây khựng)
@@ -597,39 +672,85 @@ function createSurvivalController(bot, deps) {
     return null;
   }
 
-  function findClosestImmediateThreat(maxDist = 8.5) {
-    if (!bot.entity || !bot.entity.position) return null;
-    const pos = bot.entity.position;
-    let closest = null;
+  function findIncomingProjectile(pos, maxDist = 11.5) {
+    if (!bot.entities) return null;
+    let best = null;
     let bestDist = maxDist;
     for (const id of Object.keys(bot.entities)) {
       const e = bot.entities[id];
+      if (!e || !e.position || !e.name) continue;
+      if (!INCOMING_PROJECTILES.has(e.name)) continue;
+      const dx = pos.x - e.position.x;
+      const dy = pos.y + 1.0 - e.position.y;
+      const dz = pos.z - e.position.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > bestDist || dist < 0.4) continue;
+      const vx = e.velocity?.x || 0;
+      const vy = e.velocity?.y || 0;
+      const vz = e.velocity?.z || 0;
+      const speed = Math.hypot(vx, vy, vz);
+      if (speed < 0.12) continue;
+      // Chỉ tính tên/lọ thuốc/cầu lửa đang bay HƯỚNG VỀ PHÍA BOT
+      const approachDot = (vx * dx + vy * dy + vz * dz) / (speed * dist);
+      if (approachDot > 0.45) {
+        bestDist = dist;
+        best = { entity: e, dist };
+      }
+    }
+    return best;
+  }
+
+  function findClosestImmediateThreat(maxMeleeDist = 8.5, maxRangedDist = 15.5) {
+    if (!bot.entity || !bot.entity.position) return null;
+    const pos = bot.entity.position;
+    let closest = null;
+    let bestEffectiveDist = Infinity;
+    for (const id of Object.keys(bot.entities)) {
+      const e = bot.entities[id];
       if (!e || e === bot.entity || !e.position || !e.name) continue;
-      if (!IMMEDIATE_DANGER_MOBS.has(e.name) && e.name !== 'creeper') continue;
+      const isCreeper = e.name === 'creeper';
+      const isRanged = RANGED_HOSTILES.has(e.name);
+      const isMelee = MELEE_HOSTILES.has(e.name);
+      if (!isCreeper && !isRanged && !isMelee) continue;
+
       const d = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
       const dy = Math.abs(e.position.y - pos.y);
-      if (d <= bestDist && dy <= 3.5) {
-        bestDist = d;
-        closest = { entity: e, dist: d };
+      const limit = isRanged ? maxRangedDist : maxMeleeDist;
+      const maxDy = isRanged ? 6.5 : 3.5;
+      if (d > limit || dy > maxDy) continue;
+      if (isRanged && d > 10.5 && !hasLineOfSightToEntity(pos, e)) continue;
+
+      const effDist = isRanged ? d * 1.15 : d;
+      if (effDist < bestEffectiveDist) {
+        bestEffectiveDist = effDist;
+        closest = { entity: e, dist: d, isRanged, isCreeper };
       }
     }
     return closest;
   }
 
   /**
-   * Chạy mỗi nhịp 160ms TRONG KHI ĐANG ĂN (bot.consume()):
-   * Luôn giữ chân di chuyển tránh xa quái gần nhất (không chạy nhanh vì MC không cho sprint khi ăn),
-   * đảm bảo Zombie không thể chạy lại đấm bot trong lúc đang nhai thức ăn.
+   * Chạy mỗi nhịp TRONG KHI ĐANG ĂN (bot.consume()):
+   * - Nếu có quái tầm xa hoặc tên đang bay tới -> di chuyển chéo zig-zag né tên trong lúc ăn!
+   * - Nếu có nhiều quái -> chạy tránh trọng tâm toàn bộ đàn quái, tuyệt đối không đứng yên chịu đấm.
    */
   function moveWhileEatingTick(pos) {
+    const now = Date.now();
     bot.setControlState('sprint', false);
-    const threat = findClosestImmediateThreat(11.5);
-    if (threat && threat.entity?.position) {
-      const awayYaw = Math.atan2(
-        -(pos.x - threat.entity.position.x),
-        -(pos.z - threat.entity.position.z)
-      );
-      steerTowardYaw3D(awayYaw, false, true);
+    if (now > rangedZigZagUntil) {
+      rangedZigZagDir = -rangedZigZagDir;
+      rangedZigZagUntil = now + randomInt(450, 780);
+    }
+
+    const threats = collectCombatThreats(now, true);
+    const allNear = [...threats.creepers, ...threats.meleeClose, ...threats.rangedActive];
+    if (allNear.length > 0) {
+      let escapeYaw = computeMultiThreatAwayYaw(pos, allNear);
+      if (threats.rangedActive.length > 0 || threats.incomingProjectile) {
+        // Bẻ góc chéo ±55° khỏi đường đạn để không ăn tên sau lưng khi đang nhai thức ăn
+        escapeYaw = normalizeAngle(escapeYaw + rangedZigZagDir * 0.96);
+      }
+      steerTowardYaw3D(escapeYaw, false, true);
       return;
     }
 
@@ -696,95 +817,162 @@ function createSurvivalController(bot, deps) {
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Quét mối nguy & chỉ săn Zombie trên mặt đất trong hộp 20 x 4 x 20
+  // 3. Quét toàn diện 360° mối nguy: Creeper, quái tầm xa, quái cận chiến & săn Zombie
   // ---------------------------------------------------------------------------
-  function findNearbyCreeper(maxDist = 6.5) {
-    if (!bot.entity || !bot.entity.position) return null;
-    try {
-      return bot.nearestEntity((e) => {
-        if (!e || !e.position || e.name !== 'creeper') return false;
-        return e.position.distanceTo(bot.entity.position) <= maxDist;
-      });
-    } catch {
-      return null;
-    }
-  }
-
-  function findNearbySkeleton(maxDist = 10) {
-    if (!bot.entity || !bot.entity.position) return null;
-    try {
-      return bot.nearestEntity((e) => {
-        if (!e || !e.position) return false;
-        if (e.name !== 'skeleton' && e.name !== 'stray' && e.name !== 'pillager') return false;
-        return e.position.distanceTo(bot.entity.position) <= maxDist;
-      });
-    } catch {
-      return null;
-    }
-  }
-
-  function collectSurfaceZombiesInBox(now, maxDistLimit = null) {
-    if (!config.enableMobCombat || !bot.entity || !bot.entity.position) return [];
+  function collectCombatThreats(now, selfDefenseOnly = false) {
+    const empty = {
+      creepers: [],
+      meleeClose: [],
+      rangedActive: [],
+      huntZombies: [],
+      allActiveThreats: [],
+      incomingProjectile: null,
+      recentlyDamaged: false,
+    };
+    if (!bot.entity || !bot.entity.position || !bot.entities) return empty;
 
     for (const [id, expiresAt] of unreachableTargets.entries()) {
       if (now >= expiresAt) unreachableTargets.delete(id);
     }
 
     const pos = bot.entity.position;
-    const list = [];
+    const recentlyDamaged = now - lastDamagedAt <= 6500;
+    const incomingProjectile = findIncomingProjectile(pos, 11.5);
+    const creepers = [];
+    const meleeClose = [];
+    const rangedActive = [];
+    const huntZombies = [];
+    const activeIds = new Set();
+    const allActiveThreats = [];
 
     for (const id of Object.keys(bot.entities)) {
       const e = bot.entities[id];
       if (!e || e === bot.entity || !e.position || !e.name) continue;
-      if (!ZOMBIE_TARGETS.has(e.name)) continue;
-      if (unreachableTargets.has(e.id)) continue;
 
-      const dx = Math.abs(e.position.x - pos.x);
-      const dz = Math.abs(e.position.z - pos.z);
-      const dy = Math.abs(e.position.y - pos.y);
+      const dxAbs = Math.abs(e.position.x - pos.x);
+      const dzAbs = Math.abs(e.position.z - pos.z);
+      const dyAbs = Math.abs(e.position.y - pos.y);
+      const dist = Math.hypot(dxAbs, dzAbs);
 
-      // Ràng buộc cứng hộp 20 x 4 (độ cao) x 20 quanh bot
-      if (dx > HUNT_HALF_XZ || dz > HUNT_HALF_XZ || dy > HUNT_HALF_Y) continue;
-
-      // Ràng buộc cứng: Zombie phải ở trên mặt đất (thoáng trời, không chui hang đuổi theo)
-      if (!isOpenToSky(bot, e.position.x, Math.floor(e.position.y + 0.15), e.position.z, 20)) {
+      if (e.name === 'creeper') {
+        if (dist <= 7.2 && dyAbs <= 4.5) {
+          creepers.push({ entity: e, dist, dy: dyAbs, isRanged: false, isCreeper: true });
+        }
         continue;
       }
 
-      const dist = Math.hypot(dx, dz);
-      if (typeof maxDistLimit === 'number' && dist > maxDistLimit) continue;
-      const isBaby = Boolean(e.isBaby || (typeof e.height === 'number' && e.height < 1.2));
-      const los = dist <= 6.0 ? hasLineOfSightToEntity(pos, e) : true;
+      if (RANGED_HOSTILES.has(e.name)) {
+        const maxRanged = recentlyDamaged || incomingProjectile ? 18.0 : 14.5;
+        if (dist > maxRanged || dyAbs > 6.5) continue;
+        const los = hasLineOfSightToEntity(pos, e);
+        // Nếu quái tầm xa đang nhìn thấy bot (có thể bắn!) hoặc ở gần <= 9.5 block -> ĐƯA VÀO DANH SÁCH NGUY HIỂM
+        if (!los && dist > 9.5 && !recentlyDamaged) continue;
+        const entry = {
+          entity: e,
+          dist,
+          dy: dyAbs,
+          isBaby: false,
+          isRanged: true,
+          los,
+          unreachable: unreachableTargets.has(e.id),
+          score: 52 - dist * 2.2 + (los ? 10 : -15) + (e.name === 'witch' ? 6 : 0),
+        };
+        rangedActive.push(entry);
+        activeIds.add(e.id);
+        allActiveThreats.push(entry);
+        continue;
+      }
 
-      // Ưu tiên cực cao cho Zombie đang áp sát nhất (kể cả từ sau lưng 360° kiểu F5) để hất văng kịp lúc!
-      let score = 42 - dist * 3.1;
-      if (dist <= 3.4) score += 14;
-      if (activeMobId !== null && e.id === activeMobId && dist <= 4.2) score += 4;
-      if (isBaby && dist < 6.5) score += 8;
-      if (!los) score -= 14;
+      if (MELEE_HOSTILES.has(e.name)) {
+        const isBaby = Boolean(e.isBaby || (typeof e.height === 'number' && e.height < 1.2));
+        // Tự vệ với MỌI quái cận chiến trong bán kính 6.5 block (kể cả dưới mái cây/mỏm đá!)
+        if (dist <= 6.5 && dyAbs <= 3.5) {
+          const los = dist <= 6.0 ? hasLineOfSightToEntity(pos, e) : true;
+          const entry = {
+            entity: e,
+            dist,
+            dy: dyAbs,
+            isBaby,
+            isRanged: false,
+            los,
+            unreachable: unreachableTargets.has(e.id),
+            score:
+              56 -
+              dist * 4.2 +
+              (dist <= 3.3 ? 18 : 0) +
+              (isBaby ? 9 : 0) +
+              (e.name === 'vindicator' ? 10 : 0) +
+              (los ? 4 : -18),
+          };
+          meleeClose.push(entry);
+          activeIds.add(e.id);
+          allActiveThreats.push(entry);
+        }
 
-      list.push({ entity: e, dist, isBaby, los, score });
+        // Chủ động săn Zombie trên mặt đất trong hộp 20x4x20 (chỉ khi không ở chế độ tự vệ thuần)
+        if (
+          !selfDefenseOnly &&
+          config.enableMobCombat &&
+          ZOMBIE_TARGETS.has(e.name) &&
+          !unreachableTargets.has(e.id) &&
+          dxAbs <= HUNT_HALF_XZ &&
+          dzAbs <= HUNT_HALF_XZ &&
+          dyAbs <= HUNT_HALF_Y &&
+          isOpenToSky(bot, e.position.x, Math.floor(e.position.y + 0.15), e.position.z, 20)
+        ) {
+          const los = dist <= 6.0 ? hasLineOfSightToEntity(pos, e) : true;
+          huntZombies.push({
+            entity: e,
+            dist,
+            dy: dyAbs,
+            isBaby,
+            isRanged: false,
+            los,
+            unreachable: false,
+            score:
+              42 -
+              dist * 3.1 +
+              (dist <= 3.4 ? 14 : 0) +
+              (activeMobId !== null && e.id === activeMobId && dist <= 4.2 ? 4 : 0) +
+              (isBaby && dist < 6.5 ? 8 : 0) +
+              (los ? 0 : -14),
+          });
+        }
+      }
     }
 
-    list.sort((a, b) => b.score - a.score);
-    return list;
+    creepers.sort((a, b) => a.dist - b.dist);
+    meleeClose.sort((a, b) => b.score - a.score);
+    rangedActive.sort((a, b) => b.score - a.score);
+    huntZombies.sort((a, b) => b.score - a.score);
+
+    return {
+      creepers,
+      meleeClose,
+      rangedActive,
+      huntZombies,
+      allActiveThreats,
+      incomingProjectile,
+      recentlyDamaged,
+    };
   }
 
   /**
    * Lùi / lách ngang an toàn (không lùi xuống vực/lava/cửa hang và KHÔNG đứng yên).
+   * Hỗ trợ ép ưu tiên hướng lách ngang vuông góc với đường bắn của quái tầm xa!
    */
-  function performSafeBackpedalOrStrafe(pos, awayYaw) {
+  function performSafeBackpedalOrStrafe(pos, awayYaw, preferredStrafeDir = null) {
+    const strafePref = preferredStrafeDir !== null ? preferredStrafeDir : combatStrafeDir;
     const backYaw = normalizeAngle(bot.entity.yaw + Math.PI);
     const backSafe = isDirectionSafeStep(bot, pos, backYaw, 0.92, true).safe;
     if (backSafe) {
       bot.setControlState('forward', false);
       bot.setControlState('sprint', false);
       bot.setControlState('back', true);
-      // Kết hợp lách ngang nhẹ khi lùi giúp tránh đòn và đổi góc mượt
-      const sideYaw = normalizeAngle(bot.entity.yaw + (combatStrafeDir < 0 ? Math.PI / 2 : -Math.PI / 2));
+      const sideYaw = normalizeAngle(bot.entity.yaw + (strafePref < 0 ? Math.PI / 2 : -Math.PI / 2));
       const sideSafe = isDirectionSafeStep(bot, pos, sideYaw, 0.9, true).safe;
-      bot.setControlState('left', sideSafe && combatStrafeDir < 0);
-      bot.setControlState('right', sideSafe && combatStrafeDir > 0);
+      bot.setControlState('left', sideSafe && strafePref < 0);
+      bot.setControlState('right', sideSafe && strafePref > 0);
       return true;
     }
 
@@ -797,13 +985,43 @@ function createSurvivalController(bot, deps) {
     if (leftSafe || rightSafe) {
       bot.setControlState('forward', false);
       bot.setControlState('sprint', false);
-      const goLeft = leftSafe && (!rightSafe || combatStrafeDir <= 0);
+      const goLeft = leftSafe && (!rightSafe || strafePref <= 0);
       bot.setControlState('left', goLeft);
       bot.setControlState('right', !goLeft);
       return true;
     }
 
     return steerTowardYaw3D(awayYaw, false, false);
+  }
+
+  /**
+   * Tung 1 đòn đẩy lùi phòng thủ tức thì vào quái cận chiến đang áp sát <= 2.96 block
+   * (dùng khi đang rút lui hoặc tách bầy để không bị quái bám lưng cắn liên tục).
+   */
+  function tryEmergencyPeelHit(pos, meleeCandidate, now) {
+    if (!meleeCandidate || !meleeCandidate.entity?.position) return false;
+    const mob = meleeCandidate.entity;
+    const aim = computeOptimalHitboxAim(pos, mob, meleeCandidate.isBaby);
+    if (aim.surfaceDist3D > 2.96 || !hasLineOfSightToEntity(pos, mob)) return false;
+
+    const cooldownReady = now - lastAttackAt >= nextAttackCooldownMs;
+    if (!cooldownReady) return false;
+
+    setLookTarget(aim.aimYaw, aim.aimPitch);
+    const yawErr = Math.abs(normalizeAngle(aim.aimYaw - bot.entity.yaw));
+    const pitchErr = Math.abs(aim.aimPitch - bot.entity.pitch);
+    if (yawErr < 0.42 && pitchErr < 0.55) {
+      releaseShield();
+      lastAttackAt = now;
+      nextAttackCooldownMs = computeNextCooldownMs();
+      try {
+        bot.attack(mob);
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+    return false;
   }
 
   function handleZombieCombatTick(emergencyOnly = false, selfDefenseOnly = false) {
@@ -816,50 +1034,166 @@ function createSurvivalController(bot, deps) {
       releaseShield();
     }
 
-    // 1. Luôn chạy tránh Creeper liên tục không khựng (bán kính 6.5 block)
-    const creeper = findNearbyCreeper(6.5);
-    if (creeper && creeper.position) {
+    if (now > rangedZigZagUntil) {
+      rangedZigZagDir = -rangedZigZagDir;
+      rangedZigZagUntil = now + randomInt(440, 780);
+    }
+
+    const threats = collectCombatThreats(now, selfDefenseOnly);
+
+    // Nếu phát hiện tên/đạn đang bay tới -> đảo hướng zig-zag tức thì & giơ khiên nếu có
+    if (threats.incomingProjectile && now - lastProjectileFlipAt >= 360) {
+      lastProjectileFlipAt = now;
+      rangedZigZagDir = -rangedZigZagDir;
+      rangedZigZagUntil = now + randomInt(420, 700);
+    }
+
+    // 1. Luôn chạy tránh Creeper liên tục không khựng (tránh đồng thời cả đàn quái xung quanh!)
+    if (threats.creepers.length > 0 && threats.creepers[0].dist <= 6.5) {
       releaseShield();
-      const dx = pos.x - creeper.position.x;
-      const dz = pos.z - creeper.position.z;
       clearChasePath();
-      logStageOnce('FLEE_CREEPER', 'Có Creeper gần — chạy giãn cách liên tục tránh nổ.');
-      steerTowardYaw3D(Math.atan2(-dx, -dz), true, true);
+      const avoidList = [...threats.creepers, ...threats.meleeClose, ...threats.rangedActive];
+      let escapeYaw = computeMultiThreatAwayYaw(pos, avoidList);
+      if (threats.rangedActive.length > 0) {
+        escapeYaw = normalizeAngle(escapeYaw + rangedZigZagDir * 0.55);
+      }
+      logStageOnce('FLEE_CREEPER', 'Có Creeper gần — chạy giãn cách né nổ an toàn.');
+      steerTowardYaw3D(escapeYaw, true, true);
       return true;
     }
 
-    // 2. Rút lui chiến thuật khi máu thấp (<= 7.5 HP) để vừa chạy giãn cách vừa ăn hồi máu
-    const immediateThreat = findClosestImmediateThreat(8.0);
-    if (health <= 7.5 && immediateThreat) {
+    const meleeReachable = threats.meleeClose.filter((m) => !m.unreachable);
+    const rangedReachable = threats.rangedActive.filter((r) => !r.unreachable && r.dy <= 3.2);
+    const rangedDangerous = threats.rangedActive.filter((r) => r.los || r.dist <= 11.5);
+    const totalImmediateCount = threats.meleeClose.length + rangedDangerous.length;
+
+    // 2. Xử lý tình huống QUÁ TẢI / BỊ BẮN CHÉO / MÁU THẤP -> Rút lui chiến thuật zig-zag tách lẻ!
+    // Giải quyết triệt để cảnh "đánh con này bị con khác đánh" khi gặp 2+ xạ thủ hoặc 3+ quái vây cùng lúc!
+    const isCrossfireOrSwarm =
+      rangedDangerous.length >= 2 ||
+      (rangedDangerous.length >= 1 && threats.meleeClose.length >= 2) ||
+      threats.meleeClose.length >= 3 ||
+      (health <= 11.5 && totalImmediateCount >= 2);
+
+    const lowHpUnderFire =
+      (health <= 8.0 && threats.allActiveThreats.length > 0) ||
+      (emergencyOnly && health <= 12.5 && (rangedDangerous.length > 0 || threats.recentlyDamaged));
+
+    // Nếu bị quái tầm xa đứng trên vách đá cao/không thể tiếp cận bắn tỉa -> chủ động rút khuất tầm nhìn!
+    const unreachableSniperOnly =
+      threats.rangedActive.length > 0 &&
+      rangedReachable.length === 0 &&
+      threats.meleeClose.length === 0 &&
+      (threats.rangedActive[0].los || threats.recentlyDamaged);
+
+    if (isCrossfireOrSwarm || lowHpUnderFire || unreachableSniperOnly) {
       if (now >= retreatUntil) {
-        retreatUntil = now + randomInt(3200, 4600);
-        logStageOnce('LOW_HP_RETREAT', `Máu thấp (${Math.round(health)}/20) — chạy giãn cách để vừa đi vừa ăn hồi máu.`);
+        retreatUntil = now + randomInt(2600, 3900);
+        if (unreachableSniperOnly) {
+          logStageOnce(
+            'DODGE_SNIPER',
+            `Quái tầm xa (${threats.rangedActive[0].entity.name}) ở vị trí không tới được — chạy zig-zag cắt tầm bắn.`
+          );
+        } else if (isCrossfireOrSwarm) {
+          logStageOnce(
+            'DISENGAGE_MULTI',
+            `Phát hiện ${totalImmediateCount} quái vây/bắn chéo (${rangedDangerous.length} tầm xa, ${threats.meleeClose.length} cận chiến) — chạy zig-zag tách lẻ tránh bị hội đồng!`
+          );
+        } else {
+          logStageOnce(
+            'LOW_HP_RETREAT',
+            `Máu thấp (${Math.round(health)}/20) — chạy giãn cách zig-zag để vừa đi vừa ăn hồi máu.`
+          );
+        }
       }
     }
 
-    if (now < retreatUntil && immediateThreat) {
-      const te = immediateThreat.entity;
-      const awayYaw = Math.atan2(-(pos.x - te.position.x), -(pos.z - te.position.z));
+    if (now < retreatUntil && threats.allActiveThreats.length > 0) {
       clearChasePath();
-      if (immediateThreat.dist >= 4.2 && findEdibleFood() && now >= nextEatRetryAt) {
+      const closestMelee = threats.meleeClose[0] || null;
+      const closestRanged = threats.rangedActive[0] || null;
+
+      // Nếu đã giãn cách đủ xa quái cận chiến & có đồ ăn -> vừa chạy zig-zag vừa ăn hồi máu ngay!
+      if ((!closestMelee || closestMelee.dist >= 4.2) && findEdibleFood() && now >= nextEatRetryAt) {
         void tryAutoEat();
         moveWhileEatingTick(pos);
         return true;
       }
-      if (te.name === 'skeleton' || te.name === 'stray' || te.name === 'pillager') {
-        if (raiseShieldBriefly(randomInt(480, 760), now)) {
-          setLookTarget(Math.atan2(-(te.position.x - pos.x), -(te.position.z - pos.z)), 0);
+
+      // Khi rút lui mà có tên đang bay tới & có khiên -> giơ khiên đỡ ngắn hướng xạ thủ
+      if (
+        closestRanged &&
+        hasShieldInOffhand() &&
+        (threats.incomingProjectile || closestRanged.dist <= 12) &&
+        (!closestMelee || closestMelee.dist > 3.2)
+      ) {
+        if (raiseShieldBriefly(randomInt(360, 560), now)) {
+          setLookTarget(
+            Math.atan2(-(closestRanged.entity.position.x - pos.x), -(closestRanged.entity.position.z - pos.z)),
+            0
+          );
         }
       }
-      steerTowardYaw3D(awayYaw, true, !shieldActive);
+
+      // Tính hướng rút lui tổng hợp tránh TẤT CẢ quái + bẻ góc zig-zag né tên!
+      let awayAllYaw = computeMultiThreatAwayYaw(pos, [...threats.allActiveThreats, ...threats.creepers]);
+      if (threats.rangedActive.length > 0 || threats.incomingProjectile) {
+        awayAllYaw = normalizeAngle(awayAllYaw + rangedZigZagDir * 0.88);
+      }
+
+      // Vừa rút vừa đẩy lùi nhanh nếu có con cận chiến áp sát lưng <= 2.95 block (không dừng lại đánh nhau!)
+      let peeled = false;
+      if (!emergencyOnly && closestMelee && closestMelee.dist <= 3.05) {
+        peeled = tryEmergencyPeelHit(pos, closestMelee, now);
+      }
+
+      steerTowardYaw3D(awayAllYaw, true, !shieldActive && !peeled);
       return true;
     }
 
+    // Nếu đang ở chế độ emergencyOnly (giao hàng/đào lệnh) mà bị bắn lẻ nhưng máu vẫn khỏe:
+    // chỉ lách ngang né tên nhẹ nếu có tên bay tới, không bỏ dở nhiệm vụ!
     if (emergencyOnly || !config.enableMobCombat) return false;
 
-    // Nếu đã có nguồn thức ăn ổn định từ rương spawn -> chỉ tự vệ khi Zombie tiến sát (<= 5.5 block), không chủ động đi săn
-    const candidates = collectSurfaceZombiesInBox(now, selfDefenseOnly ? 5.5 : null);
-    const primary = candidates[0] || null;
+    // 3. CHỌN MỤC TIÊU THÔNG MINH THEO CHIẾN THUẬT ĐA MỤC TIÊU:
+    //    - Ưu tiên A: Vừa có quái cận chiến gần (<= 5.5) VỪA có quái tầm xa -> HẠ/ĐẨY LÙI CẬN CHIẾN TRƯỚC (kết hợp đi ngang né tên!)
+    //      (Tuyệt đối không lao thẳng vào Skeleton khi Zombie/Spider đang áp sát lưng!)
+    //    - Ưu tiên B: Có quái cận chiến áp sát (<= 6.5) -> tự vệ đẩy lùi con gần nhất ngay
+    //    - Ưu tiên C: Quái tầm xa đứng lẻ (không có cận chiến vây, không có Creeper gần nó) -> PHẢN CÔNG ZIG-ZAG ÁP SÁT!
+    //    - Ưu tiên D: Săn Zombie trên mặt đất (nếu không ở chế độ tự vệ thuần)
+    let primary = null;
+    let combatMode = 'melee'; // 'melee' | 'mixed_peel' | 'ranged_rush'
+    let activeShooterToDodge = null;
+
+    if (meleeReachable.length > 0 && rangedDangerous.length > 0) {
+      primary = meleeReachable[0];
+      combatMode = 'mixed_peel';
+      activeShooterToDodge = rangedDangerous[0];
+    } else if (meleeReachable.length > 0) {
+      primary = meleeReachable[0];
+      combatMode = 'melee';
+    } else if (rangedReachable.length > 0) {
+      const shooter = rangedReachable[0];
+      // Không lao vào xạ thủ nếu có Creeper đứng cản gần xạ thủ!
+      const creeperNearShooter = threats.creepers.some(
+        (c) =>
+          Math.hypot(
+            c.entity.position.x - shooter.entity.position.x,
+            c.entity.position.z - shooter.entity.position.z
+          ) <= 6.2
+      );
+      if (creeperNearShooter) {
+        const awayYaw = computeMultiThreatAwayYaw(pos, [...threats.creepers, shooter]);
+        steerTowardYaw3D(normalizeAngle(awayYaw + rangedZigZagDir * 0.75), true, true);
+        return true;
+      }
+      primary = shooter;
+      combatMode = 'ranged_rush';
+      activeShooterToDodge = shooter;
+    } else if (!selfDefenseOnly && threats.huntZombies.length > 0) {
+      primary = threats.huntZombies[0];
+      combatMode = 'melee';
+    }
 
     if (!primary) {
       releaseShield();
@@ -878,7 +1212,7 @@ function createSurvivalController(bot, deps) {
       if (!selfDefenseOnly && now < postCombatLootUntil) {
         const drop = findNearbySurfaceDrop(6.8);
         if (drop && drop.position) {
-          logStageOnce('LOOT_FLESH', 'Đang nhặt thịt thối rơi trên mặt đất...');
+          logStageOnce('LOOT_FLESH', 'Đang nhặt vật phẩm rơi trên mặt đất...');
           steerTowardPointSmart(drop.position, false, false);
           return true;
         }
@@ -886,44 +1220,66 @@ function createSurvivalController(bot, deps) {
       return false;
     }
 
-    const zombie = primary.entity;
-    const dist = primary.dist;
-    const isBaby = primary.isBaby;
+    // 4. Đổi mục tiêu tức thì (Dynamic Peel) nếu đang đuổi con xa mà có con cận chiến khác áp sát mặt <= 3.1 block!
+    if (meleeReachable.length > 0 && primary.entity.id !== meleeReachable[0].entity.id) {
+      const urgentFlanker = meleeReachable[0];
+      if (urgentFlanker.dist <= 3.15 && urgentFlanker.dist < primary.dist - 0.3) {
+        primary = urgentFlanker;
+        combatMode = rangedDangerous.length > 0 ? 'mixed_peel' : 'melee';
+      }
+    }
 
-    // 3. Khóa mục tiêu sắc bén (phản xạ 30-65ms kiểu cao thủ, xoay mặt nhìn thẳng trước khi đánh — KHÔNG đánh sau lưng!)
-    if (activeMobId !== zombie.id) {
-      activeMobId = zombie.id;
+    const target = primary.entity;
+    const dist = primary.dist;
+    const isBaby = Boolean(primary.isBaby);
+    const isRangedTarget = Boolean(primary.isRanged);
+
+    // 5. Khóa mục tiêu sắc bén (xoay mặt nhìn thẳng trước khi đánh — hợp lệ 100%, không đánh sau lưng)
+    if (activeMobId !== target.id) {
+      activeMobId = target.id;
       targetAcquiredAt = now;
       targetFirstSwingAt = now + randomInt(30, 65);
       targetBestDist = dist;
       clearChasePath();
       nextAttackCooldownMs = computeNextCooldownMs();
+      const modeDesc =
+        combatMode === 'ranged_rush'
+          ? 'chạy zig-zag né tên áp sát phản công'
+          : combatMode === 'mixed_peel'
+            ? 'hạ quái cận chiến trước trong khi đi ngang né tên'
+            : 'giữ combo đẩy lùi chuẩn tầm';
       log(
         'COMBAT',
-        `Khóa mục tiêu ${isBaby ? 'Zombie con' : zombie.name} (cách ${dist.toFixed(1)} block) — giữ combo đẩy lùi chuẩn tầm.`
+        `Khóa mục tiêu ${isBaby ? 'Zombie con' : target.name} (cách ${dist.toFixed(1)} block) — ${modeDesc}.`
       );
       equipBestGearIfAvailable().catch(() => {});
     } else {
       if (dist < targetBestDist - 0.45) {
         targetBestDist = dist;
         targetAcquiredAt = now;
-      } else if (dist > 3.5 && now - targetAcquiredAt > 5600) {
-        unreachableTargets.set(zombie.id, now + 14000);
-        log('COMBAT', `Không tiếp cận được ${zombie.name} sau 5.6 giây (vướng tường/rào) — tạm bỏ qua.`);
+      } else if (dist > 3.5 && now - targetAcquiredAt > 5200) {
+        unreachableTargets.set(target.id, now + 14000);
+        log('COMBAT', `Không tiếp cận được ${target.name} sau 5.2 giây (vướng tường/vách đá) — tạm bỏ qua.`);
         activeMobId = null;
         clearChasePath();
         return false;
       }
     }
 
-    const nearbyPack = candidates.filter((c) => c.dist <= 5.2);
-    const isPackFight = nearbyPack.length >= 2;
+    const nearbyMeleePack = meleeReachable.filter((c) => c.dist <= 5.4);
+    const isPackFight = nearbyMeleePack.length >= 2;
 
-    if (dist > 3.6 && hasShieldInOffhand()) {
-      const skel = findNearbySkeleton(10);
-      if (skel && skel.position && raiseShieldBriefly(randomInt(480, 740), now)) {
-        const sdx = skel.position.x - pos.x;
-        const sdz = skel.position.z - pos.z;
+    // Giơ khiên đỡ nhanh nếu đang đối mặt xạ thủ ở xa và có mũi tên đang bay tới
+    if (
+      activeShooterToDodge &&
+      dist > 3.6 &&
+      hasShieldInOffhand() &&
+      threats.incomingProjectile &&
+      (!meleeReachable[0] || meleeReachable[0].dist > 3.3)
+    ) {
+      if (raiseShieldBriefly(randomInt(340, 520), now)) {
+        const sdx = activeShooterToDodge.entity.position.x - pos.x;
+        const sdz = activeShooterToDodge.entity.position.z - pos.z;
         setLookTarget(Math.atan2(-sdx, -sdz), 0);
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
@@ -931,66 +1287,95 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // 4. Ngắm vào ĐÚNG điểm gần nhất trên hộp va chạm (AABB) kèm dự đoán vận tốc 1.5 tick!
-    const aim = computeOptimalHitboxAim(pos, zombie, isBaby);
+    // 6. Ngắm đúng điểm gần nhất trên hộp va chạm (AABB) kèm dự đoán vận tốc 1.5 tick
+    const aim = computeOptimalHitboxAim(pos, target, isBaby);
     const aimYaw = normalizeAngle(aim.aimYaw + randomBetween(-0.018, 0.018));
     const aimPitch = Math.max(-1.05, Math.min(1.05, aim.aimPitch + randomBetween(-0.014, 0.014)));
     setLookTarget(aimYaw, aimPitch);
 
-    const los = hasLineOfSightToEntity(pos, zombie);
-    // Giữ khoảng cách vàng 2.55 - 2.98 block (luôn xa hơn tầm cắn ~1.7 block của Zombie nhưng vừa khít tầm với hợp lệ 3.0 block!)
-    const minSafeDist = isBaby ? 2.6 : 2.52;
+    const los = hasLineOfSightToEntity(pos, target);
+    const minSafeDist = isRangedTarget ? 1.55 : isBaby ? 2.6 : 2.52;
     const maxLegalSurfaceReach = 2.96;
 
     if (now > combatStrafeUntil) {
       combatStrafeDir = Math.random() < 0.5 ? -1 : 1;
-      combatStrafeUntil = now + randomInt(380, 760);
+      combatStrafeUntil = now + (isRangedTarget ? randomInt(300, 520) : randomInt(380, 760));
     }
 
-    // 5. Điều khiển vị trí chiến thuật (KHÔNG nhảy đánh khi Zombie gần, KHÔNG khựng chân khi di chuyển)
+    // Nếu đang ở chế độ mixed_peel (vừa đánh cận chiến vừa né xạ thủ) -> ép hướng lách ngang vuông góc tia bắn xạ thủ!
+    let antiArrowStrafeDir = combatStrafeDir;
+    if (combatMode === 'mixed_peel' && activeShooterToDodge?.entity?.position) {
+      const shooterYaw = Math.atan2(
+        -(activeShooterToDodge.entity.position.x - pos.x),
+        -(activeShooterToDodge.entity.position.z - pos.z)
+      );
+      const rel = normalizeAngle(shooterYaw - bot.entity.yaw);
+      // Lách ngang vuông góc với hướng xạ thủ + đảo chiều định kỳ để cắt đường đạn
+      antiArrowStrafeDir = Math.abs(rel) < 0.7 ? rangedZigZagDir : rel > 0 ? -1 : 1;
+    }
+
+    // 7. Điều khiển vị trí chiến thuật theo từng tình huống
     if (!los || aim.surfaceDist3D > 3.05) {
       clearShieldIfAttackReady(now);
-      const shouldSprintApproach = dist > 3.8 && !isPackFight;
-      steerTowardPointSmart(zombie.position, shouldSprintApproach, los);
-    } else if (isPackFight) {
-      // Bị 2+ Zombie vây: thả diều lùi liên tục ra khỏi tâm bầy để dồn Zombie thành 1 hàng và lần lượt đẩy lùi từng con
-      let sumX = 0;
-      let sumZ = 0;
-      for (let i = 0; i < nearbyPack.length; i++) {
-        sumX += nearbyPack[i].entity.position.x;
-        sumZ += nearbyPack[i].entity.position.z;
+      if (isRangedTarget && los && dist > 3.2 && dist <= 15.5) {
+        // PHẢN CÔNG QUÁI TẦM XA: Chạy chéo ZIG-ZAG (±42°) thay vì chạy thẳng mặt mũi tên!
+        const directYaw = Math.atan2(-(target.position.x - pos.x), -(target.position.z - pos.z));
+        const zigZagAngle = dist > 6.5 ? 0.74 : 0.56;
+        const approachYaw = normalizeAngle(directYaw + rangedZigZagDir * zigZagAngle);
+        const zigSafe = isDirectionSafeStep(bot, pos, approachYaw, 1.05, true);
+        if (zigSafe.safe) {
+          clearChasePath();
+          applyNonStopMovement(pos, approachYaw, zigSafe.kind, true, true);
+        } else {
+          steerTowardPointSmart(target.position, true, true);
+        }
+      } else {
+        const shouldSprintApproach = dist > 3.8 && !isPackFight;
+        steerTowardPointSmart(target.position, shouldSprintApproach, los);
       }
-      const cx = sumX / nearbyPack.length;
-      const cz = sumZ / nearbyPack.length;
-      const awayPackYaw = Math.atan2(-(pos.x - cx), -(pos.z - cz));
-
+    } else if (isRangedTarget) {
+      // ĐÃ ÁP SÁT QUÁI TẦM XA (<= 3.05 block): Quấn vòng tròn gắt quanh xạ thủ để làm loạn góc bắn của nó!
+      clearChasePath();
+      const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
+      const rightYaw = normalizeAngle(bot.entity.yaw - Math.PI / 2);
+      const leftSafe = isDirectionSafeStep(bot, pos, leftYaw, 0.9, true).safe;
+      const rightSafe = isDirectionSafeStep(bot, pos, rightYaw, 0.9, true).safe;
+      const goLeft = leftSafe && (!rightSafe || rangedZigZagDir < 0);
+      bot.setControlState('back', dist < minSafeDist);
+      bot.setControlState('forward', dist > 2.25);
+      bot.setControlState('sprint', now < wTapUntil && dist > 2.1);
+      bot.setControlState('left', goLeft && leftSafe);
+      bot.setControlState('right', !goLeft && rightSafe);
+    } else if (isPackFight) {
+      // Bị 2 quái cận chiến vây: thả diều lùi ra khỏi trọng tâm CẢ ĐÀN để dồn thành 1 hàng và đẩy lùi từng con
+      const awayPackYaw = computeMultiThreatAwayYaw(pos, nearbyMeleePack);
       clearChasePath();
       if (dist < 2.95) {
-        performSafeBackpedalOrStrafe(pos, awayPackYaw);
+        performSafeBackpedalOrStrafe(pos, awayPackYaw, antiArrowStrafeDir);
       } else {
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
         bot.setControlState('back', false);
-        const sideYaw = normalizeAngle(bot.entity.yaw + (combatStrafeDir < 0 ? Math.PI / 2 : -Math.PI / 2));
+        const sideYaw = normalizeAngle(bot.entity.yaw + (antiArrowStrafeDir < 0 ? Math.PI / 2 : -Math.PI / 2));
         if (isDirectionSafeStep(bot, pos, sideYaw, 0.9, true).safe) {
-          bot.setControlState('left', combatStrafeDir < 0);
-          bot.setControlState('right', combatStrafeDir > 0);
+          bot.setControlState('left', antiArrowStrafeDir < 0);
+          bot.setControlState('right', antiArrowStrafeDir > 0);
         }
       }
     } else if (dist < minSafeDist || now < postHitBackUntil) {
-      // Zombie áp sát dưới 2.52 block hoặc vừa tung đòn -> LÙI + LÁCH NGANG NGAY để tránh ăn đấm!
+      // Quái cận chiến áp sát dưới 2.52 block hoặc vừa tung đòn -> LÙI + LÁCH NGANG NGAY (ưu tiên né đường bắn nếu có xạ thủ!)
       clearChasePath();
-      const awayYaw = Math.atan2(-(pos.x - zombie.position.x), -(pos.z - zombie.position.z));
-      performSafeBackpedalOrStrafe(pos, awayYaw);
+      const awayYaw = Math.atan2(-(pos.x - target.position.x), -(pos.z - target.position.z));
+      performSafeBackpedalOrStrafe(pos, awayYaw, antiArrowStrafeDir);
     } else {
-      // Vùng combo vàng: bám chân trên mặt đất (KHÔNG nhảy lên đánh!) + W-tap đẩy lùi sắc bén
+      // Vùng combo vàng: bám chân trên mặt đất (KHÔNG nhảy đánh!) + W-tap đẩy lùi + đi ngang né tên nếu có xạ thủ
       clearChasePath();
       const wTapping = now < wTapUntil;
       bot.setControlState('back', false);
       bot.setControlState('forward', wTapping && dist > 2.58);
       bot.setControlState('sprint', wTapping && dist > 2.62 && !shieldActive);
 
-      let finalStrafe = combatStrafeDir;
+      let finalStrafe = antiArrowStrafeDir;
       if (finalStrafe === -1) {
         const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
         if (!isDirectionSafeStep(bot, pos, leftYaw, 0.95, true).safe) finalStrafe = 0;
@@ -1002,9 +1387,7 @@ function createSurvivalController(bot, deps) {
       bot.setControlState('right', finalStrafe === 1);
     }
 
-    // 6. Tung đòn chuẩn xác tuyệt đối (hợp lệ 100%: phải xoay mặt đúng mục tiêu & trong tầm <= 2.96 block AABB):
-    //    - W-tap sprint-reset đúng tick đánh để tối đa lực đẩy lùi, giữ Zombie kẹt mãi ngoài tầm cắn!
-    //    - Không nhảy đánh khi Zombie gần, không cố tình đánh trượt.
+    // 8. Tung đòn chuẩn xác tuyệt đối (hợp lệ 100%: xoay mặt đúng mục tiêu & trong tầm <= 2.96 block AABB)
     const yawErr = Math.abs(normalizeAngle(aimYaw - bot.entity.yaw));
     const pitchErr = Math.abs(aimPitch - bot.entity.pitch);
     const cooldownReady = now - lastAttackAt >= nextAttackCooldownMs && now >= targetFirstSwingAt;
@@ -1014,8 +1397,8 @@ function createSurvivalController(bot, deps) {
       lastAttackAt = now;
       nextAttackCooldownMs = computeNextCooldownMs();
 
-      // W-tap sprint-reset đúng tick tung đòn để tối đa hóa knockback hợp lệ
-      if (!isPackFight && dist >= 2.35) {
+      // W-tap sprint-reset đúng tick tung đòn để tối đa lực đẩy lùi hợp lệ
+      if (!isPackFight && dist >= (isRangedTarget ? 1.8 : 2.35)) {
         wTapUntil = now + 95;
         try {
           bot.setControlState('back', false);
@@ -1027,13 +1410,13 @@ function createSurvivalController(bot, deps) {
       }
 
       try {
-        bot.attack(zombie);
+        bot.attack(target);
       } catch {
         // ignore
       }
 
-      // Ngay sau khi đánh trúng -> bật nhịp lùi ngắn 190-270ms để giãn khỏi tầm phản công
-      if (dist < 2.85) {
+      // Với quái cận chiến: lùi nhẹ sau đòn để né tầm cắn; với quái tầm xa: tiếp tục áp sát vòng tròn không thả khoảng trống cho nó bắn!
+      if (!isRangedTarget && dist < 2.85) {
         postHitBackUntil = now + randomInt(190, 270);
       }
     }
@@ -1058,9 +1441,9 @@ function createSurvivalController(bot, deps) {
       return true;
     }
 
-    // Ưu tiên 1: Tự ăn khi đói (nếu quái đang đứng sát < 3.6 block thì chạy bứt ra tối đa 1.1s rồi vừa đi vừa ăn ngay!)
+    // Ưu tiên 1: Tự ăn khi đói (nếu quái cận chiến đang đứng sát < 3.8 block thì chạy bứt ra tối đa 1.1s rồi vừa đi vừa ăn ngay!)
     if (findEdibleFood() && now >= nextEatRetryAt) {
-      const threat = findClosestImmediateThreat(3.8);
+      const threat = findClosestImmediateThreat(3.8, 0);
       if (threat && threat.entity?.position) {
         if (eatKiteStartedAt === 0) eatKiteStartedAt = now;
         if (now - eatKiteStartedAt < 1100) {
@@ -1079,7 +1462,7 @@ function createSurvivalController(bot, deps) {
       eatKiteStartedAt = 0;
     }
 
-    // Ưu tiên 2: Né Creeper, rút lui khi máu thấp & săn Zombie trên mặt đất (hoặc chỉ tự vệ nếu đã có thức ăn từ rương spawn)
+    // Ưu tiên 2: Né Creeper, rút lui zig-zag khi bị vây/bắn chéo, phản công quái tầm xa & tự vệ/săn quái cận chiến
     if (handleZombieCombatTick(Boolean(options.emergencyOnly), Boolean(options.selfDefenseOnly))) {
       return true;
     }
@@ -1097,6 +1480,9 @@ function createSurvivalController(bot, deps) {
     retreatUntil = 0;
     wTapUntil = 0;
     postHitBackUntil = 0;
+    lastKnownHealth = typeof bot.health === 'number' ? bot.health : 20;
+    lastDamagedAt = 0;
+    lastProjectileFlipAt = 0;
     lastStageLogged = '';
     steerProgressAt = 0;
     unreachableTargets.clear();
@@ -1116,8 +1502,11 @@ function createSurvivalController(bot, deps) {
 
   function hasNearbyThreat() {
     if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
-    if (isEating || activeMobId !== null || Date.now() < retreatUntil) return true;
-    return Boolean(findClosestImmediateThreat(9.5));
+    const now = Date.now();
+    if (isEating || activeMobId !== null || now < retreatUntil || now - lastDamagedAt <= 6500) {
+      return true;
+    }
+    return Boolean(findClosestImmediateThreat(9.5, 16.5));
   }
 
   return {
@@ -1134,4 +1523,7 @@ module.exports = {
   createSurvivalController,
   getWeaponBaseCooldownMs,
   computeOptimalHitboxAim,
+  computeMultiThreatAwayYaw,
+  RANGED_HOSTILES,
+  MELEE_HOSTILES,
 };

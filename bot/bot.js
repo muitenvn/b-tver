@@ -769,20 +769,21 @@ function attachSmartBehaviors(bot) {
     : (cmdText, meta) => commandEngine.executeCommand(cmdText, meta);
   activeShipperAssigner = (order) => shipperController.acceptOrder(order);
 
-  bot.on('chat', (username, message) => {
+  function handleIncomingPlayerMessage(username, message, fromWhisper = false) {
     if (!alive || shuttingDown) return;
     if (!username || username === bot.username) return;
 
-    // 1. Chế độ Shipper giao hàng miễn phí (công khai cho mọi người chơi, tách biệt hoàn toàn với lệnh điều khiển riêng)
+    // 1. Chế độ Shipper giao hàng miễn phí (công khai cho mọi người chơi, phản hồi riêng qua /msg)
     if (CONFIG.enableShipper && shipperController.handlePublicChat(username, message)) {
       return;
     }
 
-    // 2. Lệnh điều khiển bot (!di, !den, !goto, !dao, !ve, !dung) chỉ dành cho bot chính & tài khoản chủ sở hữu
+    // 2. Lệnh điều khiển bot (!di, !den, !goto, !dao, !ve, !dung) — nhắn riêng báo Đã nhận / Từ chối cho người yêu cầu
     if (!isHelperBot && CONFIG.enableChatCommands) {
       const cmdRes = commandEngine.executeCommand(message, {
-        source: 'chat',
+        source: fromWhisper ? 'whisper' : 'chat',
         fromChat: true,
+        fromWhisper,
         sender: username,
       });
       if (cmdRes && !cmdRes.ignore) {
@@ -790,15 +791,23 @@ function attachSmartBehaviors(bot) {
       }
     }
 
-    // 3. Trả lời xã giao rất nhẹ nhàng nếu có người đứng gần chào/nhắc tên bot (có hồi chiêu dài chống spam)
+    // 3. Trả lời xã giao rất nhẹ nhàng QUA NHẮN RIÊNG (/msg) dù người chơi nhắn công khai hay nhắn riêng
     if (
       !isHelperBot &&
       !shipperController.isBusy() &&
       !commandEngine.isBusy() &&
       !survivalController.isBusy()
     ) {
-      goalEngine.handleCasualChatReply(username, message);
+      goalEngine.handleCasualChatReply(username, message, fromWhisper);
     }
+  }
+
+  bot.on('chat', (username, message) => {
+    handleIncomingPlayerMessage(username, message, false);
+  });
+
+  bot.on('whisper', (username, message) => {
+    handleIncomingPlayerMessage(username, message, true);
   });
 
   bot.on('playerJoined', (player) => {

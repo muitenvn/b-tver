@@ -152,9 +152,15 @@ function createShipperController(bot, deps) {
 
   function safeWhisper(playerName, text) {
     if (!playerName || !PLAYER_NAME_REGEX.test(playerName)) return;
+    const cleanText = String(text || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    if (!cleanText) return;
     try {
-      // Dùng /msg ngắn gọn bằng câu cố định (không lặp lại văn bản người dùng) để hướng dẫn người gửi/nhận
-      bot.chat(`/msg ${playerName} ${text}`);
+      // Dùng /msg ngắn gọn để phản hồi riêng cho đúng người yêu cầu
+      bot.chat(`/msg ${playerName} ${cleanText}`);
     } catch {
       // ignore if server disables /msg
     }
@@ -284,6 +290,10 @@ function createShipperController(bot, deps) {
       'SHIPPER',
       `Nhận đơn #${activeOrder.orderId}: lấy hàng từ ${activeOrder.sender} -> giao miễn phí cho ${activeOrder.recipient}.`
     );
+    safeWhisper(
+      activeOrder.sender,
+      `Đã nhận đơn #${activeOrder.orderId}: đang chạy tới bạn lấy hàng giao miễn phí cho ${activeOrder.recipient}.`
+    );
     emitStatus();
     return true;
   }
@@ -304,6 +314,9 @@ function createShipperController(bot, deps) {
 
     if (parsed.action === 'ship_invalid') {
       log('SHIPPER', `${username} nhập sai cú pháp giao hàng: ${parsed.error}`);
+      if (!isHelperBot) {
+        safeWhisper(username, 'Từ chối: sai cú pháp. Hãy dùng !ship <tên_người_nhận>.');
+      }
       return true;
     }
 
@@ -314,10 +327,12 @@ function createShipperController(bot, deps) {
       }
       if (parsed.recipient.toLowerCase() === username.toLowerCase()) {
         log('SHIPPER', `Bỏ qua đơn của ${username} (không thể tự giao cho chính mình).`);
+        safeWhisper(username, 'Từ chối: không thể tự giao hàng cho chính bạn.');
         return true;
       }
       if (parsed.recipient.toLowerCase() === String(bot.username || '').toLowerCase()) {
         log('SHIPPER', `Bỏ qua đơn của ${username} (người nhận trùng tên bot).`);
+        safeWhisper(username, 'Từ chối: không thể chọn bot làm người nhận hàng.');
         return true;
       }
 
@@ -331,9 +346,10 @@ function createShipperController(bot, deps) {
         return true;
       }
 
-      // Nếu chính người đang có đơn gọi lại -> bỏ qua trùng lặp
+      // Nếu chính người đang có đơn gọi lại -> báo từ chối trùng lặp
       if (activeOrder.sender.toLowerCase() === username.toLowerCase()) {
         log('SHIPPER', `${username} đã có đơn #${activeOrder.orderId} đang xử lý.`);
+        safeWhisper(username, `Từ chối: bạn đang có đơn #${activeOrder.orderId} chưa hoàn tất.`);
         return true;
       }
 
@@ -343,16 +359,26 @@ function createShipperController(bot, deps) {
           'SHIPPER',
           `Bot chính đang bận đơn #${activeOrder.orderId} — chuyển đơn của ${username} -> ${parsed.recipient} lên hàng đợi cử thêm bot shipper!`
         );
+        safeWhisper(
+          username,
+          `Đã nhận yêu cầu giao cho ${parsed.recipient} vào hàng đợi, đang cử thêm bot tới lấy hàng.`
+        );
         onForwardOverflowOrder({ sender: username, recipient: parsed.recipient });
+      } else {
+        safeWhisper(username, 'Từ chối: bot đang bận đơn khác, vui lòng thử lại sau ít phút.');
       }
       return true;
     }
 
     if (parsed.action === 'confirm') {
       if (!activeOrder || activeOrder.sender.toLowerCase() !== username.toLowerCase()) {
+        if (!isHelperBot) {
+          safeWhisper(username, 'Từ chối: bạn chưa có đơn giao hàng nào đang chờ xác nhận.');
+        }
         return true;
       }
       if (activeOrder.stage !== 'collecting') {
+        safeWhisper(username, 'Từ chối: đơn của bạn hiện chưa ở bước chờ xác nhận.');
         return true;
       }
 
@@ -362,7 +388,7 @@ function createShipperController(bot, deps) {
 
       if (activeOrder.cargo.length === 0) {
         log('SHIPPER', `${username} gọi !xacnhan nhưng chưa thấy vật phẩm nào được thả vào bot.`);
-        safeWhisper(username, 'Chua thay mon hang nao. Hay nem do cho toi roi go !xacnhan (hoac !thuhoi).');
+        safeWhisper(username, 'Từ chối: chưa thấy món hàng nào. Hãy ném đồ cho tôi rồi gõ !xacnhan (hoặc !thuhoi).');
         return true;
       }
 
@@ -373,19 +399,23 @@ function createShipperController(bot, deps) {
         'SHIPPER',
         `Đơn #${activeOrder.orderId} đã xác nhận miễn phí: đang mang ${summarizeCargo(activeOrder.cargo)} tới giao cho ${activeOrder.recipient}!`
       );
-      safeWhisper(username, `Da nhan hang. Dang giao mien phi toi ${activeOrder.recipient}.`);
+      safeWhisper(username, `Đã nhận xác nhận đơn #${activeOrder.orderId}: đang giao miễn phí tới ${activeOrder.recipient}.`);
       emitStatus();
       return true;
     }
 
     if (parsed.action === 'recall') {
       if (!activeOrder || activeOrder.sender.toLowerCase() !== username.toLowerCase()) {
+        if (!isHelperBot) {
+          safeWhisper(username, 'Từ chối: hiện không có đơn giao hàng nào của bạn để thu hồi.');
+        }
         return true;
       }
 
       // Cho phép thu hồi khi đang gom hàng, đang đi giao hoặc đang chờ người nhận offline!
       if (activeOrder.stage === 'going_to_sender') {
         log('SHIPPER', `${username} đã hủy đơn #${activeOrder.orderId} trước khi giao hàng.`);
+        safeWhisper(username, `Đã nhận yêu cầu hủy đơn #${activeOrder.orderId}.`);
         finishOrder('cancelled');
         return true;
       }
@@ -397,6 +427,7 @@ function createShipperController(bot, deps) {
 
       if (activeOrder.cargo.length === 0) {
         log('SHIPPER', `${username} gọi !thuhoi nhưng chưa đưa món nào — hủy đơn #${activeOrder.orderId}.`);
+        safeWhisper(username, `Đã nhận yêu cầu hủy đơn #${activeOrder.orderId} (chưa nhận món nào).`);
         finishOrder('cancelled');
         return true;
       }
@@ -408,6 +439,7 @@ function createShipperController(bot, deps) {
         'SHIPPER',
         `${username} yêu cầu !thuhoi — đang quay lại trả ĐÚNG ${summarizeCargo(activeOrder.cargo)} (không đụng đồ gốc của bot).`
       );
+      safeWhisper(username, `Đã nhận yêu cầu thu hồi đơn #${activeOrder.orderId}: đang quay lại trả đúng đồ bạn đã gửi.`);
       emitStatus();
       return true;
     }
@@ -547,8 +579,8 @@ function createShipperController(bot, deps) {
       safeWhisper(
         targetName,
         isRefund
-          ? 'Da hoan tra dung so do ban vua dua.'
-          : `Da giao hang tu ${activeOrder.sender}. Chuc choi vui!`
+          ? 'Đã hoàn trả đúng số đồ bạn vừa đưa.'
+          : `Đã giao hàng từ ${activeOrder.sender}. Chúc chơi vui!`
       );
       finishOrder(isRefund ? 'refunded' : 'delivered');
     } catch (err) {
@@ -704,7 +736,7 @@ function createShipperController(bot, deps) {
         const known = lastKnownPos.get(activeOrder.sender.toLowerCase());
         if (!known) {
           log('SHIPPER', `Người gửi ${activeOrder.sender} ở ngoài tầm tải chunk — tạm hủy đơn #${activeOrder.orderId}.`);
-          safeWhisper(activeOrder.sender, 'Ban dang o qua xa tam nhin cua toi. Hay lai gan hon roi go lai !ship.');
+          safeWhisper(activeOrder.sender, 'Từ chối: bạn đang ở quá xa tầm nhìn của tôi. Hãy lại gần hơn rồi gõ lại !ship.');
           finishOrder('sender_out_of_range');
           return true;
         }
@@ -727,7 +759,7 @@ function createShipperController(bot, deps) {
         );
         safeWhisper(
           activeOrder.sender,
-          `Toi da toi! Hay nem do can giao cho ${activeOrder.recipient}, xong go !xacnhan (mien phi) hoac !thuhoi.`
+          `Tôi đã tới! Hãy ném đồ cần giao cho ${activeOrder.recipient}, xong gõ !xacnhan (miễn phí) hoặc !thuhoi.`
         );
         emitStatus();
       }
@@ -770,9 +802,11 @@ function createShipperController(bot, deps) {
         if (activeOrder.cargo.length > 0) {
           activeOrder.stage = 'returning';
           log('SHIPPER', `Hết thời gian chờ !xacnhan cho đơn #${activeOrder.orderId} — tự hoàn trả đồ cho ${activeOrder.sender}.`);
+          safeWhisper(activeOrder.sender, `Hết thời gian chờ !xacnhan đơn #${activeOrder.orderId}, tôi đang hoàn trả lại đồ cho bạn.`);
           emitStatus();
         } else {
           log('SHIPPER', `Hết thời gian chờ đồ đơn #${activeOrder.orderId} — hủy đơn.`);
+          safeWhisper(activeOrder.sender, `Hết thời gian chờ nhận đồ đơn #${activeOrder.orderId}, đã tự hủy đơn.`);
           finishOrder('timeout_empty');
         }
       }
@@ -845,7 +879,9 @@ function createShipperController(bot, deps) {
     tossBusy = false;
     clearPath();
     if (activeOrder) {
-      log('SHIPPER', `Nhân vật vừa chết — tạm hủy đơn #${activeOrder.orderId}.`);
+      const prevOrder = activeOrder;
+      log('SHIPPER', `Nhân vật vừa chết — tạm hủy đơn #${prevOrder.orderId}.`);
+      safeWhisper(prevOrder.sender, `Đơn #${prevOrder.orderId} bị hủy do bot vừa chết trên đường.`);
       activeOrder = null;
       emitStatus();
     }

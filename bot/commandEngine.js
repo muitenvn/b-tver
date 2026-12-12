@@ -36,6 +36,38 @@ const {
 const BLOCK_NAME_REGEX = /^[a-z0-9_]{1,48}$/;
 const PLAYER_NAME_REGEX = /^[A-Za-z0-9_]{3,16}$/;
 
+const KNOWN_COMMAND_VERBS = new Set([
+  'dung',
+  'stop',
+  'huy',
+  'cancel',
+  'trangthai',
+  'status',
+  'info',
+  've',
+  'tra',
+  'giao',
+  'deliver',
+  'return',
+  'den',
+  'come',
+  'vephia',
+  'follow',
+  'theotoi',
+  'goto',
+  'toado',
+  'tp',
+  'di',
+  'go',
+  'walk',
+  'move',
+  'dao',
+  'mine',
+  'chat',
+  'lay',
+  'farm',
+]);
+
 const UNBREAKABLE_OR_INVALID_BLOCKS = new Set([
   'air',
   'cave_air',
@@ -329,8 +361,42 @@ function createCommandEngine(bot, deps) {
   let deliverBusy = false;
   let lastSearchAt = 0;
   let lastChatCmdBySender = new Map();
+  let lastWhisperBySender = new Map();
+  let lastUnauthRejectBySender = new Map();
   let reactionDelayUntil = 0;
   let lastOfflineNoticeAt = 0;
+
+  function safeWhisper(playerName, text, bypassThrottle = false) {
+    if (!playerName || !PLAYER_NAME_REGEX.test(playerName)) return false;
+    if (!bot || typeof bot.chat !== 'function') return false;
+    if (bot.username && playerName.toLowerCase() === String(bot.username).toLowerCase()) return false;
+    const now = Date.now();
+    const key = playerName.toLowerCase();
+    const prevAt = lastWhisperBySender.get(key) || 0;
+    if (!bypassThrottle && now - prevAt < 900) return false;
+    const cleanText = String(text || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    if (!cleanText) return false;
+    lastWhisperBySender.set(key, now);
+    try {
+      bot.chat(`/msg ${playerName} ${cleanText}`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function extractCommandVerbIfPrefixed(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed.startsWith('!')) return null;
+    const body = trimmed.slice(1).trim();
+    if (!body) return null;
+    const first = body.split(/\s+/)[0];
+    return stripDiacriticsLower(first);
+  }
 
   // Bộ nhớ tránh lặp vào khối không đào được trong 25 giây
   const unreachableBlocks = new Map();
@@ -543,20 +609,59 @@ function createCommandEngine(bot, deps) {
   }
 
   /**
-   * Nhận và khởi chạy một lệnh đã xác thực (từ Web Console hoặc Chat Minecraft).
+   * Nhận và khởi chạy một lệnh đã xác thực (từ Web Console, Chat hoặc Tin nhắn riêng Minecraft).
+   * Khi người chơi gửi yêu cầu trong game, bot sẽ nhắn riêng (/msg) báo rõ Đã nhận hoặc Từ chối!
    */
   function executeCommand(rawText, meta = {}) {
     const fromChat = Boolean(meta.fromChat);
+    const fromWhisper = Boolean(meta.fromWhisper);
+    const sender = meta.sender ? String(meta.sender).trim() : null;
+    const res = executeCommandCore(rawText, meta);
+
+    if (fromChat && sender && sender !== bot.username && res && !res.ignore) {
+      if (res.ok) {
+        safeWhisper(sender, `Đã nhận: ${res.message || 'Đang thực hiện yêu cầu.'}`);
+      } else {
+        // Chỉ nhắn từ chối khi là lệnh của bot hoặc gửi trực tiếp qua tin nhắn riêng (tránh bắt nhầm plugin !home/!kit)
+        const verb = extractCommandVerbIfPrefixed(rawText);
+        if (fromWhisper || (verb && KNOWN_COMMAND_VERBS.has(verb))) {
+          safeWhisper(sender, `Từ chối: ${res.error || 'Yêu cầu không hợp lệ.'}`);
+        }
+      }
+    }
+    return res;
+  }
+
+  function executeCommandCore(rawText, meta = {}) {
+    const fromChat = Boolean(meta.fromChat);
+    const fromWhisper = Boolean(meta.fromWhisper);
     const sender = meta.sender ? String(meta.sender).trim() : null;
 
     if (fromChat) {
       if (!sender || sender === bot.username) {
         return { ok: false, ignore: true };
       }
-      // Nếu cấu hình có danh sách chủ sở hữu, chỉ cho phép người trong danh sách ra lệnh qua chat
+
+      const verb = extractCommandVerbIfPrefixed(rawText);
+      const isKnownBotCommand = Boolean(verb && KNOWN_COMMAND_VERBS.has(verb));
+
+      // Nếu cấu hình có danh sách chủ sở hữu, chỉ cho phép người trong danh sách ra lệnh qua chat/nhắn riêng
       if (ownerSet.size > 0 && !ownerSet.has(sender.toLowerCase())) {
+        if (isKnownBotCommand || (fromWhisper && String(rawText || '').trim().startsWith('!'))) {
+          const nowUnauth = Date.now();
+          const prevReject = lastUnauthRejectBySender.get(sender.toLowerCase()) || 0;
+          if (nowUnauth - prevReject >= 4000) {
+            lastUnauthRejectBySender.set(sender.toLowerCase(), nowUnauth);
+            log('CMD', `Từ chối lệnh từ ${sender} (không nằm trong danh sách chủ bot).`);
+            return {
+              ok: false,
+              error: 'Chỉ tài khoản chủ bot mới được dùng lệnh điều khiển này.',
+            };
+          }
+        }
         return { ok: false, ignore: true };
       }
+
       // Chống spam lệnh từ chat (giãn cách tối thiểu 1.2 giây mỗi người)
       const now = Date.now();
       const prevAt = lastChatCmdBySender.get(sender.toLowerCase()) || 0;
@@ -1131,6 +1236,13 @@ function createCommandEngine(bot, deps) {
 
     if (activeTask.targetCount && activeTask.collected >= activeTask.targetCount && activeTask.state !== 'delivering') {
       log('CMD', `Đã đủ ${activeTask.collected}/${activeTask.targetCount} ${activeTask.blockName}! Bắt đầu quay về giao đồ.`);
+      if (activeTask.requester) {
+        safeWhisper(
+          activeTask.requester,
+          `Đã đào đủ ${activeTask.collected}/${activeTask.targetCount} ${activeTask.blockName}, đang quay về giao cho bạn.`,
+          true
+        );
+      }
       beginDelivery(activeTask.requester);
     }
   }
@@ -1175,8 +1287,14 @@ function createCommandEngine(bot, deps) {
       const who = activeTask.requester || 'người chơi';
       if (totalDropped > 0) {
         log('CMD', `Đã giao thành công ${totalDropped} ${activeTask.blockName} cho ${who}!`);
+        if (activeTask.requester) {
+          safeWhisper(activeTask.requester, `Đã giao xong ${totalDropped} ${activeTask.blockName} cho bạn!`, true);
+        }
       } else {
         log('CMD', `Đã quay về gặp ${who}, nhưng kho đồ không còn ${activeTask.blockName} nào để thả.`);
+        if (activeTask.requester) {
+          safeWhisper(activeTask.requester, `Đã quay về nhưng túi đồ không còn ${activeTask.blockName} nào để thả.`, true);
+        }
       }
 
       if (activeTask && activeTask.id === taskId) {
@@ -1215,7 +1333,11 @@ function createCommandEngine(bot, deps) {
     if (activeTask.type === 'goto') {
       const navStatus = navigateTowardTarget(pos, activeTask.goalPos, now, 1.8);
       if (navStatus === 'arrived') {
+        const req = activeTask.requester;
         log('CMD', `Đã tới đích: ${activeTask.summary} (vị trí hiện tại: ${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)}).`);
+        if (req) {
+          safeWhisper(req, `Đã tới đích (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)}).`, true);
+        }
         activeTask = null;
         clearCmdPath();
         notifyChanged();
@@ -1227,7 +1349,11 @@ function createCommandEngine(bot, deps) {
           pos.z - activeTask.lastProgressPos.z
         );
         if (moved < 0.8) {
+          const req = activeTask.requester;
           log('CMD', `Đường đi tới (${Math.floor(activeTask.goalPos.x)}, ${Math.floor(activeTask.goalPos.z)}) bị chặn hoàn toàn — tạm dừng lệnh di chuyển.`);
+          if (req) {
+            safeWhisper(req, 'Đường đi bị chặn hoàn toàn, đã tạm dừng lệnh di chuyển.', true);
+          }
           activeTask = null;
           clearCmdPath();
           notifyChanged();
@@ -1259,7 +1385,11 @@ function createCommandEngine(bot, deps) {
       if (navStatus === 'arrived') {
         const lookYaw = Math.atan2(-(activeTask.goalPos.x - pos.x), -(activeTask.goalPos.z - pos.z));
         setLookTarget(lookYaw, -0.05);
+        const req = activeTask.requester || activeTask.targetPlayer;
         log('CMD', `Đã đến cạnh ${activeTask.targetPlayer || 'người chơi'}!`);
+        if (req) {
+          safeWhisper(req, `Đã tới cạnh ${activeTask.targetPlayer || 'bạn'} rồi!`, true);
+        }
         activeTask = null;
         clearCmdPath();
         notifyChanged();

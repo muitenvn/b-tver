@@ -179,15 +179,25 @@ function createGoalEngine(bot, deps) {
     pruneCooldowns(now);
   }
 
-  function scheduleSafeCasualChat(text, delayMs) {
-    if (!text) return;
+  function scheduleSafeCasualChat(playerName, text, delayMs) {
+    if (!playerName || !text) return;
+    if (typeof playerName !== 'string' || !/^[A-Za-z0-9_]{3,16}$/.test(playerName)) return;
+    if (bot?.username && playerName.toLowerCase() === String(bot.username).toLowerCase()) return;
+    const cleanText = String(text)
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    if (!cleanText) return;
+
     const t = setTimeout(() => {
       pendingChatTimers.delete(t);
       try {
         if (bot && typeof bot.chat === 'function' && bot.entity) {
-          bot.chat(text);
+          // Luôn nhắn riêng (/msg), tuyệt đối không bao giờ chat công khai
+          bot.chat(`/msg ${playerName} ${cleanText}`);
           if (typeof log === 'function') {
-            log('CHAT', `Gửi lời chào tự nhiên: "${text}"`);
+            log('CHAT', `Nhắn riêng cho ${playerName}: "${cleanText}"`);
           }
         }
       } catch {
@@ -198,10 +208,11 @@ function createGoalEngine(bot, deps) {
   }
 
   /**
-   * Trả lời nhẹ nhàng nếu có người chơi đứng gần (< 7 block) chào hoặc nhắc đúng tên bot.
-   * Giới hạn nghiêm ngặt 45s/người & 25s toàn cục, chỉ dùng mẫu câu cố định an toàn.
+   * Trả lời nhẹ nhàng QUA NHẮN RIÊNG (/msg) nếu có người chơi đứng gần (< 7.5 block) chào, nhắc tên bot, hoặc nhắn riêng.
+   * Người chơi có thể nhắn công khai, nhưng bot LUÔN trả lời riêng qua /msg.
+   * Giới hạn nghiêm ngặt 45s/người & 28-55s toàn cục, chỉ dùng mẫu câu cố định an toàn.
    */
-  function handleCasualChatReply(username, message) {
+  function handleCasualChatReply(username, message, fromWhisper = false) {
     if (!username || username === bot.username || !message) return false;
     const trimmed = String(message).trim();
     if (!trimmed || trimmed.startsWith('!') || trimmed.startsWith('/') || trimmed.length > 90) {
@@ -225,19 +236,19 @@ function createGoalEngine(bot, deps) {
       isNearby = playerEnt.position.distanceTo(bot.entity.position) <= 7.5;
     }
 
-    if (!mentionsBot && !isNearby) return false;
+    if (!fromWhisper && !mentionsBot && !isNearby) return false;
 
     const isGreeting = /\b(hi|hello|helo|chao|alo|yo|hey)\b/i.test(lowerMsg);
     const isQuestion = /\b(lam gi|o dau|di dau|bot|ai vay|sao vay)\b/i.test(lowerMsg) || lowerMsg.includes('?');
-    if (!isGreeting && !isQuestion && !mentionsBot) return false;
+    if (!fromWhisper && !isGreeting && !isQuestion && !mentionsBot) return false;
 
     const pool = isQuestion ? DIRECT_REPLY_QUESTION_LINES : DIRECT_REPLY_GREETING_LINES;
     const reply = pool[randomInt(0, pool.length - 1)];
 
     chatReplyCooldownByPlayer.set(lowerUser, now);
     nextCasualChatAllowedAt = now + randomInt(28000, 55000);
-    // Độ trễ gõ phím tự nhiên 1.4 - 2.6 giây
-    scheduleSafeCasualChat(reply, randomInt(1400, 2600));
+    // Độ trễ gõ phím tự nhiên 1.4 - 2.6 giây, luôn trả lời riêng qua /msg
+    scheduleSafeCasualChat(username, reply, randomInt(1400, 2600));
     return true;
   }
 
@@ -598,11 +609,14 @@ function createGoalEngine(bot, deps) {
           }
         }, randomInt(320, 620));
       }
-      // Rất hiếm (35% của những lần ghé hiếm hoi, tối thiểu cách nhau 10 phút) mới chat 1 câu siêu ngắn
-      if (now >= nextCasualChatAllowedAt && Math.random() < 0.35) {
+      // Rất hiếm (35% của những lần ghé hiếm hoi, tối thiểu cách nhau 10 phút) mới nhắn riêng 1 câu siêu ngắn
+      const targetPlayerName =
+        activeGoal.playerName ||
+        (activeGoal.entityId !== null ? bot.entities?.[activeGoal.entityId]?.username : null);
+      if (targetPlayerName && now >= nextCasualChatAllowedAt && Math.random() < 0.35) {
         nextCasualChatAllowedAt = now + randomInt(600000, 900000);
         const line = VISIT_GREETING_LINES[randomInt(0, VISIT_GREETING_LINES.length - 1)];
-        scheduleSafeCasualChat(line, randomInt(850, 1750));
+        scheduleSafeCasualChat(targetPlayerName, line, randomInt(850, 1750));
       }
       return;
     }
