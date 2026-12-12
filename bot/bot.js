@@ -695,6 +695,9 @@ function attachSmartBehaviors(bot) {
     setLookTarget: setLookTargetSafe,
     triggerShortJump,
     getHomePos: () => homePos,
+    setHomePos: (newHome) => {
+      homePos = newHome;
+    },
     allowedChatOwners: CONFIG.commandOwners,
     onCommandStateChanged: () => {
       emitMapSnapshot2D();
@@ -729,7 +732,7 @@ function attachSmartBehaviors(bot) {
     if (!alive || shuttingDown) return;
     if (!username || username === bot.username) return;
 
-    // 1. Lệnh điều khiển bot (!di, !den, !goto, !dao, !ve, !dung/!stop, !tiep) — luôn nhắn riêng qua /msg
+    // 1. Lệnh điều khiển bot (!di, !den, !tpa, !goto, !dao, !ve, !dung/!stop, !tiep) — luôn nhắn riêng qua /msg
     if (CONFIG.enableChatCommands) {
       const cmdRes = commandEngine.executeCommand(message, {
         source: fromWhisper ? 'whisper' : 'chat',
@@ -754,6 +757,11 @@ function attachSmartBehaviors(bot) {
 
   bot.on('whisper', (username, message) => {
     handleIncomingPlayerMessage(username, message, true);
+  });
+
+  bot.on('messagestr', (message) => {
+    if (!alive || shuttingDown) return;
+    commandEngine.onServerMessage(message);
   });
 
   bot.on('playerJoined', (player) => {

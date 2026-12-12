@@ -224,16 +224,18 @@ export function BotCommandPanel({
                   className={`font-semibold ${
                     activeTask.waitingOffline
                       ? 'text-[#e3b341]'
-                      : activeTask.type === 'hold'
+                      : activeTask.type === 'hold' || activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa'
                         ? 'text-[#3fd8ee]'
                         : 'text-[#27d884]'
                   }`}
                 >
                   {activeTask.waitingOffline
                     ? 'Đang giữ đồ chờ người yêu cầu quay lại'
-                    : activeTask.type === 'hold'
-                      ? 'Đang đứng yên tại chỗ (sẵn sàng nhận đồ)'
-                      : 'Đang thực thi lệnh'}
+                    : activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa'
+                      ? 'Đang đứng yên chờ chấp nhận /tpa'
+                      : activeTask.type === 'hold'
+                        ? 'Đang đứng yên tại chỗ (sẵn sàng nhận đồ)'
+                        : 'Đang thực thi lệnh'}
                 </span>
                 <span className="text-[#5b7166]" aria-hidden="true">
                   ·
@@ -255,6 +257,16 @@ export function BotCommandPanel({
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
+              {activeTask.type === 'tpa_wait' || activeTask.state === 'delivering_tpa' ? (
+                <button
+                  type="button"
+                  disabled={!botReady || busy}
+                  onClick={() => void dispatch('!huytpa')}
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-[#e3b341]/55 bg-[#211b0d] px-3 py-1.5 text-[12px] font-semibold text-[#e3b341] transition-colors hover:border-[#e3b341] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <span>Hủy /tpa</span>
+                </button>
+              ) : null}
               {activeTask.blockName && activeTask.state === 'searching' ? (
                 <button
                   type="button"
@@ -324,7 +336,7 @@ export function BotCommandPanel({
           value={rawCommand}
           onChange={(e) => setRawCommand(e.target.value)}
           disabled={!botReady || busy}
-          placeholder="Nhập lệnh nhanh: !dao oak_log 32  |  !di bac 40  |  !den TenBan  |  !goto 100 64 -50  |  !ve"
+          placeholder="Nhập lệnh nhanh: !tpa TenBan  |  !dao oak_log 32  |  !di bac 40  |  !den TenBan  |  !ve"
           aria-label="Nhập lệnh điều khiển bot"
           className="min-h-[44px] flex-1 rounded-lg border border-[#24372d] bg-[#142019] px-3.5 py-2 font-mono text-[13px] text-[#e8f1ec] placeholder-[#5b7166] transition-colors focus:border-[#27d884] disabled:cursor-not-allowed disabled:opacity-55"
         />
@@ -499,7 +511,7 @@ export function BotCommandPanel({
             </div>
           </div>
 
-          {/* Đi về phía người chơi */}
+          {/* Đi về phía người chơi hoặc gửi /tpa */}
           <form onSubmit={handleComeSubmit} className="flex flex-col gap-2 sm:flex-row sm:items-end">
             <div className="flex-1">
               <label
@@ -507,7 +519,7 @@ export function BotCommandPanel({
                 className="mb-1 inline-flex items-center gap-1.5 text-[12px] font-medium text-[#b9cbc1]"
               >
                 <UserRound className="h-3.5 w-3.5 text-[#3fd8ee]" aria-hidden="true" />
-                Đi về phía người chơi
+                Đi về phía người chơi hoặc xin /tpa sang
               </label>
               <input
                 id="cmd-come-player"
@@ -519,13 +531,26 @@ export function BotCommandPanel({
                 className="min-h-[42px] w-full rounded-lg border border-[#24372d] bg-[#142019] px-3 py-2 font-mono text-[13px] text-[#e8f1ec] placeholder-[#5b7166] focus:border-[#27d884]"
               />
             </div>
-            <button
-              type="submit"
-              disabled={!botReady || busy}
-              className="min-h-[42px] shrink-0 cursor-pointer whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-4 py-2 text-[13px] font-medium text-[#e8f1ec] transition-colors hover:border-[#27d884] hover:text-[#27d884] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              Gọi bot tới (!den)
-            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="submit"
+                disabled={!botReady || busy}
+                className="min-h-[42px] cursor-pointer whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-3.5 py-2 text-[13px] font-medium text-[#e8f1ec] transition-colors hover:border-[#27d884] hover:text-[#27d884] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Đi tới (!den)
+              </button>
+              <button
+                type="button"
+                disabled={!botReady || busy}
+                onClick={() => {
+                  const who = targetPlayer.trim() || effectiveDefaultOwner;
+                  void dispatch(who ? `!tpa ${who}` : '!tpa', who || undefined);
+                }}
+                className="min-h-[42px] cursor-pointer whitespace-nowrap rounded-lg border border-[#3fd8ee]/50 bg-[#102428] px-3.5 py-2 text-[13px] font-semibold text-[#3fd8ee] transition-colors hover:border-[#3fd8ee] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Xin /tpa (!tpa)
+              </button>
+            </div>
           </form>
 
           {/* Đi tới tọa độ chính xác */}
@@ -593,8 +618,16 @@ export function BotCommandPanel({
               <span className="font-sans text-[#9cb0a5]">Đi 30 block về hướng Bắc (bac/nam/dong/tay)</span>
             </div>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+              <span className="text-[#3fd8ee]">!tpa [tên]</span>
+              <span className="font-sans text-[#9cb0a5]">Bot gửi /tpa sang bạn và đứng yên chờ bạn gõ /tpaccept</span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+              <span className="text-[#3fd8ee]">!tpaccept / !tpdeny / !huytpa</span>
+              <span className="font-sans text-[#9cb0a5]">Cho bot đồng ý, từ chối hoặc hủy yêu cầu dịch chuyển</span>
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
               <span className="text-[#27d884]">!den [tên]</span>
-              <span className="font-sans text-[#9cb0a5]">Đi về phía bạn (hoặc tên người chơi chỉ định)</span>
+              <span className="font-sans text-[#9cb0a5]">Đi về phía bạn (nếu ở quá xa sẽ tự gửi /tpa sang luôn)</span>
             </div>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
               <span className="text-[#27d884]">!goto 120 64 -45</span>
@@ -602,7 +635,7 @@ export function BotCommandPanel({
             </div>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
               <span className="text-[#27d884]">!dao oak_log 32</span>
-              <span className="font-sans text-[#9cb0a5]">Tìm & đào đủ 32 khối rồi tự quay về giao cho bạn</span>
+              <span className="font-sans text-[#9cb0a5]">Đào đủ 32 khối rồi tự về giao (ở xa sẽ tự xin /tpa để giao)</span>
             </div>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
               <span className="text-[#27d884]">!dao stone</span>
@@ -622,7 +655,7 @@ export function BotCommandPanel({
             </div>
           </div>
           <p className="mt-2.5 text-[#8ca397]">
-            Nếu người yêu cầu thoát khỏi server giữa chừng, bot tuyệt đối không vứt đồ ra đất mà giữ kín trong kho đồ tại điểm an toàn và tự giao ngay khi người đó vào lại.
+            Nếu người lạ gửi /tpahere hay /tpa, bot sẽ tự từ chối để tránh bẫy. Chỉ chủ bot hoặc người đang giao nhiệm vụ mới được tự động đồng ý.
           </p>
         </div>
       ) : null}

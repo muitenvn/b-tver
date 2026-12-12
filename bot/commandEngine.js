@@ -75,6 +75,14 @@ const KNOWN_COMMAND_VERBS = new Set([
   'chat',
   'lay',
   'farm',
+  'tpa',
+  'dichtuyen',
+  'tpaccept',
+  'dongy',
+  'tpdeny',
+  'tuchoi',
+  'tpcancel',
+  'huytpa',
 ]);
 
 const UNBREAKABLE_OR_INVALID_BLOCKS = new Set([
@@ -228,6 +236,31 @@ function parseCommandText(rawInput, context = {}) {
     };
   }
 
+  // 4b. Dịch chuyển qua /tpa (!tpa [ten], !dichtuyen [ten], !tpaccept, !tpdeny, !huytpa)
+  if (verb === 'tpa' || verb === 'dichtuyen') {
+    const targetPlayer = tokens[1] ? String(tokens[1]).trim() : '';
+    if (targetPlayer && !PLAYER_NAME_REGEX.test(targetPlayer)) {
+      return { ok: false, error: 'Tên người chơi cần /tpa không hợp lệ (3–16 ký tự chữ, số hoặc _).' };
+    }
+    return {
+      ok: true,
+      action: 'tpa',
+      targetPlayer: targetPlayer || null,
+    };
+  }
+
+  if (verb === 'tpaccept' || verb === 'dongy') {
+    return { ok: true, action: 'tpaccept' };
+  }
+
+  if (verb === 'tpdeny' || verb === 'tuchoi') {
+    return { ok: true, action: 'tpdeny' };
+  }
+
+  if (verb === 'tpcancel' || verb === 'huytpa') {
+    return { ok: true, action: 'tpcancel' };
+  }
+
   // 5. Đi tới tọa độ (!goto x z | !goto x y z | !toado x [y] z)
   if (verb === 'goto' || verb === 'toado' || verb === 'tp') {
     if (tokens.length === 3) {
@@ -369,6 +402,7 @@ function createCommandEngine(bot, deps) {
     setLookTarget,
     triggerShortJump,
     getHomePos,
+    setHomePos,
     allowedChatOwners = [],
     onCommandStateChanged,
   } = deps;
@@ -392,8 +426,114 @@ function createCommandEngine(bot, deps) {
   let lastChatCmdBySender = new Map();
   let lastWhisperBySender = new Map();
   let lastUnauthRejectBySender = new Map();
+  let lastTpaSentByTarget = new Map();
+  let lastIncomingTpaActionAt = 0;
+  let lastTrustedRequester = null;
+  let tpaServerUnsupported = false;
   let reactionDelayUntil = 0;
   let lastOfflineNoticeAt = 0;
+
+  const TPA_WAIT_TIMEOUT_MS = 48000;
+  const TPA_MANUAL_COOLDOWN_MS = 12000;
+  const TPA_AUTO_DELIVERY_COOLDOWN_MS = 65000;
+  const TPA_AUTO_DISTANCE_THRESHOLD = 85;
+
+  function safeServerSlashCommand(cmdLine) {
+    if (!bot || typeof bot.chat !== 'function') return false;
+    const clean = String(cmdLine || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim();
+    if (!clean.startsWith('/')) return false;
+    try {
+      bot.chat(clean);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function isTrustedForTpa(playerName) {
+    if (!playerName || !PLAYER_NAME_REGEX.test(playerName)) return false;
+    const lower = playerName.toLowerCase();
+    // 1. Luôn tin cậy chủ bot được khai báo trong COMMAND_OWNERS
+    if (ownerSet.size > 0 && ownerSet.has(lower)) return true;
+    // 2. Tin cậy người đang có nhiệm vụ hoạt động với bot (VD: đang nhờ đào hoặc gọi đến)
+    if (activeTask?.requester && activeTask.requester.toLowerCase() === lower) return true;
+    // 3. Tin cậy người vừa gửi lệnh hợp lệ gần nhất trong vòng 10 phút (kể cả khi COMMAND_OWNERS để trống)
+    if (
+      lastTrustedRequester &&
+      lastTrustedRequester.lower === lower &&
+      Date.now() - lastTrustedRequester.at <= 10 * 60 * 1000
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function sendTpaRequestToPlayer(targetName, { autoMode = false } = {}) {
+    if (!targetName || !PLAYER_NAME_REGEX.test(targetName)) {
+      return { ok: false, error: 'Tên người chơi không hợp lệ để gửi /tpa.' };
+    }
+    if (bot.username && targetName.toLowerCase() === String(bot.username).toLowerCase()) {
+      return { ok: false, error: 'Không thể tự gửi /tpa cho chính bot.' };
+    }
+    if (tpaServerUnsupported) {
+      return { ok: false, error: 'Server hiện không hỗ trợ hoặc đã khóa quyền dùng /tpa.' };
+    }
+
+    const now = Date.now();
+    const key = targetName.toLowerCase();
+    const cooldown = autoMode ? TPA_AUTO_DELIVERY_COOLDOWN_MS : TPA_MANUAL_COOLDOWN_MS;
+    const prevAt = lastTpaSentByTarget.get(key) || 0;
+    if (now - prevAt < cooldown) {
+      const waitSec = Math.max(1, Math.ceil((cooldown - (now - prevAt)) / 1000));
+      return {
+        ok: false,
+        cooldown: true,
+        error: `Vừa gửi /tpa cho ${targetName} rồi, vui lòng đợi ${waitSec} giây trước khi gửi lại.`,
+      };
+    }
+
+    const sent = safeServerSlashCommand(`/tpa ${targetName}`);
+    if (!sent) {
+      return { ok: false, error: 'Không thể gửi lệnh /tpa lên máy chủ lúc này.' };
+    }
+    lastTpaSentByTarget.set(key, now);
+    return { ok: true, sentAt: now };
+  }
+
+  function startStandaloneTpaWait(targetName, pos, now, reasonText = '') {
+    clearCmdPath();
+    try {
+      bot.clearControlStates();
+    } catch {
+      // ignore
+    }
+    activeTask = {
+      id: nextTaskId++,
+      type: 'tpa_wait',
+      state: 'waiting_tpa',
+      summary: `Đang đứng yên chờ ${targetName} chấp nhận /tpa (/tpaccept)`,
+      targetPlayer: targetName,
+      requester: targetName,
+      goalPos: { x: pos.x, y: pos.y, z: pos.z },
+      tpaOriginPos: { x: pos.x, y: pos.y, z: pos.z },
+      tpaSentAt: now,
+      tpaExpiresAt: now + TPA_WAIT_TIMEOUT_MS,
+      startedAt: now,
+    };
+    log('TPA', `Đã gửi /tpa ${targetName}${reasonText ? ` (${reasonText})` : ''} — đứng yên chờ chấp nhận tối đa ${Math.round(TPA_WAIT_TIMEOUT_MS / 1000)}s.`);
+    notifyChanged();
+  }
+
+  function updateHomeToCurrentPos(pos) {
+    if (!pos || typeof setHomePos !== 'function') return;
+    setHomePos({
+      x: Math.floor(pos.x) + 0.5,
+      y: Math.floor(pos.y),
+      z: Math.floor(pos.z) + 0.5,
+    });
+  }
 
   function safeWhisper(playerName, text, bypassThrottle = false) {
     if (!playerName || !PLAYER_NAME_REGEX.test(playerName)) return false;
@@ -717,6 +857,89 @@ function createCommandEngine(bot, deps) {
     updateKnownPlayers();
     const pos = bot.entity.position;
     const now = Date.now();
+    if (sender && PLAYER_NAME_REGEX.test(sender)) {
+      lastTrustedRequester = { name: sender, lower: sender.toLowerCase(), at: now };
+    }
+
+    if (parsed.action === 'tpa') {
+      const requestedName = parsed.targetPlayer || sender || primaryOwnerName || null;
+      const found = findOnlinePlayerEntry(requestedName);
+      if (!found) {
+        const errMsg = requestedName
+          ? `Không thấy người chơi "${requestedName}" đang online để gửi /tpa.`
+          : 'Không rõ cần /tpa sang ai. Hãy gõ !tpa <tên_người_chơi>.';
+        log('TPA', errMsg);
+        return { ok: false, error: errMsg };
+      }
+
+      const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: false });
+      if (!sendRes.ok) {
+        log('TPA', sendRes.error);
+        return { ok: false, error: sendRes.error };
+      }
+
+      startStandaloneTpaWait(found.name, pos, now, 'yêu cầu trực tiếp !tpa');
+      // Nếu người gọi từ Web hoặc gọi giùm cho người chơi khác -> nhắn riêng luôn cho người nhận biết để /tpaccept
+      if (!fromChat || (sender && sender.toLowerCase() !== found.name.toLowerCase())) {
+        safeWhisper(
+          found.name,
+          'Tôi đã gửi yêu cầu /tpa sang chỗ bạn, hãy gõ /tpaccept để đồng ý (hoặc /tpdeny để từ chối).',
+          true
+        );
+      }
+      return {
+        ok: true,
+        message: `Đã gửi /tpa sang ${found.name} và đứng yên chờ bạn gõ /tpaccept (hoặc /tpdeny để từ chối).`,
+      };
+    }
+
+    if (parsed.action === 'tpaccept') {
+      safeServerSlashCommand('/tpaccept');
+      clearCmdPath();
+      try {
+        bot.clearControlStates();
+      } catch {
+        // ignore
+      }
+      // Đứng yên 7 giây tránh bị server hủy warm-up dịch chuyển
+      activeTask = {
+        id: nextTaskId++,
+        type: 'tpa_wait',
+        state: 'waiting_tpa',
+        summary: 'Đã chấp nhận /tpaccept — đứng yên chờ dịch chuyển',
+        targetPlayer: sender || primaryOwnerName || null,
+        requester: sender || primaryOwnerName || null,
+        goalPos: { x: pos.x, y: pos.y, z: pos.z },
+        tpaOriginPos: { x: pos.x, y: pos.y, z: pos.z },
+        tpaSentAt: now,
+        tpaExpiresAt: now + 8000,
+        isIncomingAccept: true,
+        startedAt: now,
+      };
+      log('TPA', `Đã gửi /tpaccept theo lệnh của ${sender || 'Web Console'} — đứng yên chờ hoàn tất.`);
+      notifyChanged();
+      return { ok: true, message: 'Đã gõ /tpaccept và đứng yên chờ dịch chuyển.' };
+    }
+
+    if (parsed.action === 'tpdeny') {
+      safeServerSlashCommand('/tpdeny');
+      log('TPA', `Đã gửi /tpdeny theo lệnh của ${sender || 'Web Console'}.`);
+      return { ok: true, message: 'Đã từ chối yêu cầu dịch chuyển (/tpdeny).' };
+    }
+
+    if (parsed.action === 'tpcancel') {
+      safeServerSlashCommand('/tpacancel');
+      if (activeTask && activeTask.type === 'tpa_wait') {
+        cancelTask('Đã hủy yêu cầu /tpa theo lệnh');
+      } else if (activeTask && activeTask.type === 'mine' && activeTask.state === 'delivering_tpa') {
+        activeTask.state = 'delivering';
+        activeTask.tpaSentAt = 0;
+        activeTask.summary = `Mang ${activeTask.collected} ${activeTask.blockName} về giao cho ${activeTask.requester || 'người chơi'}`;
+        notifyChanged();
+      }
+      log('TPA', 'Đã gửi /tpacancel để hủy yêu cầu dịch chuyển.');
+      return { ok: true, message: 'Đã hủy yêu cầu /tpa đang chờ.' };
+    }
 
     if (parsed.action === 'stop') {
       const hadTask = Boolean(activeTask && activeTask.type !== 'hold');
@@ -865,10 +1088,33 @@ function createCommandEngine(bot, deps) {
         ? { x: targetEnt.position.x, y: targetEnt.position.y, z: targetEnt.position.z }
         : lastKnownPlayerPositions.get(found.name.toLowerCase()) || null;
 
-      if (!knownPos) {
-        const errMsg = `Thấy "${found.name}" đang online nhưng ở quá xa tầm tải chunk của bot. Hãy lại gần hơn hoặc dùng lệnh !goto <x> <z>.`;
-        log('CMD', errMsg);
-        return { ok: false, error: errMsg };
+      const distToKnown = knownPos ? Math.hypot(knownPos.x - pos.x, knownPos.z - pos.z) : Infinity;
+
+      // Nếu người yêu cầu đang online nhưng NGOÀI tầm tải chunk HOẶC quá xa (> 85 block) -> tự động gửi /tpa sang!
+      if (!knownPos || distToKnown > TPA_AUTO_DISTANCE_THRESHOLD) {
+        if (!tpaServerUnsupported) {
+          const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: false });
+          if (sendRes.ok) {
+            const distNote = Number.isFinite(distToKnown) ? `cách ${Math.round(distToKnown)} block` : 'ngoài tầm tải chunk';
+            startStandaloneTpaWait(found.name, pos, now, `tự động nâng cấp !den (${distNote})`);
+            if (!fromChat || (sender && sender.toLowerCase() !== found.name.toLowerCase())) {
+              safeWhisper(
+                found.name,
+                'Bạn đang ở quá xa để đi bộ, tôi đã gửi /tpa sang chỗ bạn — hãy gõ /tpaccept để đồng ý nhé!',
+                true
+              );
+            }
+            return {
+              ok: true,
+              message: `Bạn đang ở quá xa (${distNote}) nên tôi đã gửi /tpa sang chỗ bạn. Hãy gõ /tpaccept để tôi dịch chuyển qua ngay!`,
+            };
+          }
+        }
+        if (!knownPos) {
+          const errMsg = `Thấy "${found.name}" đang online nhưng ở quá xa tầm tải chunk và chưa gửi được /tpa. Hãy dùng !tpa ${found.name} hoặc !goto <x> <z>.`;
+          log('CMD', errMsg);
+          return { ok: false, error: errMsg };
+        }
       }
 
       activeTask = {
@@ -996,7 +1242,11 @@ function createCommandEngine(bot, deps) {
       activeTask.requester &&
       player.username.toLowerCase() === activeTask.requester.toLowerCase()
     ) {
-      if (activeTask.state === 'delivering') {
+      if (activeTask.type === 'tpa_wait') {
+        cancelTask(`${activeTask.requester} vừa thoát server — hủy chờ /tpa`);
+        return;
+      }
+      if (activeTask.state === 'delivering' || activeTask.state === 'delivering_tpa') {
         enterWaitingForOfflineRequester('thoát khỏi server giữa lúc đang giao đồ');
       } else if (activeTask.type === 'mine') {
         log(
@@ -1004,6 +1254,195 @@ function createCommandEngine(bot, deps) {
           `Lưu ý: ${activeTask.requester} vừa thoát server. Bot vẫn tiếp tục đào và sẽ giữ an toàn vật phẩm trong kho đồ chờ quay lại.`
         );
       }
+    }
+  }
+
+  /**
+   * Lắng nghe thông báo hệ thống (messagestr) từ plugin TPA trên server (EssentialsX / CMI / bản Việt hóa):
+   *  - Phát hiện yêu cầu /tpahere hoặc /tpa gửi TỚI bot -> CHỈ tự đồng ý cho chủ bot hoặc người đang giao nhiệm vụ (chống bẫy/grief!).
+   *  - Phát hiện bị từ chối (/tpdeny), hết hạn, hoặc server không có lệnh /tpa để thoát trạng thái đứng chờ ngay.
+   */
+  function onServerMessage(rawMessage) {
+    if (!isAlive() || isShuttingDown()) return;
+    const raw = String(rawMessage || '').trim();
+    if (!raw || raw.length > 260) return;
+
+    // Bỏ mã màu Minecraft nếu có (§a, §f...)
+    const cleaned = raw.replace(/§[0-9a-fk-or]/gi, '').trim();
+    const norm = stripDiacriticsLower(cleaned);
+    const now = Date.now();
+
+    // 1. Kiểm tra nếu bot vừa gửi /tpa mà server báo không có lệnh / thiếu quyền
+    const recentlySentTpa = Boolean(
+      activeTask &&
+        (activeTask.state === 'waiting_tpa' || activeTask.state === 'delivering_tpa') &&
+        activeTask.tpaSentAt &&
+        now - activeTask.tpaSentAt <= 4500
+    );
+    if (
+      recentlySentTpa &&
+      (norm.includes('unknown command') ||
+        norm.includes('khong co lenh') ||
+        norm.includes('lenh khong ton tai') ||
+        norm.includes('no permission') ||
+        norm.includes('khong co quyen'))
+    ) {
+      tpaServerUnsupported = true;
+      const req = activeTask.requester;
+      log('TPA', `Server báo không hỗ trợ hoặc chưa mở quyền /tpa ("${cleaned}").`);
+      if (req) {
+        safeWhisper(req, 'Server không hỗ trợ hoặc khóa quyền /tpa cho tôi, tôi sẽ chuyển sang đi bộ bình thường.', true);
+      }
+      if (activeTask.type === 'tpa_wait') {
+        cancelTask('Server không hỗ trợ /tpa');
+      } else if (activeTask.type === 'mine') {
+        activeTask.state = 'delivering';
+        activeTask.tpaSentAt = 0;
+        activeTask.summary = `Mang ${activeTask.collected} ${activeTask.blockName} về giao cho ${req || 'người chơi'}`;
+        notifyChanged();
+      }
+      return;
+    }
+
+    // 2. Phát hiện yêu cầu /tpa bot gửi ĐI bị từ chối hoặc hết hạn
+    if (
+      activeTask &&
+      (activeTask.state === 'waiting_tpa' || activeTask.state === 'delivering_tpa') &&
+      (norm.includes('denied your teleport') ||
+        norm.includes('has denied your request') ||
+        norm.includes('tu choi yeu cau dich chuyen') ||
+        norm.includes('da tu choi tpa') ||
+        norm.includes('teleport request timed out') ||
+        norm.includes('yeu cau dich chuyen da het han'))
+    ) {
+      const req = activeTask.requester;
+      const wasDenied = norm.includes('denied') || norm.includes('tu choi');
+      log('TPA', wasDenied ? `${req || 'Người chơi'} đã từ chối yêu cầu /tpa.` : 'Yêu cầu /tpa đã hết hạn.');
+      if (activeTask.type === 'tpa_wait') {
+        if (req) {
+          safeWhisper(
+            req,
+            wasDenied
+              ? 'Đã nhận từ chối /tpa, tôi quay lại chế độ bình thường.'
+              : 'Yêu cầu /tpa đã hết hạn, tôi quay lại chế độ bình thường.',
+            true
+          );
+        }
+        cancelTask(wasDenied ? 'Người chơi từ chối /tpa' : 'Hết hạn chờ /tpa');
+      } else if (activeTask.type === 'mine') {
+        activeTask.state = 'delivering';
+        activeTask.tpaSentAt = 0;
+        activeTask.tpaDeclinedUntil = now + TPA_AUTO_DELIVERY_COOLDOWN_MS;
+        activeTask.summary = `Mang ${activeTask.collected} ${activeTask.blockName} về giao cho ${req || 'người chơi'}`;
+        if (req) {
+          safeWhisper(
+            req,
+            wasDenied
+              ? `Bạn đã từ chối /tpa — tôi vẫn giữ an toàn ${activeTask.collected} ${activeTask.blockName} trong túi chờ bạn gọi !ve.`
+              : `Hết hạn /tpa — tôi vẫn giữ an toàn ${activeTask.collected} ${activeTask.blockName} trong túi đồ.`,
+            true
+          );
+        }
+        notifyChanged();
+      }
+      return;
+    }
+
+    // 3. Phát hiện người chơi khác gửi /tpahere hoặc /tpa TỚI bot
+    const looksLikeIncomingTpaHere =
+      norm.includes('requested that you teleport to them') ||
+      norm.includes('wants you to teleport to them') ||
+      norm.includes('muon dich chuyen ban den') ||
+      norm.includes('moi ban dich chuyen den');
+
+    const looksLikeIncomingTpaToMe =
+      !looksLikeIncomingTpaHere &&
+      (norm.includes('has requested to teleport to you') ||
+        norm.includes('wants to teleport to you') ||
+        norm.includes('muon dich chuyen den ban') ||
+        norm.includes('muon dich chuyen toi ban') ||
+        norm.includes('muon tpa den ban'));
+
+    if (!looksLikeIncomingTpaHere && !looksLikeIncomingTpaToMe) return;
+    if (now - lastIncomingTpaActionAt < 2500) return;
+
+    // Trích tên người chơi đang online xuất hiện trong dòng thông báo (ưu tiên khớp đúng tên trong bot.players)
+    let senderName = null;
+    if (bot.players) {
+      const tokens = cleaned.match(/[A-Za-z0-9_]{3,16}/g) || [];
+      for (const tok of tokens) {
+        if (bot.username && tok.toLowerCase() === String(bot.username).toLowerCase()) continue;
+        const found = findOnlinePlayerEntry(tok);
+        if (found) {
+          senderName = found.name;
+          break;
+        }
+      }
+    }
+
+    if (!senderName) return;
+    lastIncomingTpaActionAt = now;
+
+    if (isTrustedForTpa(senderName)) {
+      safeServerSlashCommand('/tpaccept');
+      const pos = bot.entity?.position;
+      log(
+        'TPA',
+        `Nhận ${looksLikeIncomingTpaHere ? '/tpahere' : '/tpa'} từ người tin cậy (${senderName}) — tự động /tpaccept!`
+      );
+      safeWhisper(
+        senderName,
+        looksLikeIncomingTpaHere
+          ? 'Đã tự động đồng ý /tpahere của bạn, tôi đang đứng yên chờ dịch chuyển qua!'
+          : 'Đã tự động đồng ý /tpa để bạn dịch chuyển tới chỗ tôi!',
+        true
+      );
+
+      // Nếu là /tpahere (bot sắp bị dịch chuyển) -> đứng yên 7 giây chờ warm-up để không bị hủy TP!
+      if (looksLikeIncomingTpaHere && pos) {
+        if (activeTask && activeTask.type === 'mine' && (activeTask.state === 'delivering' || activeTask.state === 'waiting_requester')) {
+          activeTask.state = 'delivering_tpa';
+          activeTask.tpaOriginPos = { x: pos.x, y: pos.y, z: pos.z };
+          activeTask.tpaSentAt = now;
+          activeTask.tpaExpiresAt = now + 9000;
+          activeTask.summary = `Đã nhận /tpahere của ${senderName} — đứng yên chờ sang giao ${activeTask.collected} ${activeTask.blockName}`;
+          notifyChanged();
+        } else if (!activeTask || activeTask.type === 'hold' || activeTask.type === 'tpa_wait') {
+          clearCmdPath();
+          try {
+            bot.clearControlStates();
+          } catch {
+            // ignore
+          }
+          activeTask = {
+            id: nextTaskId++,
+            type: 'tpa_wait',
+            state: 'waiting_tpa',
+            summary: `Đã nhận /tpahere từ ${senderName} — đứng yên chờ dịch chuyển`,
+            targetPlayer: senderName,
+            requester: senderName,
+            goalPos: { x: pos.x, y: pos.y, z: pos.z },
+            tpaOriginPos: { x: pos.x, y: pos.y, z: pos.z },
+            tpaSentAt: now,
+            tpaExpiresAt: now + 9000,
+            isIncomingAccept: true,
+            startedAt: now,
+          };
+          notifyChanged();
+        }
+      }
+    } else {
+      // BẢO MẬT: KHÔNG BAO GIỜ tự đồng ý /tpahere hoặc /tpa từ người lạ (tránh bẫy lava / cướp đồ!)
+      safeServerSlashCommand('/tpdeny');
+      log(
+        'TPA',
+        `Từ chối ${looksLikeIncomingTpaHere ? '/tpahere' : '/tpa'} từ người lạ (${senderName}) để chống bẫy.`
+      );
+      safeWhisper(
+        senderName,
+        'Từ chối: Chỉ chủ bot hoặc người đang giao nhiệm vụ mới được dùng /tpa hay /tpahere với tôi.',
+        true
+      );
     }
   }
 
@@ -1458,6 +1897,77 @@ function createCommandEngine(bot, deps) {
     }
 
     // -------------------------------------------------------------------------
+    // 0b. Lệnh ĐỨNG YÊN CHỜ /TPA (!tpa, !den ở xa, hoặc sau /tpaccept) — giữ yên chân chống hủy warm-up!
+    // -------------------------------------------------------------------------
+    if (activeTask.type === 'tpa_wait') {
+      bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('jump', false);
+      clearCmdPath();
+
+      const origin = activeTask.tpaOriginPos;
+      const jumpedDist = origin
+        ? Math.hypot(pos.x - origin.x, pos.z - origin.z)
+        : 0;
+      const jumpedY = origin ? Math.abs(pos.y - origin.y) : 0;
+
+      const targetEntry = activeTask.targetPlayer
+        ? findOnlinePlayerEntry(activeTask.targetPlayer)
+        : null;
+      const targetPos = targetEntry?.player?.entity?.position || null;
+      const nearTargetNow =
+        Boolean(targetPos) &&
+        Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z) <= 4.2 &&
+        now - (activeTask.tpaSentAt || 0) >= 1200;
+
+      if (jumpedDist >= 10 || jumpedY >= 8 || nearTargetNow) {
+        const who = activeTask.targetPlayer || activeTask.requester;
+        updateHomeToCurrentPos(pos);
+        log(
+          'TPA',
+          `Dịch chuyển /tpa thành công tới (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)}) — đã cập nhật điểm neo khu vực mới!`
+        );
+        if (who) {
+          safeWhisper(
+            who,
+            'Đã dịch chuyển sang chỗ bạn thành công! Gõ !stop nếu muốn tôi đứng yên nhận đồ.',
+            true
+          );
+        }
+        activeTask = null;
+        clearCmdPath();
+        notifyChanged();
+        return true;
+      }
+
+      if (now >= (activeTask.tpaExpiresAt || 0)) {
+        const who = activeTask.targetPlayer || activeTask.requester;
+        if (!activeTask.isIncomingAccept) {
+          safeServerSlashCommand('/tpacancel');
+          log('TPA', `Hết thời gian chờ ${who || 'người chơi'} chấp nhận /tpa — quay lại chế độ bình thường.`);
+          if (who) {
+            safeWhisper(
+              who,
+              'Hết thời gian chờ /tpaccept, tôi đã hủy yêu cầu /tpa và quay lại bình thường.',
+              true
+            );
+          }
+        } else {
+          log('TPA', 'Hết thời gian chờ warm-up /tpaccept — tiếp tục hoạt động bình thường.');
+        }
+        activeTask = null;
+        clearCmdPath();
+        notifyChanged();
+        return true;
+      }
+
+      return true;
+    }
+
+    // -------------------------------------------------------------------------
     // A. Lệnh đi tới tọa độ / hướng (!goto, !di)
     // -------------------------------------------------------------------------
     if (activeTask.type === 'goto') {
@@ -1564,6 +2074,58 @@ function createCommandEngine(bot, deps) {
         return true;
       }
 
+      // C.2a. Trạng thái ĐANG ĐỨNG YÊN CHỜ /TPA ĐỂ GIAO ĐỒ NHANH KHI NGƯỜI YÊU CẦU Ở XA
+      if (activeTask.state === 'delivering_tpa') {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('back', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('jump', false);
+        clearCmdPath();
+
+        const found = findOnlinePlayerEntry(activeTask.requester);
+        if (!found) {
+          enterWaitingForOfflineRequester('thoát khỏi server');
+          return true;
+        }
+
+        const origin = activeTask.tpaOriginPos;
+        const jumpedDist = origin ? Math.hypot(pos.x - origin.x, pos.z - origin.z) : 0;
+        const jumpedY = origin ? Math.abs(pos.y - origin.y) : 0;
+        const targetPos = found.player?.entity?.position || null;
+        const nearTargetNow =
+          Boolean(targetPos) && Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z) <= 6.0;
+
+        if (jumpedDist >= 10 || jumpedY >= 8 || nearTargetNow) {
+          updateHomeToCurrentPos(pos);
+          activeTask.state = 'delivering';
+          activeTask.tpaSentAt = 0;
+          activeTask.summary = `Đã /tpa sang ${found.name} — đang giao ${activeTask.collected} ${activeTask.blockName}`;
+          log('TPA', `Đã dịch chuyển sang gần ${found.name} — tiến hành giao ${activeTask.collected} ${activeTask.blockName}!`);
+          notifyChanged();
+          return true;
+        }
+
+        if (now >= (activeTask.tpaExpiresAt || 0)) {
+          safeServerSlashCommand('/tpacancel');
+          activeTask.state = 'delivering';
+          activeTask.tpaSentAt = 0;
+          activeTask.tpaDeclinedUntil = now + TPA_AUTO_DELIVERY_COOLDOWN_MS;
+          activeTask.summary = `Mang ${activeTask.collected} ${activeTask.blockName} về giao cho ${found.name}`;
+          log('TPA', `Hết thời gian chờ ${found.name} chấp nhận /tpa giao đồ — chuyển về đi bộ/giữ đồ an toàn.`);
+          safeWhisper(
+            found.name,
+            `Hết thời gian chờ /tpaccept — tôi vẫn giữ an toàn ${activeTask.collected} ${activeTask.blockName} trong túi chờ bạn gọi !ve.`,
+            true
+          );
+          notifyChanged();
+          return true;
+        }
+
+        return true;
+      }
+
       // C.2. Trạng thái ĐANG QUAY VỀ GIAO ĐỒ
       if (activeTask.state === 'delivering') {
         const found = findOnlinePlayerEntry(activeTask.requester);
@@ -1587,11 +2149,55 @@ function createCommandEngine(bot, deps) {
             return true;
           }
 
+          // Nếu người yêu cầu ở rất xa (> 85 block) -> tự động xin /tpa để giao nhanh an toàn!
+          if (
+            dist3D > TPA_AUTO_DISTANCE_THRESHOLD &&
+            !tpaServerUnsupported &&
+            now >= (activeTask.tpaDeclinedUntil || 0)
+          ) {
+            const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: true });
+            if (sendRes.ok) {
+              activeTask.state = 'delivering_tpa';
+              activeTask.tpaOriginPos = { x: pos.x, y: pos.y, z: pos.z };
+              activeTask.tpaSentAt = now;
+              activeTask.tpaExpiresAt = now + TPA_WAIT_TIMEOUT_MS;
+              activeTask.summary = `Đã gửi /tpa sang ${found.name} để giao ${activeTask.collected} ${activeTask.blockName} (chờ /tpaccept)`;
+              log('TPA', `Người nhận ${found.name} ở cách ${Math.round(dist3D)} block — tự động gửi /tpa giao đồ!`);
+              safeWhisper(
+                found.name,
+                `Đã đào xong ${activeTask.collected} ${activeTask.blockName} nhưng bạn đang ở xa — tôi đã gửi /tpa sang bạn, gõ /tpaccept để nhận đồ!`,
+                true
+              );
+              notifyChanged();
+              return true;
+            }
+          }
+
           navigateTowardTarget(pos, activeTask.goalPos, now, 2.3);
           return true;
         }
 
-        // Người chơi online nhưng nằm ngoài tầm render chunk -> quay về vị trí cuối biết được của họ
+        // Người chơi online nhưng nằm ngoài tầm render chunk -> tự động gửi /tpa sang để giao tận tay!
+        if (!tpaServerUnsupported && now >= (activeTask.tpaDeclinedUntil || 0)) {
+          const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: true });
+          if (sendRes.ok) {
+            activeTask.state = 'delivering_tpa';
+            activeTask.tpaOriginPos = { x: pos.x, y: pos.y, z: pos.z };
+            activeTask.tpaSentAt = now;
+            activeTask.tpaExpiresAt = now + TPA_WAIT_TIMEOUT_MS;
+            activeTask.summary = `Đã gửi /tpa sang ${found.name} để giao ${activeTask.collected} ${activeTask.blockName} (chờ /tpaccept)`;
+            log('TPA', `Người nhận ${found.name} ngoài tầm render chunk — tự động gửi /tpa giao đồ!`);
+            safeWhisper(
+              found.name,
+              `Đã đào xong ${activeTask.collected} ${activeTask.blockName} nhưng bạn đang ở xa — tôi đã gửi /tpa sang bạn, gõ /tpaccept để nhận đồ!`,
+              true
+            );
+            notifyChanged();
+            return true;
+          }
+        }
+
+        // Fallback nếu không gửi được /tpa -> quay về vị trí cuối biết được của họ
         const fallbackPos =
           activeTask.requesterLastPos ||
           lastKnownPlayerPositions.get(found.name.toLowerCase()) ||
@@ -1709,6 +2315,7 @@ function createCommandEngine(bot, deps) {
     executeCommand,
     onPlayerJoined,
     onPlayerLeft,
+    onServerMessage,
     tick,
     isBusy,
     getPublicState,
