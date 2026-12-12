@@ -1838,16 +1838,32 @@ function attachSmartBehaviors(bot) {
   const MAP_ZOMBIE_NAMES = new Set(['zombie', 'husk', 'drowned', 'zombie_villager']);
   const MAP_HOSTILE_NAMES = new Set([
     'skeleton',
+    'stray',
+    'bogged',
     'spider',
     'cave_spider',
     'enderman',
     'witch',
     'pillager',
+    'vindicator',
+    'evoker',
+    'illusioner',
+    'vex',
+    'ravager',
+    'warden',
+    'wither_skeleton',
+    'piglin_brute',
+    'zoglin',
     'slime',
+    'magma_cube',
     'phantom',
     'drowned',
-    'stray',
     'blaze',
+    'breeze',
+    'guardian',
+    'elder_guardian',
+    'ghast',
+    'shulker',
   ]);
   const MAP_GRID_RADIUS = 12;
   let cachedGridStr = '';
