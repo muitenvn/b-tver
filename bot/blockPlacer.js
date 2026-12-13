@@ -294,7 +294,7 @@ function hasPlaceableBlock(bot, options = {}) {
  * Đặt khối an toàn không treo 5 giây như bot.placeBlock mặc định của Mineflayer.
  * Dùng cho di chuyển (leo cột, bắc cầu, bậc đệm): chờ đủ nhịp phản hồi server (mặc định 450ms) để không cắt sớm khi ping cao.
  */
-async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 450) {
+async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 450, forceLook = true) {
   if (!bot || !refBlock) return false;
   const vec =
     faceVec && typeof faceVec.plus === 'function'
@@ -303,7 +303,7 @@ async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 450) {
   try {
     if (typeof bot._genericPlace === 'function') {
       await Promise.race([
-        bot._genericPlace(refBlock, vec, { forceLook: true, swingArm: 'right' }),
+        bot._genericPlace(refBlock, vec, { forceLook, swingArm: 'right' }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('place_timeout')), timeoutMs)),
       ]);
       return true;
@@ -319,6 +319,30 @@ async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 450) {
     return false;
   }
   return false;
+}
+
+/**
+ * Chờ qua 1 nhịp vật lý thực tế (physicsTick + 5ms) để gói position mới nhất chắc chắn đã gửi lên server trước khi đặt khối.
+ */
+function waitAfterPhysicsTick(bot, fallbackMs = 25) {
+  if (bot && bot._client && typeof bot.once === 'function') {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (typeof bot.removeListener === 'function') {
+          bot.removeListener('physicsTick', onTick);
+        }
+        setTimeout(resolve, 5);
+      };
+      const onTick = () => finish();
+      const timer = setTimeout(finish, 60);
+      bot.once('physicsTick', onTick);
+    });
+  }
+  return sleep(fallbackMs);
 }
 
 /**
@@ -701,17 +725,32 @@ function createBlockPlacer(bot, deps) {
 
       if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
 
-      // 3. Cầm khối vào tay & chờ server đồng bộ slot cầm tay + góc nhìn thẳng xuống
+      // 3. Cầm khối vào tay & chờ server đồng bộ slot cầm tay + góc nhìn thẳng xuống mặt trên khối nền
       await equipBlockCalmly(bot, item);
 
-      // QUAN TRỌNG: Trong Mineflayer, -Math.PI / 2 là nhìn THẲNG XUỐNG CHÂN (+Math.PI / 2 là nhìn lên trời!)
-      const downPitch = -Math.PI / 2 + 0.02;
+      const refBlock = getBlockSafe(bot, bx, by - 1, bz);
+      if (!refBlock || !isSolidBlock(refBlock)) return false;
+
+      // Nhìn chuẩn thẳng vào tâm mặt trên khối nền trước khi nhảy (và chờ 2 tick để server nhận đúng góc nhìn)
+      const topCenter = new Vec3(bx + 0.5, by, bz + 0.5);
       const curYaw = bot.entity ? bot.entity.yaw : 0;
+      const downPitch = -Math.PI / 2 + 0.02;
       setLookTarget(curYaw, downPitch);
-      await bot.look(curYaw, downPitch, true).catch(() => {});
-      await sleep(85);
+      if (typeof bot.lookAt === 'function') {
+        await bot.lookAt(topCenter, true).catch(() => {});
+      } else {
+        await bot.look(curYaw, downPitch, true).catch(() => {});
+      }
+      await sleep(95);
 
       if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+
+      // Bảo vệ chống cướp tay cầm: đảm bảo ngay trước lúc nhảy bot vẫn đang cầm đúng khối xây dựng
+      if (bot.heldItem?.name !== item.name) {
+        const reItem = findPlaceableBlock(bot, { allowGravity: true });
+        if (!reItem) return false;
+        await equipBlockCalmly(bot, reItem);
+      }
 
       // Chờ chân chạm đất chắc chắn trước khi bật nhảy
       if (!bot.entity.onGround) {
@@ -720,18 +759,28 @@ function createBlockPlacer(bot, deps) {
       }
 
       const startY = bot.entity.position.y;
-      const refBlock = getBlockSafe(bot, bx, by - 1, bz);
-      if (!refBlock || !isSolidBlock(refBlock)) return false;
+      const targetTopY = by + 1.0;
 
-      // 4. Bật nhảy & CHỜ CHÂN THOÁT HẲN KHỎI Ô KHỐI (>= startY + 1.01) mới đặt — tránh server từ chối vì chân còn kẹt trong khối!
+      // 4. Bật nhảy đúng 1 nhịp, đồng bộ theo physicsTick để gói position(y >= by + 1.08) đi trước gói block_place!
       bot.setControlState('jump', true);
 
       let placed = false;
       let attempts = 0;
+      let releasedJump = false;
+      let maxObservedY = startY;
       const jumpStart = Date.now();
-      while (Date.now() - jumpStart < 620 && attempts < 3) {
-        await sleep(25);
+      while (Date.now() - jumpStart < 620 && attempts < 2) {
+        await waitAfterPhysicsTick(bot, 25);
         if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
+
+        const curY = bot.entity.position.y;
+        if (curY > maxObservedY) maxObservedY = curY;
+
+        // Nhả phím nhảy ngay sau khi cất cánh để đi hết đúng 1 vòng cung nhảy (tránh tự bật nhảy đúp)
+        if (!releasedJump && curY - startY > 0.25) {
+          bot.setControlState('jump', false);
+          releasedJump = true;
+        }
 
         // Nếu khối đã kịp xuất hiện từ nhịp đặt trước -> hoàn tất ngay!
         const liveBlk = getBlockSafe(bot, bx, by, bz);
@@ -740,11 +789,19 @@ function createBlockPlacer(bot, deps) {
           break;
         }
 
-        const rise = bot.entity.position.y - startY;
-        const minClearance = attempts === 0 ? 1.01 : 0.96;
-        if (rise >= minClearance) {
+        // Chân phải thoát hẳn lên trên mặt đỉnh của khối cần đặt (>= by + 1.08 ở nhịp 1, >= by + 1.04 ở nhịp 2)
+        const feetAboveTop = curY - targetTopY;
+        const minClearance = attempts === 0 ? 0.08 : 0.04;
+        if (feetAboveTop >= minClearance) {
+          if (bot.heldItem?.name !== item.name) {
+            const fixItem = findPlaceableBlock(bot, { allowGravity: true });
+            if (fixItem && typeof bot.equip === 'function') {
+              await bot.equip(fixItem, 'hand').catch(() => {});
+            }
+          }
           attempts++;
-          const ok = await placeFaceFastNoHang(bot, refBlock, new Vec3(0, 1, 0), 340);
+          // Truyền forceLook: 'ignore' vì góc nhìn thẳng xuống đã đồng bộ sẵn với server -> không bị giật yaw lệch tick!
+          const ok = await placeFaceFastNoHang(bot, refBlock, new Vec3(0, 1, 0), 340, 'ignore');
           if (ok) {
             placed = true;
             const confirmedNow = getBlockSafe(bot, bx, by, bz);
@@ -752,22 +809,22 @@ function createBlockPlacer(bot, deps) {
               break;
             }
           }
-          await sleep(45);
+          await sleep(85);
         }
       }
 
       bot.setControlState('jump', false);
 
-      // 5. Chờ gói blockUpdate từ server xác nhận khối thật sự đã nằm dưới chân (tối đa 260ms)
-      const blockConfirmed = await waitForSolidBlockAt(bot, bx, by, bz, 260);
+      // 5. Chờ gói blockUpdate từ server xác nhận khối thật sự đã nằm dưới chân (tối đa 280ms)
+      const blockConfirmed = await waitForSolidBlockAt(bot, bx, by, bz, 280);
       const actuallyClimbed =
         blockConfirmed ||
-        Boolean(bot.entity?.position && bot.entity.position.y >= startY + 0.85 && bot.entity.onGround);
+        Boolean(bot.entity?.position && bot.entity.position.y >= targetTopY - 0.12 && bot.entity.onGround);
 
       if ((placed || blockConfirmed) && actuallyClimbed) {
-        // Đợi chân đáp gọn xuống mặt khối mới (tối đa 220ms) để nhịp leo kế tiếp ổn định
+        // Đợi chân đáp gọn xuống mặt khối mới (tối đa 240ms) để nhịp leo kế tiếp ổn định
         const landWait = Date.now();
-        while (!bot.entity?.onGround && Date.now() - landWait < 220) {
+        while (!bot.entity?.onGround && Date.now() - landWait < 240) {
           if (!isAlive() || isShuttingDown()) break;
           await sleep(25);
         }
@@ -777,10 +834,14 @@ function createBlockPlacer(bot, deps) {
         return true;
       }
 
-      recordFailure(
-        attempts === 0 ? 'nhảy chưa thoát khỏi ô khối' : placed ? 'máy chủ hoàn tác khối' : 'đặt khối thất bại',
-        { x: bx, y: by, z: bz }
-      );
+      const failReason =
+        attempts === 0
+          ? `nhảy chưa thoát khối (đỉnh +${(maxObservedY - startY).toFixed(2)})`
+          : placed
+            ? `máy chủ từ chối/hoàn tác khối ${item.name} tại (${bx},${by},${bz})`
+            : 'gửi đặt khối thất bại';
+      log('BUILD', `Leo cột thất bại: ${failReason} (tay cầm: ${bot.heldItem?.name || 'trống'}).`);
+      recordFailure(failReason, { x: bx, y: by, z: bz });
       return false;
     } catch (err) {
       bot.setControlState('jump', false);

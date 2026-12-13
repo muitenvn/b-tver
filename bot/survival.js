@@ -758,6 +758,7 @@ function createSurvivalController(bot, deps) {
     findPath3D,
     carveEscapeStep3D,
     pathExecutor,
+    blockPlacer,
     isSuppressingItemPickup,
     getBlockSafe,
     isSolidBlock,
@@ -830,6 +831,8 @@ function createSurvivalController(bot, deps) {
     isSolidBlock: typeof isSolidBlock === 'function' ? isSolidBlock : (b) => Boolean(b && !isPassableBlock(b)),
     isWaterBlock: typeof isWaterBlock === 'function' ? isWaterBlock : (b) => Boolean(b && (b.name === 'water' || b.name === 'flowing_water')),
     isOpenToSky,
+    isDirectionSafeStep,
+    normalizeAngle,
     triggerShortJump,
     setLookTarget,
     equipBestWeapon: () => equipBestWeaponFast(),
@@ -1133,6 +1136,7 @@ function createSurvivalController(bot, deps) {
       isEating ||
       bot.targetDigBlock ||
       (pathExecutor && pathExecutor.isBusy()) ||
+      (blockPlacer && blockPlacer.isBusy()) ||
       !bot.inventory ||
       typeof bot.equip !== 'function'
     ) {
@@ -1200,7 +1204,11 @@ function createSurvivalController(bot, deps) {
   async function equipBestGearIfAvailable(options = {}) {
     if (isEating || equipBusy || !bot.inventory || typeof bot.equip !== 'function') return;
     // KHÔNG bao giờ cướp khối xây dựng/công cụ/khiên/cung trên tay chính khi bot đang đào, đặt khối leo hoặc dùng kỹ năng PvP!
-    const handBusy = Boolean((pathExecutor && pathExecutor.isBusy()) || pvpSkills.isHandUtilityBusy());
+    const handBusy = Boolean(
+      (pathExecutor && pathExecutor.isBusy()) ||
+      (blockPlacer && blockPlacer.isBusy()) ||
+      pvpSkills.isHandUtilityBusy()
+    );
     const includeWeapon = options.includeWeapon !== false && !bot.targetDigBlock && !handBusy;
     equipBusy = true;
     try {
@@ -1210,6 +1218,7 @@ function createSurvivalController(bot, deps) {
         isEating ||
         bot.targetDigBlock ||
         (pathExecutor && pathExecutor.isBusy()) ||
+        (blockPlacer && blockPlacer.isBusy()) ||
         pvpSkills.isHandUtilityBusy()
       );
       const items = bot.inventory.items();
@@ -2774,9 +2783,17 @@ function createSurvivalController(bot, deps) {
     }
 
     // KHÓA VŨ KHÍ LIÊN TỤC TRONG GIAO TRANH:
-    // KHÔNG ĐƯỢC giật kiếm hoặc giật góc nhìn khi pathExecutor đang leo cột khối (pillar_up), bắc cầu (bridge), đập khối hay mở cửa!
-    const navActionBusy = Boolean(pathExecutor && pathExecutor.isBusy());
-    const handUtilityBusy = Boolean(trickState.handUtilityBusy || pvpSkills.isHandUtilityBusy() || navActionBusy);
+    // KHÔNG ĐƯỢC giật kiếm hoặc giật góc nhìn khi pathExecutor/blockPlacer đang leo cột khối (pillar_up), bắc cầu (bridge), đập khối hay mở cửa!
+    const activeChaseWp = chasePath[chasePathIdx] || null;
+    const isActiveBuildChain = Boolean(
+      activeChaseWp &&
+      (activeChaseWp.action === 'pillar_up' || activeChaseWp.action === 'bridge') &&
+      target.position.y - pos.y > 1.15
+    );
+    const navActionBusy = Boolean((pathExecutor && pathExecutor.isBusy()) || (blockPlacer && blockPlacer.isBusy()));
+    const handUtilityBusy = Boolean(
+      trickState.handUtilityBusy || pvpSkills.isHandUtilityBusy() || navActionBusy || isActiveBuildChain
+    );
     if (
       !handUtilityBusy &&
       !trickState.wantMaceSmash &&

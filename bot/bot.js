@@ -1210,6 +1210,7 @@ function attachSmartBehaviors(bot) {
     findPath3D,
     carveEscapeStep3D,
     pathExecutor,
+    blockPlacer,
     isSuppressingItemPickup: (now) => commandEngine.isSuppressingItemPickup(now),
     getBlockSafe,
     isHazardBlock,

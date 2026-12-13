@@ -295,6 +295,8 @@ function createPvpSkillsController(bot, deps) {
     isSolidBlock,
     isWaterBlock,
     isOpenToSky,
+    isDirectionSafeStep,
+    normalizeAngle,
     triggerShortJump,
     setLookTarget,
     equipBestWeapon,
@@ -346,6 +348,10 @@ function createPvpSkillsController(bot, deps) {
   let crystalShieldUntil = 0;
   let crystalShieldEquipBusy = false;
   let lastCrystalShieldAt = 0;
+  let crystalShieldEntityId = null;
+  let crystalShieldStareStartAt = 0;
+  let crystalEvadeState = null; // null | { crystalId, until }
+  const crystalShieldIgnoreUntil = new Map(); // crystalId -> expiresAt (phá thế giằng co 2 bot ôm Crystal)
 
   // Trạng thái bắn Cung / Nỏ tầm trung-xa có tính đón hướng & độ rơi tên
   let bowChargeState = null; // null | { weaponName, startedAt, chargeMs, targetId }
@@ -1088,10 +1094,18 @@ function createPvpSkillsController(bot, deps) {
     return false;
   }
 
+  function normAngleLocal(a) {
+    if (typeof normalizeAngle === 'function') return normalizeAngle(a);
+    let r = a;
+    while (r > Math.PI) r -= Math.PI * 2;
+    while (r < -Math.PI) r += Math.PI * 2;
+    return r;
+  }
+
   /**
-   * Tìm End Crystal nguy hiểm gần bot (do đối thủ đặt) mà chân bot KHÔNG được che bởi Obsidian -> cần GIƠ KHIÊN ĐỠ TỨC THÌ!
+   * Tìm End Crystal nguy hiểm gần bot mà chân bot KHÔNG được che bởi Obsidian.
    */
-  function findDangerousCrystalThreat(pos) {
+  function findDangerousCrystalThreat(pos, now = Date.now(), respectIgnore = false) {
     if (!bot.entities || !pos) return null;
     let closest = null;
     let bestDist = 5.8;
@@ -1101,6 +1115,10 @@ function createPvpSkillsController(bot, deps) {
       if (!e || !e.position) continue;
       const n = String(e.name || '').toLowerCase();
       if (n !== 'end_crystal' && n !== 'ender_crystal') continue;
+      if (respectIgnore) {
+        const exp = crystalShieldIgnoreUntil.get(e.id);
+        if (exp && now < exp) continue;
+      }
       const d = Math.hypot(e.position.x - pos.x, e.position.y - pos.y, e.position.z - pos.z);
       if (d >= bestDist) continue;
       // Nếu chân bot KHÔNG được che an toàn bởi khối Obsidian phía dưới -> đây là Crystal gây sát thương cực lớn!
@@ -1110,6 +1128,73 @@ function createPvpSkillsController(bot, deps) {
       }
     }
     return closest;
+  }
+
+  /**
+   * Chọn hướng chạy thoát an toàn nhất ra xa End Crystal (ưu tiên tụt xuống thấp hơn mặt Obsidian để lấy lá chắn chân!).
+   */
+  function pickBestCrystalEscapeYaw(pos, crystalPos) {
+    const dx = pos.x - crystalPos.x;
+    const dz = pos.z - crystalPos.z;
+    const horiz = Math.hypot(dx, dz);
+    const awayYaw = horiz > 0.08 ? Math.atan2(-dx, -dz) : normAngleLocal((bot.entity?.yaw || 0) + Math.PI);
+
+    if (typeof isDirectionSafeStep !== 'function') {
+      return awayYaw;
+    }
+
+    const offsets = [0, 0.55, -0.55, 1.15, -1.15, 1.57, -1.57, 2.2, -2.2];
+    let bestYaw = awayYaw;
+    let bestScore = -Infinity;
+    for (let i = 0; i < offsets.length; i++) {
+      const candYaw = normAngleLocal(awayYaw + offsets[i]);
+      const step = isDirectionSafeStep(bot, pos, candYaw, 1.05, false);
+      if (!step || !step.safe) continue;
+      let score = 5.0 - Math.abs(offsets[i]) * 1.4;
+      // Ưu tiên cực mạnh hướng tụt xuống 1 bậc (rơi khỏi khối Obsidian -> chân được che kín giảm 80% sát thương nổ!)
+      if (step.kind === 'drop' || (typeof step.nextY === 'number' && step.nextY < pos.y - 0.5)) {
+        score += 4.5;
+      } else if (step.kind === 'flat') {
+        score += 1.2;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestYaw = candYaw;
+      }
+    }
+    return bestYaw;
+  }
+
+  /**
+   * Vừa giữ mặt quay thẳng vào End Crystal (để Khiên chắn 180° phía trước) vừa lùi/lách dần ra khỏi vùng nổ.
+   */
+  function steerAwayWhileFacingCrystal(pos, crystalPos, faceYaw) {
+    const escapeYaw = pickBestCrystalEscapeYaw(pos, crystalPos);
+    const rel = normAngleLocal(escapeYaw - faceYaw);
+    const cosRel = Math.cos(rel);
+    const sinRel = Math.sin(rel);
+    try {
+      bot.setControlState('sprint', false);
+      bot.setControlState('sneak', false);
+      bot.setControlState('back', cosRel < -0.2);
+      bot.setControlState('forward', cosRel > 0.45);
+      bot.setControlState('left', sinRel > 0.35);
+      bot.setControlState('right', sinRel < -0.35);
+    } catch {
+      // ignore
+    }
+  }
+
+  function clearCrystalEvadeControls() {
+    try {
+      bot.setControlState('forward', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('sprint', false);
+    } catch {
+      // ignore
+    }
   }
 
   function releaseCrystalShield() {
@@ -1123,30 +1208,130 @@ function createPvpSkillsController(bot, deps) {
     } catch {
       // ignore
     }
+    clearCrystalEvadeControls();
     if (!crystalShieldOffhand && typeof equipBestWeapon === 'function') {
       Promise.resolve(equipBestWeapon()).catch(() => {});
     }
     crystalShieldOffhand = false;
   }
 
+  function startCrystalEvade(crystalEntity, pos, now, durationMs = 680, ignoreMs = 2400) {
+    if (!crystalEntity?.position || !pos) return false;
+    releaseCrystalShield();
+    crystalShieldEntityId = null;
+    crystalShieldStareStartAt = 0;
+    if (crystalShieldIgnoreUntil.size > 24) {
+      for (const [k, exp] of crystalShieldIgnoreUntil.entries()) {
+        if (now >= exp) crystalShieldIgnoreUntil.delete(k);
+      }
+    }
+    crystalShieldIgnoreUntil.set(crystalEntity.id, now + ignoreMs);
+    crystalEvadeState = {
+      crystalId: crystalEntity.id,
+      until: now + durationMs,
+    };
+    const escapeYaw = pickBestCrystalEscapeYaw(pos, crystalEntity.position);
+    setLookTarget(escapeYaw, -0.05);
+    if (typeof bot.look === 'function') {
+      bot.look(escapeYaw, -0.05, true).catch(() => {});
+    }
+    try {
+      bot.setControlState('sneak', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('forward', true);
+      bot.setControlState('sprint', true);
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
   /**
-   * Phản xạ GIƠ KHIÊN ĐỠ END CRYSTAL (ưu tiên cao nhất trong giao tranh Crystal!):
-   * - Nếu tay phụ có Khiên -> quay mặt thẳng về phía Crystal & giơ khiên tay phụ!
-   * - Nếu tay phụ đang giữ Totem bất tử nhưng trong túi có Khiên -> rút Khiên ra tay chính giơ thẳng mặt Crystal
-   *   (vừa đỡ sát thương nổ bằng Khiên, vừa giữ nguyên Totem tay phụ làm bảo hiểm kép!) rồi đổi lại Kiếm ngay khi nổ xong!
+   * Phản xạ GIƠ KHIÊN + CHỦ ĐỘNG THOÁT VÙNG NỔ END CRYSTAL (phá triệt để thế 2 bot ôm Crystal đứng đỡ nhau!):
+   * - Khi đang giơ khiên đỡ: LUÔN lùi/lách khỏi đỉnh khối Obsidian và giãn ra ngoài tầm nổ.
+   * - Nếu 1 End Crystal tồn tại quá 850ms mà đối thủ không kích nổ (cùng đứng ôm khiên):
+   *   lập tức hạ khiên, CHẠY NƯỚC RÚT thoát khỏi vùng nổ rồi quay lại kích nổ thẳng vào mặt đối thủ!
+   * - Nếu không có Khiên: chạy nước rút thoát tầm nổ ngay lập tức thay vì đứng chịu mất Totem.
    */
   function tickReactiveCrystalShield(now = Date.now()) {
     if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
     const pos = bot.entity.position;
-    const danger = findDangerousCrystalThreat(pos);
 
+    // 1. Pha chạy nước rút thoát khỏi vùng nổ End Crystal (sau khi phá thế giằng co hoặc khi không có khiên)
+    if (crystalEvadeState) {
+      const activeDanger = findDangerousCrystalThreat(pos, now, false);
+      if (!activeDanger || now >= crystalEvadeState.until) {
+        crystalEvadeState = null;
+        clearCrystalEvadeControls();
+        return false;
+      }
+      const cPos = activeDanger.entity.position;
+      const escapeYaw = pickBestCrystalEscapeYaw(pos, cPos);
+      setLookTarget(escapeYaw, -0.05);
+      if (typeof bot.look === 'function') {
+        bot.look(escapeYaw, -0.05, true).catch(() => {});
+      }
+      try {
+        bot.setControlState('sneak', false);
+        bot.setControlState('back', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('forward', true);
+        bot.setControlState('sprint', true);
+        if (typeof isDirectionSafeStep === 'function' && bot.entity.onGround) {
+          const step = isDirectionSafeStep(bot, pos, escapeYaw, 1.0, false);
+          if (step && step.safe && step.kind === 'step_up' && typeof triggerShortJump === 'function') {
+            triggerShortJump(210);
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+
+    const rawDanger = findDangerousCrystalThreat(pos, now, false);
+
+    // 2. Pha đang giơ Khiên đỡ Crystal: vừa khóa mặt chắn 180°, vừa lùi dần khỏi tầm nổ, và tự phá bế tắc sau 850ms!
     if (crystalShieldActive) {
-      if (!danger || now >= crystalShieldUntil) {
+      if (!rawDanger) {
+        releaseCrystalShield();
+        crystalShieldEntityId = null;
+        crystalShieldStareStartAt = 0;
+        return false;
+      }
+
+      const cPos = rawDanger.entity.position;
+      const staredSameMs =
+        crystalShieldEntityId === rawDanger.entity.id && crystalShieldStareStartAt > 0
+          ? now - crystalShieldStareStartAt
+          : 0;
+
+      // PHÁ THẾ GIẰNG CO: đã ôm khiên nhìn cùng 1 Crystal >= 850ms mà chưa nổ -> hạ khiên chạy thoát vùng nổ rồi phản công!
+      if (staredSameMs >= 850) {
+        const hasTotem =
+          bot.inventory?.slots?.[45]?.name === 'totem_of_undying' ||
+          Boolean(findItemByName(bot, 'totem_of_undying'));
+        const safeToPopNow = isCrystalBlastSafeForBot(pos, cPos.x, cPos.y, cPos.z, hasTotem);
+        if (safeToPopNow) {
+          releaseCrystalShield();
+          crystalShieldIgnoreUntil.set(rawDanger.entity.id, now + 2400);
+          crystalShieldEntityId = null;
+          crystalShieldStareStartAt = 0;
+          return false;
+        }
+        log('PVP', 'Phá thế giằng co End Crystal — chạy thoát khỏi vùng nổ trước rồi phản công!');
+        return startCrystalEvade(rawDanger.entity, pos, now, 680, 2400);
+      }
+
+      if (now >= crystalShieldUntil) {
         releaseCrystalShield();
         return false;
       }
-      // Tiếp tục xoay mặt khóa chặt về phía End Crystal để khiên chắn trọn góc nổ 180°
-      const cPos = danger.entity.position;
+
+      // Tiếp tục xoay mặt khóa chặt về phía End Crystal để khiên chắn trọn góc nổ 180° + chủ động bước lùi khỏi khối Obsidian!
       const dx = cPos.x - pos.x;
       const dy = cPos.y + 0.5 - (pos.y + 1.62);
       const dz = cPos.z - pos.z;
@@ -1156,18 +1341,43 @@ function createPvpSkillsController(bot, deps) {
       if (typeof bot.look === 'function') {
         bot.look(yaw, pitch, true).catch(() => {});
       }
+      steerAwayWhileFacingCrystal(pos, cPos, yaw);
       return true;
     }
 
-    if (!danger || crystalBusy || clutchBusy || crystalShieldEquipBusy) return false;
-    if (now - lastCrystalShieldAt < 250) return false;
+    // 3. Phát hiện Crystal nguy hiểm mới (bỏ qua Crystal đang trong thời gian phá thế giằng co)
+    const danger = findDangerousCrystalThreat(pos, now, true);
+    if (!danger) {
+      if (!rawDanger) {
+        crystalShieldEntityId = null;
+        crystalShieldStareStartAt = 0;
+      }
+      return false;
+    }
+    if (crystalBusy || clutchBusy || crystalShieldEquipBusy) return false;
 
     const offhand = bot.inventory?.slots?.[45];
     const hasOffhandShield = Boolean(offhand && offhand.name === 'shield');
     const invShield = hasOffhandShield ? offhand : findItemByName(bot, 'shield');
-    if (!invShield) return false;
 
-    // Xoay thẳng mặt về phía End Crystal ngay lập tức
+    // Không có Khiên trong túi -> chạy nước rút thoát ngay khỏi vùng nổ thay vì đứng chịu vỡ Totem!
+    if (!invShield) {
+      log('PVP', `Không có Khiên gần End Crystal cách ${danger.dist.toFixed(1)} block — chạy thoát vùng nổ!`);
+      return startCrystalEvade(danger.entity, pos, now, 650, 1800);
+    }
+
+    // Theo dõi tổng thời gian nhìn cùng 1 End Crystal (kể cả qua nhiều nhịp nâng/hạ khiên)
+    if (crystalShieldEntityId !== danger.entity.id) {
+      crystalShieldEntityId = danger.entity.id;
+      crystalShieldStareStartAt = now;
+    } else if (now - crystalShieldStareStartAt >= 850) {
+      log('PVP', 'End Crystal tồn tại quá lâu sát chân — chạy thoát vùng nổ để tránh giằng co!');
+      return startCrystalEvade(danger.entity, pos, now, 680, 2400);
+    }
+
+    if (now - lastCrystalShieldAt < 180) return false;
+
+    // Xoay thẳng mặt về phía End Crystal ngay lập tức + bước lùi ra khỏi đỉnh Obsidian
     const cPos = danger.entity.position;
     const dx = cPos.x - pos.x;
     const dy = cPos.y + 0.5 - (pos.y + 1.62);
@@ -1182,24 +1392,24 @@ function createPvpSkillsController(bot, deps) {
     lastCrystalShieldAt = now;
     if (hasOffhandShield) {
       try {
-        bot.setControlState('sprint', false);
         if (typeof bot.activateItem === 'function') {
           bot.activateItem(true);
         }
         crystalShieldActive = true;
         crystalShieldOffhand = true;
-        crystalShieldUntil = now + 480;
-        log('PVP', `Phát hiện End Crystal nguy hiểm cách ${danger.dist.toFixed(1)} block — xoay mặt giơ Khiên đỡ vụ nổ!`);
+        crystalShieldUntil = now + 420;
+        steerAwayWhileFacingCrystal(pos, cPos, yaw);
+        log('PVP', `Phát hiện End Crystal nguy hiểm cách ${danger.dist.toFixed(1)} block — giơ Khiên & lùi khỏi vùng nổ!`);
         return true;
       } catch {
         return false;
       }
     }
 
-    // Tay phụ đang cầm Totem -> rút Khiên ra tay chính giơ đỡ tức thì (giữ nguyên Totem tay phụ!)
+    // Tay phụ đang cầm Totem -> rút Khiên ra tay chính giơ đỡ tức thì (giữ nguyên Totem tay phụ!) + vừa đỡ vừa lùi
     if (typeof bot.equip === 'function') {
       crystalShieldEquipBusy = true;
-      bot.setControlState('sprint', false);
+      steerAwayWhileFacingCrystal(pos, cPos, yaw);
       Promise.resolve(bot.heldItem?.name === 'shield' ? null : bot.equip(invShield, 'hand'))
         .then(() => {
           if (!isAlive() || isShuttingDown()) return;
@@ -1208,8 +1418,8 @@ function createPvpSkillsController(bot, deps) {
           }
           crystalShieldActive = true;
           crystalShieldOffhand = false;
-          crystalShieldUntil = Date.now() + 480;
-          log('PVP', `Giơ Khiên tay chính đỡ End Crystal cách ${danger.dist.toFixed(1)} block (vẫn giữ nguyên Totem tay phụ)!`);
+          crystalShieldUntil = Date.now() + 420;
+          log('PVP', `Giơ Khiên tay chính đỡ & lùi khỏi End Crystal cách ${danger.dist.toFixed(1)} block (vẫn giữ Totem tay phụ)!`);
         })
         .catch(() => {})
         .finally(() => {
@@ -2229,6 +2439,10 @@ function createPvpSkillsController(bot, deps) {
     anchorBackoffUntil = 0;
     blastJumpLockUntil = 0;
     lastLaunchTarget = null;
+    crystalShieldEntityId = null;
+    crystalShieldStareStartAt = 0;
+    crystalEvadeState = null;
+    crystalShieldIgnoreUntil.clear();
     releaseCrystalShield();
     cancelBowCharge(false);
     targetShieldBrokenUntil.clear();
@@ -2243,6 +2457,7 @@ function createPvpSkillsController(bot, deps) {
       windBounceBusy ||
       riptideBusy ||
       crystalShieldActive ||
+      Boolean(crystalEvadeState) ||
       Boolean(bowChargeState) ||
       Boolean(elytraState)
     );
