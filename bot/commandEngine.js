@@ -2068,9 +2068,11 @@ function createCommandEngine(bot, deps) {
               ? d <= 0.95 && pos.y >= wp.y - 0.2
               : act === 'climb_down'
                 ? d <= 0.95 && pos.y <= wp.y + 0.35
-                : act === 'walk' || act === 'step_up'
-                  ? d <= 0.98 && dy <= 1.4
-                  : d <= 0.88 && dy <= 0.95;
+                : act === 'step_up'
+                  ? d <= 0.48 && pos.y >= wp.y - 0.15 && (bot.entity.onGround || d <= 0.34)
+                  : act === 'walk'
+                    ? d <= 0.85 && dy <= 1.15
+                    : d <= 0.88 && dy <= 0.95;
         if (reached) {
           if (act === 'climb_up') {
             try { bot.setControlState('jump', false); } catch { /* ignore */ }

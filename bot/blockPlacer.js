@@ -113,6 +113,137 @@ function randomInt(min, max) {
   return Math.floor(min + Math.random() * (max - min + 1));
 }
 
+const DISALLOWED_PLACE_KEYWORDS = [
+  'chest',
+  'shulker',
+  'barrel',
+  'furnace',
+  'smoker',
+  'crafting',
+  'enchant',
+  'anvil',
+  'beacon',
+  'spawner',
+  'bed',
+  'door',
+  'trapdoor',
+  'gate',
+  'fence',
+  'wall',
+  'slab',
+  'stairs',
+  'carpet',
+  'pane',
+  'bars',
+  'sign',
+  'banner',
+  'torch',
+  'lantern',
+  'button',
+  'pressure_plate',
+  'lever',
+  'rail',
+  'piston',
+  'dispenser',
+  'dropper',
+  'hopper',
+  'observer',
+  'comparator',
+  'repeater',
+  'redstone',
+  'tnt',
+  'respawn_anchor',
+  'end_crystal',
+  'cobweb',
+  'slime',
+  'honey',
+  'ice',
+  'magma',
+  'cactus',
+  'campfire',
+  'leaves',
+  'sapling',
+  'flower',
+  'seed',
+  'bucket',
+  'sword',
+  'pickaxe',
+  'axe',
+  'shovel',
+  'hoe',
+  'bow',
+  'shield',
+  'totem',
+  'apple',
+  'pearl',
+  'potion',
+  'arrow',
+  'armor',
+  'helmet',
+  'chestplate',
+  'leggings',
+  'boots',
+  'elytra',
+  'firework',
+  'sand',
+  'gravel',
+  'concrete_powder',
+  'scaffolding',
+  'ladder',
+  'vine',
+  'glass',
+  'ore',
+  'raw_',
+  'ingot',
+  'nugget',
+  'diamond',
+  'emerald',
+  'gold_',
+  'iron_',
+  'netherite_',
+  'lapis',
+  'coal',
+  'glowstone',
+];
+
+const EXTRA_SAFE_BUILDING_PATTERNS = [
+  '_planks',
+  '_wool',
+  '_concrete',
+  '_terracotta',
+  '_bricks',
+  '_log',
+  '_wood',
+  '_stem',
+  '_hyphae',
+  'polished_',
+  'smooth_',
+  'chiseled_',
+  'cut_',
+  'quartz',
+  'prismarine',
+  'purpur',
+  'sandstone',
+  'blackstone',
+  'deepslate',
+  'stone',
+  'copper',
+  'hay_block',
+];
+
+function isDynamicSafeBuildingBlock(name) {
+  if (!name || typeof name !== 'string') return false;
+  if (SAFE_SOLID_BLOCK_NAMES.has(name)) return true;
+  if (name === 'obsidian' || name === 'crying_obsidian') return false; // xử lý riêng làm dự phòng cuối
+  for (let i = 0; i < DISALLOWED_PLACE_KEYWORDS.length; i++) {
+    if (name.includes(DISALLOWED_PLACE_KEYWORDS[i])) return false;
+  }
+  for (let i = 0; i < EXTRA_SAFE_BUILDING_PATTERNS.length; i++) {
+    if (name.includes(EXTRA_SAFE_BUILDING_PATTERNS[i])) return true;
+  }
+  return false;
+}
+
 /**
  * Tìm một khối xây dựng an toàn trong kho đồ của bot.
  */
@@ -125,20 +256,29 @@ function findPlaceableBlock(bot, options = {}) {
     const all = bot.heldItem ? [bot.heldItem, ...items] : items;
     if (!all || all.length === 0) return null;
 
-    // Ưu tiên khối rẻ/phổ biến trước (đất, đá cuội...)
+    // Ưu tiên 1: khối rẻ/phổ biến trước (đất, đá cuội, ván gỗ...)
     for (let i = 0; i < BLOCK_PRIORITY.length; i++) {
       const found = all.find((it) => it && it.name === BLOCK_PRIORITY[i] && it.count > 0);
       if (found) return found;
     }
 
-    // Các khối đặc an toàn khác
+    // Ưu tiên 2: các khối đặc an toàn trong danh sách chuẩn
     const safeMatch = all.find((it) => it && SAFE_SOLID_BLOCK_NAMES.has(it.name) && it.count > 0);
     if (safeMatch) return safeMatch;
 
+    // Ưu tiên 3: các khối xây dựng phổ biến khác người chơi hay đưa (len, bê tông, đá mài, gạch, thạch anh...)
+    const dynamicMatch = all.find((it) => it && isDynamicSafeBuildingBlock(it.name) && it.count > 0);
+    if (dynamicMatch) return dynamicMatch;
+
+    // Ưu tiên 4: khối chịu trọng lực (cát/sỏi) chỉ khi đặt lên nền cứng
     if (allowGravity) {
       const gravMatch = all.find((it) => it && GRAVITY_FALLING_BLOCKS.has(it.name) && it.count > 0);
       if (gravMatch) return gravMatch;
     }
+
+    // Ưu tiên cuối cùng: Obsidian (khi người chơi chỉ đưa mỗi obsidian để leo/bắc cầu)
+    const obsMatch = all.find((it) => it && it.name === 'obsidian' && it.count > 0);
+    if (obsMatch) return obsMatch;
   } catch {
     // ignore
   }
@@ -151,9 +291,10 @@ function hasPlaceableBlock(bot, options = {}) {
 }
 
 /**
- * Đặt khối tốc độ cao KHÔNG BAO GIỜ treo 5 giây như bot.placeBlock mặc định của Mineflayer.
+ * Đặt khối an toàn không treo 5 giây như bot.placeBlock mặc định của Mineflayer.
+ * Dùng cho di chuyển (leo cột, bắc cầu, bậc đệm): chờ đủ nhịp phản hồi server (mặc định 450ms) để không cắt sớm khi ping cao.
  */
-async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 200) {
+async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 450) {
   if (!bot || !refBlock) return false;
   const vec =
     faceVec && typeof faceVec.plus === 'function'
@@ -181,10 +322,51 @@ async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 200) {
 }
 
 /**
- * Tìm một khối nền đặc liền kề xung quanh (x, y, z) để bám mặt đặt khối vào vị trí (x, y, z).
- * Ưu tiên: mặt dưới -> 4 mặt bên -> mặt trên.
+ * Chờ khối đặc thật sự xuất hiện từ gói blockUpdate của server (tránh kết luận lỗi sớm khi mạng trễ 80-250ms).
  */
-function findSolidNeighborSupport(bot, x, y, z) {
+async function waitForSolidBlockAt(bot, x, y, z, maxWaitMs = 260) {
+  const tx = Math.floor(x);
+  const ty = Math.floor(y);
+  const tz = Math.floor(z);
+  const deadline = Date.now() + maxWaitMs;
+  while (true) {
+    const blk = getBlockSafe(bot, tx, ty, tz);
+    if (blk && isSolidBlock(blk)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(35);
+  }
+}
+
+/**
+ * Hãm đà trượt ngang trước khi nhảy leo cột để không bị lệch tâm ô khối khi đang bay lên.
+ */
+async function waitUntilHorizontallySteady(bot, maxWaitMs = 150) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const vel = bot.entity?.velocity;
+    if (!vel) return;
+    if (Math.hypot(vel.x || 0, vel.z || 0) <= 0.045) return;
+    await sleep(25);
+  }
+}
+
+/**
+ * Cầm khối xây dựng vào tay chính và chờ đủ 1-2 tick server (~75ms) để đồng bộ slot tay cầm.
+ */
+async function equipBlockCalmly(bot, item) {
+  if (!item) return false;
+  if (bot.heldItem?.name !== item.name) {
+    await bot.equip(item, 'hand');
+    await sleep(75);
+  }
+  return true;
+}
+
+/**
+ * Tìm một khối nền đặc liền kề xung quanh (x, y, z) để bám mặt đặt khối vào vị trí (x, y, z).
+ * Ưu tiên: khối neo chỉ định (khi bắc cầu) -> mặt dưới -> 4 mặt bên -> mặt trên.
+ */
+function findSolidNeighborSupport(bot, x, y, z, preferAnchor = null) {
   const offsets = [
     { dx: 0, dy: -1, dz: 0, face: new Vec3(0, 1, 0) },
     { dx: 1, dy: 0, dz: 0, face: new Vec3(-1, 0, 0) },
@@ -193,6 +375,19 @@ function findSolidNeighborSupport(bot, x, y, z) {
     { dx: 0, dy: 0, dz: -1, face: new Vec3(0, 0, 1) },
     { dx: 0, dy: 1, dz: 0, face: new Vec3(0, -1, 0) },
   ];
+
+  // Nếu có khối neo đứng (bắc cầu), ưu tiên bám mặt bên của chính khối đang đứng trước
+  if (preferAnchor) {
+    const pdx = Math.floor(preferAnchor.x) - x;
+    const pdy = Math.floor(preferAnchor.y) - y;
+    const pdz = Math.floor(preferAnchor.z) - z;
+    const idx = offsets.findIndex((o) => o.dx === pdx && o.dy === pdy && o.dz === pdz);
+    if (idx > 0) {
+      const [pref] = offsets.splice(idx, 1);
+      offsets.unshift(pref);
+    }
+  }
+
   for (let i = 0; i < offsets.length; i++) {
     const o = offsets[i];
     const rx = x + o.dx;
@@ -200,12 +395,13 @@ function findSolidNeighborSupport(bot, x, y, z) {
     const rz = z + o.dz;
     const refBlock = getBlockSafe(bot, rx, ry, rz);
     if (refBlock && isSolidBlock(refBlock) && !isHazardBlock(refBlock)) {
+      const isSideFace = o.face.y === 0;
       return {
         refBlock,
         faceVec: o.face,
         faceCenter: new Vec3(
           rx + 0.5 + o.face.x * 0.5,
-          ry + 0.5 + o.face.y * 0.5,
+          ry + (isSideFace ? 0.68 : 0.5 + o.face.y * 0.5),
           rz + 0.5 + o.face.z * 0.5
         ),
       };
@@ -373,7 +569,7 @@ function createBlockPlacer(bot, deps) {
   let consecutiveFailures = 0;
   let placeDisabledUntil = 0;
   let lastPlaceAt = 0;
-  const failedCoordCache = new Map(); // key "x,y,z" -> expiresAt (15s)
+  const failedCoordCache = new Map(); // key "x,y,z" -> expiresAt
 
   function coordKey(x, y, z) {
     return `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
@@ -390,7 +586,7 @@ function createBlockPlacer(bot, deps) {
     return true;
   }
 
-  function markCoordBlocked(x, y, z, ttlMs = 15000) {
+  function markCoordBlocked(x, y, z, ttlMs = 8000) {
     const now = Date.now();
     if (failedCoordCache.size > 96) {
       for (const [k, exp] of failedCoordCache.entries()) {
@@ -413,14 +609,14 @@ function createBlockPlacer(bot, deps) {
     consecutiveFailures++;
     lastPlaceAt = Date.now();
     if (coord) {
-      markCoordBlocked(coord.x, coord.y, coord.z, 15000);
+      markCoordBlocked(coord.x, coord.y, coord.z, 8000);
     }
     if (consecutiveFailures >= 4) {
-      placeDisabledUntil = Date.now() + 6000;
+      placeDisabledUntil = Date.now() + 5000;
       consecutiveFailures = 0;
       log(
         'BUILD',
-        `Tạm nghỉ đặt khối 6 giây do lỗi liên tiếp (${reason}) — tiếp tục tìm đường vòng hoặc đào.`
+        `Tạm nghỉ đặt khối 5 giây do lỗi liên tiếp (${reason}) — tiếp tục tìm đường vòng hoặc đào.`
       );
     }
   }
@@ -431,25 +627,28 @@ function createBlockPlacer(bot, deps) {
   }
 
   /**
-   * 1. Leo cao nhanh (Pillar-Up Fast): nhìn THẲNG XUỐNG (-PI/2), nhảy và đặt khối dưới chân
-   * bằng _genericPlace không treo 5s. Hoạt động tốt cả ngoài trời lẫn trong hang động!
+   * 1. Leo cao chuẩn nhịp server (Pillar-Up):
+   * - Hãm đà ngang đứng gọn giữa tâm ô khối
+   * - Cầm khối + nhìn thẳng xuống đủ nhịp đồng bộ server (~80ms)
+   * - Đợi chân thoát hẳn khỏi ô khối (y >= startY + 1.01) mới đặt + thử lại tới 3 nhịp quanh đỉnh nhảy
+   * - Chờ gói blockUpdate xác nhận khối thật sự xuất hiện
    */
   async function tryPillarUpFast(reasonLabel = 'leo cao') {
-    if (!isAvailable({ allowGravity: true, minIntervalMs: 120 })) return false;
+    if (!isAvailable({ allowGravity: true, minIntervalMs: 0 })) return false;
     if (!bot.entity || !bot.entity.position || !bot.entity.onGround) return false;
 
     const item = findPlaceableBlock(bot, { allowGravity: true });
     if (!item) return false;
 
-    const pos = bot.entity.position;
-    const bx = Math.floor(pos.x);
-    const by = Math.floor(pos.y + 0.15);
-    const bz = Math.floor(pos.z);
+    const initPos = bot.entity.position;
+    let bx = Math.floor(initPos.x);
+    let by = Math.floor(initPos.y + 0.15);
+    let bz = Math.floor(initPos.z);
 
     if (isCoordBlocked(bx, by, bz)) return false;
 
-    const floorBlk = getBlockSafe(bot, bx, by - 1, bz);
-    const head1 = getBlockSafe(bot, bx, by + 2, bz);
+    let floorBlk = getBlockSafe(bot, bx, by - 1, bz);
+    let head1 = getBlockSafe(bot, bx, by + 2, bz);
     // Cần nền cứng dưới chân và tối thiểu 1 ô thoáng ngay trên đầu (by + 2) để nâng chân lên by + 1
     if (!isSolidBlock(floorBlk) || !isPassableBlock(head1)) {
       return false;
@@ -459,66 +658,129 @@ function createBlockPlacer(bot, deps) {
     setManualLookLock(true);
 
     try {
+      // Nếu vừa mới đặt khối liền trước đó, nghỉ thêm phần nhịp còn thiếu thay vì báo lỗi gãy lộ trình
+      const cdRemain = 160 - (Date.now() - lastPlaceAt);
+      if (cdRemain > 0) {
+        await sleep(cdRemain);
+      }
+      if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+
+      // 1. Dừng di chuyển & hãm quán tính trượt ngang trước khi nhảy
       bot.clearControlStates();
-      if (bot.heldItem?.name !== item.name) {
-        await bot.equip(item, 'hand');
+      await waitUntilHorizontallySteady(bot, 140);
+      if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+
+      // Cập nhật lại tọa độ ô đứng sau khi đã hãm đà
+      bx = Math.floor(bot.entity.position.x);
+      by = Math.floor(bot.entity.position.y + 0.15);
+      bz = Math.floor(bot.entity.position.z);
+      floorBlk = getBlockSafe(bot, bx, by - 1, bz);
+      head1 = getBlockSafe(bot, bx, by + 2, bz);
+      if (!isSolidBlock(floorBlk) || !isPassableBlock(head1) || isCoordBlocked(bx, by, bz)) {
+        return false;
       }
 
-      // Căn nhẹ về tâm khối hiện tại để không hụt chân khi nhảy đặt khối
+      // 2. Căn gọn về tâm khối hiện tại (nhịp từ tốn, dừng ngay khi vào trong bán kính 0.17 block)
       const offX = bx + 0.5 - bot.entity.position.x;
       const offZ = bz + 0.5 - bot.entity.position.z;
-      if (Math.hypot(offX, offZ) > 0.28) {
+      if (Math.hypot(offX, offZ) > 0.22) {
         const centerYaw = Math.atan2(-offX, -offZ);
         await bot.look(centerYaw, -0.35, true).catch(() => {});
+        bot.setControlState('sneak', true);
         bot.setControlState('forward', true);
-        await sleep(110);
+        const centerDeadline = Date.now() + 240;
+        while (Date.now() < centerDeadline && bot.entity?.position) {
+          await sleep(25);
+          const rem = Math.hypot(bx + 0.5 - bot.entity.position.x, bz + 0.5 - bot.entity.position.z);
+          if (rem <= 0.17) break;
+        }
         bot.setControlState('forward', false);
+        bot.setControlState('sneak', false);
+        await waitUntilHorizontallySteady(bot, 110);
       }
-
-      // QUAN TRỌNG: Trong Mineflayer, -Math.PI / 2 là nhìn THẲNG XUỐNG CHÂN (+Math.PI / 2 là nhìn lên trời!)
-      const downPitch = -Math.PI / 2 + 0.03;
-      const curYaw = bot.entity ? bot.entity.yaw : 0;
-      setLookTarget(curYaw, downPitch);
-      await bot.look(curYaw, downPitch, true).catch(() => {});
-      await sleep(35);
 
       if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
 
+      // 3. Cầm khối vào tay & chờ server đồng bộ slot cầm tay + góc nhìn thẳng xuống
+      await equipBlockCalmly(bot, item);
+
+      // QUAN TRỌNG: Trong Mineflayer, -Math.PI / 2 là nhìn THẲNG XUỐNG CHÂN (+Math.PI / 2 là nhìn lên trời!)
+      const downPitch = -Math.PI / 2 + 0.02;
+      const curYaw = bot.entity ? bot.entity.yaw : 0;
+      setLookTarget(curYaw, downPitch);
+      await bot.look(curYaw, downPitch, true).catch(() => {});
+      await sleep(85);
+
+      if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+
+      // Chờ chân chạm đất chắc chắn trước khi bật nhảy
+      if (!bot.entity.onGround) {
+        await sleep(80);
+        if (!bot.entity?.onGround) return false;
+      }
+
       const startY = bot.entity.position.y;
+      const refBlock = getBlockSafe(bot, bx, by - 1, bz);
+      if (!refBlock || !isSolidBlock(refBlock)) return false;
+
+      // 4. Bật nhảy & CHỜ CHÂN THOÁT HẲN KHỎI Ô KHỐI (>= startY + 1.01) mới đặt — tránh server từ chối vì chân còn kẹt trong khối!
       bot.setControlState('jump', true);
 
-      // Polling tốc độ cao 25ms để đặt khối ngay khoảnh khắc chân rời khỏi khối (y >= startY + 0.76)
       let placed = false;
+      let attempts = 0;
       const jumpStart = Date.now();
-      while (Date.now() - jumpStart < 460) {
+      while (Date.now() - jumpStart < 620 && attempts < 3) {
         await sleep(25);
-        if (!bot.entity || !bot.entity.position) break;
-        if (bot.entity.position.y >= startY + 0.76) {
-          const refBlock = getBlockSafe(bot, bx, by - 1, bz);
-          if (refBlock && isSolidBlock(refBlock)) {
-            placed = await placeFaceFastNoHang(bot, refBlock, new Vec3(0, 1, 0), 200);
-          }
+        if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
+
+        // Nếu khối đã kịp xuất hiện từ nhịp đặt trước -> hoàn tất ngay!
+        const liveBlk = getBlockSafe(bot, bx, by, bz);
+        if (liveBlk && isSolidBlock(liveBlk)) {
+          placed = true;
           break;
+        }
+
+        const rise = bot.entity.position.y - startY;
+        const minClearance = attempts === 0 ? 1.01 : 0.96;
+        if (rise >= minClearance) {
+          attempts++;
+          const ok = await placeFaceFastNoHang(bot, refBlock, new Vec3(0, 1, 0), 340);
+          if (ok) {
+            placed = true;
+            const confirmedNow = getBlockSafe(bot, bx, by, bz);
+            if (confirmedNow && isSolidBlock(confirmedNow)) {
+              break;
+            }
+          }
+          await sleep(45);
         }
       }
 
       bot.setControlState('jump', false);
-      await sleep(110);
 
-      // Xác minh kết quả thực tế (khối mới đã xuất hiện tại by hoặc chân bot đã lên cao hơn >= 0.7 block)
-      const placedBlk = getBlockSafe(bot, bx, by, bz);
+      // 5. Chờ gói blockUpdate từ server xác nhận khối thật sự đã nằm dưới chân (tối đa 260ms)
+      const blockConfirmed = await waitForSolidBlockAt(bot, bx, by, bz, 260);
       const actuallyClimbed =
-        (placedBlk && isSolidBlock(placedBlk)) ||
-        (bot.entity?.position && bot.entity.position.y >= startY + 0.72);
+        blockConfirmed ||
+        Boolean(bot.entity?.position && bot.entity.position.y >= startY + 0.85 && bot.entity.onGround);
 
-      if (placed && actuallyClimbed) {
+      if ((placed || blockConfirmed) && actuallyClimbed) {
+        // Đợi chân đáp gọn xuống mặt khối mới (tối đa 220ms) để nhịp leo kế tiếp ổn định
+        const landWait = Date.now();
+        while (!bot.entity?.onGround && Date.now() - landWait < 220) {
+          if (!isAlive() || isShuttingDown()) break;
+          await sleep(25);
+        }
         log('BUILD', `Đã nhảy đặt 1 khối ${item.name} dưới chân (${reasonLabel}).`);
         recordSuccess();
         setLookTarget(curYaw, 0);
         return true;
       }
 
-      recordFailure(placed ? 'máy chủ hoàn tác khối' : 'không đủ độ cao nhảy', { x: bx, y: by, z: bz });
+      recordFailure(
+        attempts === 0 ? 'nhảy chưa thoát khỏi ô khối' : placed ? 'máy chủ hoàn tác khối' : 'đặt khối thất bại',
+        { x: bx, y: by, z: bz }
+      );
       return false;
     } catch (err) {
       bot.setControlState('jump', false);
@@ -527,6 +789,8 @@ function createBlockPlacer(bot, deps) {
     } finally {
       try {
         bot.setControlState('jump', false);
+        bot.setControlState('forward', false);
+        bot.setControlState('sneak', false);
       } catch {
         // ignore
       }
@@ -545,12 +809,13 @@ function createBlockPlacer(bot, deps) {
   /**
    * Đặt 1 khối an toàn tại đúng tọa độ nguyên (targetPos.x, targetPos.y, targetPos.z)
    * dùng cho bắc cầu, tạo bậc hoặc lấp khe trong PathExecutor 3D.
+   * Có đủ nhịp đồng bộ tay cầm + góc nhìn + thử lại 2 lần + xác nhận blockUpdate từ server.
    */
   async function tryPlaceBlockAt(targetPos, options = {}) {
     if (!targetPos) return false;
     const allowGravity = Boolean(options.allowGravity);
     const useSneak = options.sneak !== false;
-    if (!isAvailable({ allowGravity, minIntervalMs: 100 })) return false;
+    if (!isAvailable({ allowGravity, minIntervalMs: 0 })) return false;
     if (!bot.entity || !bot.entity.position) return false;
 
     const tx = Math.floor(targetPos.x);
@@ -564,7 +829,7 @@ function createBlockPlacer(bot, deps) {
       return true;
     }
 
-    const support = findSolidNeighborSupport(bot, tx, ty, tz);
+    const support = findSolidNeighborSupport(bot, tx, ty, tz, options.preferAnchor || null);
     if (!support) return false;
 
     const item = findPlaceableBlock(bot, { allowGravity });
@@ -581,20 +846,42 @@ function createBlockPlacer(bot, deps) {
     setManualLookLock(true);
 
     try {
-      if (useSneak) bot.setControlState('sneak', true);
-      if (bot.heldItem?.name !== item.name) {
-        await bot.equip(item, 'hand');
+      const cdRemain = 140 - (Date.now() - lastPlaceAt);
+      if (cdRemain > 0) {
+        await sleep(cdRemain);
       }
+      if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+
+      if (useSneak) bot.setControlState('sneak', true);
+      await equipBlockCalmly(bot, item);
+
       if (typeof bot.lookAt === 'function') {
         await bot.lookAt(support.faceCenter, true).catch(() => {});
       }
-      await sleep(30);
+      // Chờ đủ 1.5-2 tick server để góc nhìn khớp hoàn toàn với mặt khối
+      await sleep(85);
 
-      const ok = await placeFaceFastNoHang(bot, support.refBlock, support.faceVec, 200);
-      await sleep(55);
+      let confirmed = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!isAlive() || isShuttingDown()) break;
+        const ok = await placeFaceFastNoHang(bot, support.refBlock, support.faceVec, 420);
+        confirmed = await waitForSolidBlockAt(bot, tx, ty, tz, 240);
+        if (confirmed) break;
+        if (ok) {
+          const check = getBlockSafe(bot, tx, ty, tz);
+          if (check && isSolidBlock(check)) {
+            confirmed = true;
+            break;
+          }
+        }
+        // Thử nhìn lại mặt khối rồi đặt thêm 1 lần nữa nếu nhịp đầu hụt do ping
+        if (attempt === 0 && typeof bot.lookAt === 'function') {
+          await bot.lookAt(support.faceCenter, true).catch(() => {});
+          await sleep(75);
+        }
+      }
 
-      const after = getBlockSafe(bot, tx, ty, tz);
-      if (ok && (!after || isSolidBlock(after))) {
+      if (confirmed) {
         recordSuccess();
         return true;
       }
@@ -618,7 +905,7 @@ function createBlockPlacer(bot, deps) {
   }
 
   /**
-   * 2. Bắc cầu ngắn (1-3 khối) qua khe nứt hoặc rãnh nước hẹp với chế độ sneak chống rơi.
+   * 2. Bắc cầu ngắn (1-3 khối) qua khe nứt hoặc rãnh nước hẹp với chế độ sneak sát mép & xác nhận khối xuất hiện.
    */
   async function tryBridgeGap(opportunity) {
     if (!opportunity || !opportunity.canBridge) return false;
@@ -633,7 +920,7 @@ function createBlockPlacer(bot, deps) {
 
     try {
       bot.clearControlStates();
-      await bot.equip(item, 'hand');
+      await equipBlockCalmly(bot, item);
 
       const { dir, gapCells } = opportunity;
       let anchorPos = { ...opportunity.anchor };
@@ -646,9 +933,7 @@ function createBlockPlacer(bot, deps) {
 
         const curItem = findPlaceableBlock(bot, { allowGravity: false });
         if (!curItem) break;
-        if (!bot.heldItem || bot.heldItem.name !== curItem.name) {
-          await bot.equip(curItem, 'hand');
-        }
+        await equipBlockCalmly(bot, curItem);
 
         const cell = gapCells[i];
         const refBlock = getBlockSafe(bot, anchorPos.x, anchorPos.y, anchorPos.z);
@@ -657,47 +942,80 @@ function createBlockPlacer(bot, deps) {
           return false;
         }
 
-        // Tiến nhẹ sát mép khối hiện tại (đang giữ sneak nên không rơi được)
-        const edgeX = anchorPos.x + 0.5 + dir.dx * 0.42;
-        const edgeZ = anchorPos.z + 0.5 + dir.dz * 0.42;
-        const distEdge = Math.hypot(edgeX - bot.entity.position.x, edgeZ - bot.entity.position.z);
-        if (distEdge > 0.22) {
-          const walkYaw = Math.atan2(-(edgeX - bot.entity.position.x), -(edgeZ - bot.entity.position.z));
-          await bot.look(walkYaw, -0.55, true).catch(() => {});
-          bot.setControlState('forward', true);
-          await sleep(Math.min(340, Math.max(120, Math.round(distEdge * 400))));
-          bot.setControlState('forward', false);
+        // Giữ sneak tiến tới SÁT MÉP khối (Minecraft sneak tự khóa không rơi, cho phép tâm người thò ra ~0.68 block để nhìn rõ mặt bên!)
+        const edgeX = anchorPos.x + 0.5 + dir.dx * 0.68;
+        const edgeZ = anchorPos.z + 0.5 + dir.dz * 0.68;
+        const walkYaw = Math.atan2(-(edgeX - bot.entity.position.x), -(edgeZ - bot.entity.position.z));
+        await bot.look(walkYaw, -0.65, true).catch(() => {});
+        bot.setControlState('forward', true);
+        let prevPosX = bot.entity.position.x;
+        let prevPosZ = bot.entity.position.z;
+        let stalledTicks = 0;
+        const edgeDeadline = Date.now() + 1050;
+        while (Date.now() < edgeDeadline && bot.entity?.position) {
+          await sleep(35);
+          const curP = bot.entity.position;
+          const rem = Math.hypot(edgeX - curP.x, edgeZ - curP.z);
+          if (rem <= 0.16) break;
+          const moved = Math.hypot(curP.x - prevPosX, curP.z - prevPosZ);
+          prevPosX = curP.x;
+          prevPosZ = curP.z;
+          if (moved < 0.012) {
+            stalledTicks++;
+            if (stalledTicks >= 3) break; // Sneak đã ghìm đúng sát mép vực!
+          } else {
+            stalledTicks = 0;
+          }
         }
+        bot.setControlState('forward', false);
+        await sleep(70);
 
         const faceTarget = new Vec3(
           anchorPos.x + 0.5 + dir.dx * 0.5,
-          anchorPos.y + 0.5,
+          anchorPos.y + 0.68,
           anchorPos.z + 0.5 + dir.dz * 0.5
         );
         await bot.lookAt(faceTarget, true).catch(() => {});
-        await sleep(randomInt(45, 85));
+        await sleep(90);
 
-        const ok = await placeFaceFastNoHang(bot, refBlock, new Vec3(dir.dx, 0, dir.dz), 200);
-        if (!ok) {
+        let confirmed = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await placeFaceFastNoHang(bot, refBlock, new Vec3(dir.dx, 0, dir.dz), 420);
+          confirmed = await waitForSolidBlockAt(bot, cell.x, cell.y, cell.z, 260);
+          if (confirmed) break;
+          if (attempt === 0) {
+            await bot.lookAt(faceTarget, true).catch(() => {});
+            await sleep(80);
+          }
+        }
+        if (!confirmed) {
           recordFailure('đặt cầu thất bại', cell);
           return false;
         }
         recordSuccess();
-        await sleep(randomInt(120, 190));
+        await sleep(80);
 
-        // Bước nhẹ lên khối vừa đặt (vẫn giữ sneak)
+        // Chỉ bước lên khối cầu SAU KHI server đã xác nhận khối tồn tại
         anchorPos = { x: cell.x, y: cell.y, z: cell.z };
-        await bot.look(dir.yaw, -0.12, true).catch(() => {});
+        const nextCenterX = cell.x + 0.5;
+        const nextCenterZ = cell.z + 0.5;
+        await bot.look(dir.yaw, -0.15, true).catch(() => {});
         bot.setControlState('forward', true);
-        await sleep(240);
+        const stepDeadline = Date.now() + 450;
+        while (Date.now() < stepDeadline && bot.entity?.position) {
+          await sleep(30);
+          if (Math.hypot(nextCenterX - bot.entity.position.x, nextCenterZ - bot.entity.position.z) <= 0.32) {
+            break;
+          }
+        }
         bot.setControlState('forward', false);
       }
 
-      // Bước hẳn sang bờ bên kia rồi bỏ sneak
+      // Bước hẳn sang bờ bên kia rồi mới nhả sneak
       await bot.look(dir.yaw, 0, true).catch(() => {});
       bot.setControlState('sneak', false);
       bot.setControlState('forward', true);
-      await sleep(280);
+      await sleep(300);
       bot.setControlState('forward', false);
 
       setLookTarget(dir.yaw, 0);
@@ -735,9 +1053,10 @@ function createBlockPlacer(bot, deps) {
       setManualLookLock(true);
       try {
         await bot.look(opportunity.dir.yaw, -0.1, true).catch(() => {});
+        await sleep(60);
         bot.setControlState('forward', true);
         bot.setControlState('jump', true);
-        await sleep(360);
+        await sleep(380);
         bot.setControlState('jump', false);
         bot.setControlState('forward', false);
         setLookTarget(opportunity.dir.yaw, 0);
@@ -756,7 +1075,8 @@ function createBlockPlacer(bot, deps) {
 
     try {
       bot.clearControlStates();
-      await bot.equip(item, 'hand');
+      await waitUntilHorizontallySteady(bot, 120);
+      await equipBlockCalmly(bot, item);
 
       const floorBlk = getBlockSafe(bot, opportunity.floorPos.x, opportunity.floorPos.y, opportunity.floorPos.z);
       if (!floorBlk || !isSolidBlock(floorBlk)) {
@@ -769,21 +1089,31 @@ function createBlockPlacer(bot, deps) {
         opportunity.floorPos.z + 0.5
       );
       await bot.lookAt(topCenter, true).catch(() => {});
-      await sleep(randomInt(50, 95));
+      await sleep(90);
 
-      const ok = await placeFaceFastNoHang(bot, floorBlk, new Vec3(0, 1, 0), 200);
-      if (!ok) {
+      let confirmed = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await placeFaceFastNoHang(bot, floorBlk, new Vec3(0, 1, 0), 420);
+        confirmed = await waitForSolidBlockAt(bot, opportunity.stepPos.x, opportunity.stepPos.y, opportunity.stepPos.z, 260);
+        if (confirmed) break;
+        if (attempt === 0) {
+          await bot.lookAt(topCenter, true).catch(() => {});
+          await sleep(80);
+        }
+      }
+
+      if (!confirmed) {
         recordFailure('đặt bậc đệm thất bại', opportunity.stepPos);
         return false;
       }
       recordSuccess();
       log('BUILD', `Đã đặt 1 khối ${item.name} làm bậc đệm vượt vách cao 2 khối.`);
 
-      await sleep(randomInt(110, 170));
+      await sleep(90);
       await bot.look(opportunity.dir.yaw, -0.1, true).catch(() => {});
       bot.setControlState('forward', true);
       bot.setControlState('jump', true);
-      await sleep(360);
+      await sleep(380);
       bot.setControlState('jump', false);
       bot.setControlState('forward', false);
 

@@ -1396,9 +1396,11 @@ function attachSmartBehaviors(bot) {
             ? distXZ <= 0.95 && pos.y >= wp.y - 0.2
             : act === 'climb_down'
               ? distXZ <= 0.95 && pos.y <= wp.y + 0.35
-              : act === 'walk' || act === 'step_up'
-                ? distXZ <= reachThreshold && dy <= 1.35
-                : distXZ <= 0.88 && dy <= 0.95;
+              : act === 'step_up'
+                ? distXZ <= 0.48 && pos.y >= wp.y - 0.15 && (bot.entity.onGround || distXZ <= 0.34)
+                : act === 'walk'
+                  ? distXZ <= Math.min(reachThreshold, 0.86) && dy <= 1.15
+                  : distXZ <= 0.88 && dy <= 0.95;
       if (reached) {
         if (act === 'climb_up') {
           try { bot.setControlState('jump', false); } catch { /* ignore */ }

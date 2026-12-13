@@ -172,6 +172,7 @@ function createPathExecutor(bot, deps) {
 
   async function runBridgeStepAsync(wp, myToken, onComplete) {
     actionBusy = true;
+    setManualLookLock(true);
     try {
       if (!wp.placePos || !blockPlacer || typeof blockPlacer.tryPlaceBlockAt !== 'function') {
         onComplete?.(false);
@@ -185,40 +186,93 @@ function createPathExecutor(bot, deps) {
       const targetX = wp.placePos.x + 0.5;
       const targetZ = wp.placePos.z + 0.5;
       const pos = bot.entity.position;
-      const walkYaw = Math.atan2(-(targetX - pos.x), -(targetZ - pos.z));
+      const anchorX = Math.floor(pos.x);
+      const anchorY = Math.floor(wp.placePos.y);
+      const anchorZ = Math.floor(pos.z);
+      const dirX = Math.sign(wp.placePos.x - anchorX);
+      const dirZ = Math.sign(wp.placePos.z - anchorZ);
+      const hasCardDir = dirX !== 0 || dirZ !== 0;
 
-      // Giữ sneak tiến sát mép khối đang đứng để với tới mặt bên khe hở
+      // Mục tiêu mép nhô khi giữ sneak (+0.68 từ tâm khối đang đứng) để lộ rõ mặt bên của khối tựa
+      const rimX = hasCardDir ? anchorX + 0.5 + dirX * 0.68 : targetX;
+      const rimZ = hasCardDir ? anchorZ + 0.5 + dirZ * 0.68 : targetZ;
+      const preferAnchor = hasCardDir ? { x: anchorX, y: anchorY, z: anchorZ } : null;
+
+      const rimYaw = Math.atan2(-(rimX - pos.x), -(rimZ - pos.z));
       bot.clearControlStates();
       bot.setControlState('sneak', true);
-      setLookTarget(walkYaw, -0.5);
-      await bot.look(walkYaw, -0.5, true).catch(() => {});
+      setLookTarget(rimYaw, -0.55);
+      await bot.look(rimYaw, -0.55, true).catch(() => {});
 
-      const distHoriz = Math.hypot(targetX - pos.x, targetZ - pos.z);
-      if (distHoriz > 1.05) {
+      // Rón rén tiến sát mép khối, dừng khi tới điểm mép hoặc bị sneak kìm lại 2 nhịp liên tiếp
+      const approachStart = Date.now();
+      let prevX = pos.x;
+      let prevZ = pos.z;
+      let stalledTicks = 0;
+      const initialRimDist = Math.hypot(rimX - pos.x, rimZ - pos.z);
+      if (initialRimDist > 0.16) {
         bot.setControlState('forward', true);
-        await sleep(Math.min(260, Math.max(100, Math.round((distHoriz - 0.85) * 320))));
+        while (Date.now() - approachStart < 1050) {
+          if (myToken !== actionToken || !isAlive() || isShuttingDown() || !bot.entity?.position) break;
+          await sleep(35);
+          const cur = bot.entity?.position;
+          if (!cur) break;
+          const rimDist = Math.hypot(rimX - cur.x, rimZ - cur.z);
+          if (rimDist <= 0.16) break;
+          const moved = Math.hypot(cur.x - prevX, cur.z - prevZ);
+          if (moved < 0.012) {
+            stalledTicks++;
+            if (stalledTicks >= 3) break;
+          } else {
+            stalledTicks = 0;
+          }
+          prevX = cur.x;
+          prevZ = cur.z;
+          const stepYaw = Math.atan2(-(rimX - cur.x), -(rimZ - cur.z));
+          await bot.look(stepYaw, -0.55, true).catch(() => {});
+        }
         bot.setControlState('forward', false);
       }
 
+      // Chờ tắt quán tính trượt ngang (~1.5 tick) trước khi xoay mặt đặt khối
+      await sleep(75);
       if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
 
       const placed = await blockPlacer.tryPlaceBlockAt(wp.placePos, {
         allowGravity: false,
         sneak: true,
         keepSneak: true,
+        preferAnchor,
       });
       if (myToken !== actionToken) return;
 
-      if (placed) {
-        // Bước nhẹ lên khối cầu vừa đặt
-        await bot.look(walkYaw, -0.1, true).catch(() => {});
+      // Chỉ bước tiếp lên cầu khi server đã xác nhận khối cứng thật sự tồn tại
+      const placedBlock = getBlockSafe(bot, wp.placePos.x, wp.placePos.y, wp.placePos.z);
+      const confirmedSolid = Boolean(placed && placedBlock && isSolidBlock(placedBlock));
+
+      if (confirmedSolid) {
+        setManualLookLock(true);
+        const curPos = bot.entity?.position || pos;
+        const stepYaw = Math.atan2(-(targetX - curPos.x), -(targetZ - curPos.z));
+        setLookTarget(stepYaw, -0.12);
+        await bot.look(stepYaw, -0.12, true).catch(() => {});
+        bot.setControlState('sneak', true);
         bot.setControlState('forward', true);
-        await sleep(220);
+
+        const walkStart = Date.now();
+        while (Date.now() - walkStart < 480) {
+          if (myToken !== actionToken || !isAlive() || isShuttingDown() || !bot.entity?.position) break;
+          await sleep(30);
+          const cur = bot.entity?.position;
+          if (!cur) break;
+          if (Math.hypot(targetX - cur.x, targetZ - cur.z) <= 0.34) break;
+        }
         bot.setControlState('forward', false);
         bot.setControlState('sneak', false);
         lastActionResult = { ok: true, at: Date.now(), action: 'bridge' };
         onComplete?.(true);
       } else {
+        bot.setControlState('forward', false);
         bot.setControlState('sneak', false);
         lastActionResult = { ok: false, at: Date.now(), action: 'bridge' };
         onComplete?.(false);
@@ -242,6 +296,7 @@ function createPathExecutor(bot, deps) {
         } catch {
           // ignore
         }
+        setManualLookLock(false);
         actionBusy = false;
       }
     }
@@ -541,15 +596,17 @@ function createPathExecutor(bot, deps) {
 
     if (act === 'pillar_up') {
       const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
-      if (distXZ > 0.55) {
-        // Tiến về tâm khối cần leo trước khi nhảy đặt khối
+      if (distXZ > 0.42) {
+        // Tiến từ tốn về sát tâm khối cần leo trước khi nhảy đặt khối dưới chân
         const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
         setLookTarget(moveYaw, 0);
-        bot.setControlState('sneak', false);
+        bot.setControlState('sneak', distXZ < 0.7);
         bot.setControlState('sprint', false);
         bot.setControlState('forward', true);
         return 'steering';
       }
+      bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
       if (!bot.entity?.onGround) return 'busy';
       const myToken = ++actionToken;
       void runPillarUpAsync(wp, myToken, (ok) => {

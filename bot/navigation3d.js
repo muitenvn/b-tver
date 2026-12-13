@@ -285,12 +285,12 @@ function isSolidBlock(block) {
  * Quét tia dọc lên trời (mặc định 22 block, bỏ qua lá cây/tuyết mỏng)
  * để phân biệt chính xác mặt đất thoáng trời và hang động/mái đá che kín.
  */
-function isOpenToSky(bot, x, baseY, z, maxCheck = 22) {
+function isOpenToSky(bot, x, baseY, z, maxCheck = 22, blockFn = null) {
   const bx = Math.floor(x);
   const by = Math.floor(baseY);
   const bz = Math.floor(z);
   for (let dy = 2; dy <= maxCheck; dy++) {
-    const b = getBlockSafe(bot, bx, by + dy, bz);
+    const b = blockFn ? blockFn(bx, by + dy, bz) : getBlockSafe(bot, bx, by + dy, bz);
     if (!b) continue;
     if (isPassableBlock(b) || isFoliageBlock(b) || isWaterBlock(b)) continue;
     if (isSolidBlock(b)) {
@@ -382,17 +382,17 @@ function isSoftDigBlock(block) {
 /**
  * Quét một cột 3D từ (baseY - 3) tới (baseY + 2) để phân loại địa hình có thể bước tới.
  */
-function probeColumn3D(bot, x, baseY, z) {
+function probeColumn3D(bot, x, baseY, z, blockFn = null) {
   const bx = Math.floor(x);
   const by = Math.floor(baseY);
   const bz = Math.floor(z);
 
-  const bBelow3 = getBlockSafe(bot, bx, by - 3, bz);
-  const bBelow2 = getBlockSafe(bot, bx, by - 2, bz);
-  const bBelow1 = getBlockSafe(bot, bx, by - 1, bz);
-  const bFeet = getBlockSafe(bot, bx, by, bz);
-  const bHead = getBlockSafe(bot, bx, by + 1, bz);
-  const bAbove = getBlockSafe(bot, bx, by + 2, bz);
+  const bBelow3 = blockFn ? blockFn(bx, by - 3, bz) : getBlockSafe(bot, bx, by - 3, bz);
+  const bBelow2 = blockFn ? blockFn(bx, by - 2, bz) : getBlockSafe(bot, bx, by - 2, bz);
+  const bBelow1 = blockFn ? blockFn(bx, by - 1, bz) : getBlockSafe(bot, bx, by - 1, bz);
+  const bFeet = blockFn ? blockFn(bx, by, bz) : getBlockSafe(bot, bx, by, bz);
+  const bHead = blockFn ? blockFn(bx, by + 1, bz) : getBlockSafe(bot, bx, by + 1, bz);
+  const bAbove = blockFn ? blockFn(bx, by + 2, bz) : getBlockSafe(bot, bx, by + 2, bz);
 
   // Nguy hiểm ở bất kỳ tầng nào quanh thân/chân
   if (
@@ -464,6 +464,7 @@ function canStepBetween(bot, fromX, fromY, fromZ, toX, toZ, options = {}) {
 
   const probeFn = options.probeCached || probeColumn3D;
   const skyFn = options.skyCached || isOpenToSky;
+  const blockFn = options.blockCached || null;
 
   const col = probeFn(bot, toX, fromY, toZ);
   if (
@@ -477,7 +478,9 @@ function canStepBetween(bot, fromX, fromY, fromZ, toX, toZ, options = {}) {
 
   // Khi leo bậc +1, cần khoảng trống trên đầu tại ô xuất phát (fromY + 2)
   if (col.kind === 'step_up') {
-    const selfHeadroom = getBlockSafe(bot, fromX, fromY + 2, fromZ);
+    const selfHeadroom = blockFn
+      ? blockFn(fromX, fromY + 2, fromZ)
+      : getBlockSafe(bot, fromX, fromY + 2, fromZ);
     if (!isPassableBlock(selfHeadroom)) {
       return { ok: false, kind: 'blocked', nextY: fromY, cost: Infinity, openSky: false };
     }
@@ -486,10 +489,18 @@ function canStepBetween(bot, fromX, fromY, fromZ, toX, toZ, options = {}) {
   // Chống kẹt góc khi đi chéo: cả 2 ô kề góc phải thông thoáng và không chứa nguy hiểm
   if (isDiag) {
     const checkY = Math.max(fromY, col.nextY);
-    const side1Feet = getBlockSafe(bot, fromX + dx, checkY, fromZ);
-    const side1Head = getBlockSafe(bot, fromX + dx, checkY + 1, fromZ);
-    const side2Feet = getBlockSafe(bot, fromX, checkY, fromZ + dz);
-    const side2Head = getBlockSafe(bot, fromX, checkY + 1, fromZ + dz);
+    const side1Feet = blockFn
+      ? blockFn(fromX + dx, checkY, fromZ)
+      : getBlockSafe(bot, fromX + dx, checkY, fromZ);
+    const side1Head = blockFn
+      ? blockFn(fromX + dx, checkY + 1, fromZ)
+      : getBlockSafe(bot, fromX + dx, checkY + 1, fromZ);
+    const side2Feet = blockFn
+      ? blockFn(fromX, checkY, fromZ + dz)
+      : getBlockSafe(bot, fromX, checkY, fromZ + dz);
+    const side2Head = blockFn
+      ? blockFn(fromX, checkY + 1, fromZ + dz)
+      : getBlockSafe(bot, fromX, checkY + 1, fromZ + dz);
 
     if (
       !isPassableBlock(side1Feet) ||
@@ -539,10 +550,18 @@ function canStepBetween(bot, fromX, fromY, fromZ, toX, toZ, options = {}) {
 
   // Phạt nhẹ ô sát lava/lửa để bot đi giữa đường an toàn hơn
   if (options.checkAdjacentHazards !== false) {
-    const leftCheck = getBlockSafe(bot, toX + 1, col.nextY - 1, toZ);
-    const rightCheck = getBlockSafe(bot, toX - 1, col.nextY - 1, toZ);
-    const fwdCheck = getBlockSafe(bot, toX, col.nextY - 1, toZ + 1);
-    const backCheck = getBlockSafe(bot, toX, col.nextY - 1, toZ - 1);
+    const leftCheck = blockFn
+      ? blockFn(toX + 1, col.nextY - 1, toZ)
+      : getBlockSafe(bot, toX + 1, col.nextY - 1, toZ);
+    const rightCheck = blockFn
+      ? blockFn(toX - 1, col.nextY - 1, toZ)
+      : getBlockSafe(bot, toX - 1, col.nextY - 1, toZ);
+    const fwdCheck = blockFn
+      ? blockFn(toX, col.nextY - 1, toZ + 1)
+      : getBlockSafe(bot, toX, col.nextY - 1, toZ + 1);
+    const backCheck = blockFn
+      ? blockFn(toX, col.nextY - 1, toZ - 1)
+      : getBlockSafe(bot, toX, col.nextY - 1, toZ - 1);
     if (
       isHazardBlock(leftCheck) ||
       isHazardBlock(rightCheck) ||
@@ -811,14 +830,35 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
   if (dist < 0.8 || dist > 8.2) return false;
   if (Math.abs(p2.y - p1.y) > 1) return false;
 
-  const steps = Math.ceil(dist / 0.6);
+  const steps = Math.ceil(dist / 0.5);
   let simY = Math.floor(p1.y);
+  let prevBx = Math.floor(p1.x);
+  let prevBz = Math.floor(p1.z);
 
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
     const sx = p1.x + dx * t;
     const sz = p1.z + dz * t;
-    const col = probeFn(bot, Math.floor(sx), simY, Math.floor(sz));
+    const curBx = Math.floor(sx);
+    const curBz = Math.floor(sz);
+
+    // Chặn cắt chéo qua góc tường (corner-clip) khi cả X và Z cùng đổi ô trong 1 bước
+    if (curBx !== prevBx && curBz !== prevBz) {
+      const side1Feet = getBlockSafe(bot, curBx, simY, prevBz);
+      const side1Head = getBlockSafe(bot, curBx, simY + 1, prevBz);
+      const side2Feet = getBlockSafe(bot, prevBx, simY, curBz);
+      const side2Head = getBlockSafe(bot, prevBx, simY + 1, curBz);
+      if (
+        !isPassableBlock(side1Feet) ||
+        !isPassableBlock(side1Head) ||
+        !isPassableBlock(side2Feet) ||
+        !isPassableBlock(side2Head)
+      ) {
+        return false;
+      }
+    }
+
+    const col = probeFn(bot, curBx, simY, curBz);
     if (
       col.kind === 'hazard' ||
       col.kind === 'blocked' ||
@@ -834,10 +874,12 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
         return false;
       }
     }
-    if (requireOpenSky && !skyFn(bot, Math.floor(sx), col.nextY, Math.floor(sz), 18)) {
+    if (requireOpenSky && !skyFn(bot, curBx, col.nextY, curBz, 18)) {
       return false;
     }
     simY = col.nextY;
+    prevBx = curBx;
+    prevBz = curBz;
   }
 
   return Math.abs(simY - Math.floor(p2.y)) <= 1;
@@ -921,6 +963,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
 
   const probeCache = new Map();
   const skyCache = new Map();
+  const blockCache = new Map();
 
   // Mở rộng STRIDE lên 96 (offset +48) để hỗ trợ maxRange tới 36 không bao giờ trùng khóa
   const STRIDE_Y = 96;
@@ -933,11 +976,21 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     return (rx * STRIDE_Y + ry) * STRIDE_Z + rz;
   }
 
+  function blockCached(x, y, z) {
+    const k = packRelKey(x, y, z);
+    let b = blockCache.get(k);
+    if (b === undefined) {
+      b = getBlockSafe(bot, x, y, z);
+      blockCache.set(k, b);
+    }
+    return b;
+  }
+
   function probeCached(b, x, y, z) {
     const k = packRelKey(x, y, z);
     let res = probeCache.get(k);
     if (res === undefined) {
-      res = probeColumn3D(b, x, y, z);
+      res = probeColumn3D(b, x, y, z, blockCached);
       probeCache.set(k, res);
     }
     return res;
@@ -947,7 +1000,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     const k = packRelKey(x, y, z);
     let res = skyCache.get(k);
     if (res === undefined) {
-      res = isOpenToSky(b, x, y, z, maxCheck);
+      res = isOpenToSky(b, x, y, z, maxCheck, blockCached);
       skyCache.set(k, res);
     }
     return res;
@@ -969,9 +1022,9 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     const adz = Math.abs(gz - z);
     const octile = adx > adz ? adx + 0.4142 * adz : adz + 0.4142 * adx;
     const dy = gy - y;
-    // Leo lên tốn nhiều công hơn đi xuống khi có MLG/rơi bậc
-    const vertCost = dy > 0 ? dy * 1.55 : Math.abs(dy) * 0.75;
-    return (octile + vertCost) * 1.05;
+    // Leo lên tốn công hơn đi ngang; hệ số 2.05 giúp A* bắn thẳng lên cột khối/cầu thang thay vì lan rộng dưới đất
+    const vertCost = dy > 0 ? dy * 2.05 : Math.abs(dy) * 0.75;
+    return (octile + vertCost) * 1.18;
   }
 
   const startKey = packRelKey(sx, sy, sz);
@@ -988,8 +1041,9 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   open.push(startNode);
   gScore.set(startKey, 0);
 
+  const partialDyWeight = gy - sy >= 2 ? 2.25 : 1.05;
   let bestPartial = startNode;
-  let bestPartialScore = escapeMode ? sy * 10 : -Math.hypot(gx - sx, gz - sz) - Math.abs(gy - sy) * 0.85;
+  let bestPartialScore = escapeMode ? sy * 10 : -Math.hypot(gx - sx, gz - sz) - Math.abs(gy - sy) * partialDyWeight;
   let goalNode = null;
   let reachedSky = false;
   let nodesExpanded = 0;
@@ -1004,6 +1058,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     checkAdjacentHazards: options.checkAdjacentHazards,
     probeCached,
     skyCached,
+    blockCached,
   };
 
   function tryPushCandidate(cur, nx, ny, nz, stepCost, openSky, action, extra = null) {
@@ -1065,7 +1120,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
         goalNode = cur;
         break;
       }
-      const pScore = -distGoal - dyGoal * 1.05;
+      const pScore = -distGoal - dyGoal * partialDyWeight;
       if (nodesExpanded > 1 && pScore > bestPartialScore) {
         bestPartialScore = pScore;
         bestPartial = cur;
@@ -1092,11 +1147,11 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
         const nz = cur.z + CARDINAL_4[d][1];
         if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange) continue;
 
-        const nextFloor = getBlockSafe(bot, nx, cur.y - 1, nz);
+        const nextFloor = blockCached(nx, cur.y - 1, nz);
         if (!isSolidBlock(nextFloor) || isHazardBlock(nextFloor) || isWaterBlock(nextFloor)) continue;
 
-        const nextFeet = getBlockSafe(bot, nx, cur.y, nz);
-        const nextHead = getBlockSafe(bot, nx, cur.y + 1, nz);
+        const nextFeet = blockCached(nx, cur.y, nz);
+        const nextHead = blockCached(nx, cur.y + 1, nz);
         const feetDoor = isHandOpenableDoorOrGate(nextFeet);
         const headDoor = isHandOpenableDoorOrGate(nextHead);
         if (!feetDoor && !headDoor) continue;
@@ -1114,13 +1169,13 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
 
     // 1c. Trèo thang / dây leo / giàn giáo (lên, xuống, bước vào trục thang & bước lên bậc đỉnh thang)
     if (allowClimb) {
-      const curFeetBlk = getBlockSafe(bot, cur.x, cur.y, cur.z);
-      const curHeadBlk = getBlockSafe(bot, cur.x, cur.y + 1, cur.z);
-      const curBelowBlk = getBlockSafe(bot, cur.x, cur.y - 1, cur.z);
+      const curFeetBlk = blockCached(cur.x, cur.y, cur.z);
+      const curHeadBlk = blockCached(cur.x, cur.y + 1, cur.z);
+      const curBelowBlk = blockCached(cur.x, cur.y - 1, cur.z);
       const onClimbable = isClimbableBlock(curFeetBlk) || isClimbableBlock(curHeadBlk);
 
       if (onClimbable) {
-        const aboveHead = getBlockSafe(bot, cur.x, cur.y + 2, cur.z);
+        const aboveHead = blockCached(cur.x, cur.y + 2, cur.z);
         if ((isPassableBlock(aboveHead) || isClimbableBlock(aboveHead)) && !isHazardBlock(aboveHead)) {
           const openSkyUp = escapeMode ? skyCached(bot, cur.x, cur.y + 1, cur.z, 20) : cur.openSky;
           tryPushCandidate(cur, cur.x, cur.y + 1, cur.z, 1.25, openSkyUp, 'climb_up', {
@@ -1132,9 +1187,9 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
             const nx = cur.x + CARDINAL_4[d][0];
             const nz = cur.z + CARDINAL_4[d][1];
             if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange) continue;
-            const ledgeFloor = getBlockSafe(bot, nx, cur.y, nz);
-            const ledgeFeet = getBlockSafe(bot, nx, cur.y + 1, nz);
-            const ledgeHead = getBlockSafe(bot, nx, cur.y + 2, nz);
+            const ledgeFloor = blockCached(nx, cur.y, nz);
+            const ledgeFeet = blockCached(nx, cur.y + 1, nz);
+            const ledgeHead = blockCached(nx, cur.y + 2, nz);
             if (
               isSolidBlock(ledgeFloor) &&
               !isHazardBlock(ledgeFloor) &&
@@ -1160,12 +1215,15 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
         const nx = cur.x + CARDINAL_4[d][0];
         const nz = cur.z + CARDINAL_4[d][1];
         if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange) continue;
-        const nextFeet = getBlockSafe(bot, nx, cur.y, nz);
-        const nextHead = getBlockSafe(bot, nx, cur.y + 1, nz);
-        const nextFloor = getBlockSafe(bot, nx, cur.y - 1, nz);
+        const nextFeet = blockCached(nx, cur.y, nz);
+        const nextFloor = blockCached(nx, cur.y - 1, nz);
+        const feetClimb = isClimbableBlock(nextFeet);
+        const floorClimb = isClimbableBlock(nextFloor);
+        if (!feetClimb && !floorClimb) continue;
 
+        const nextHead = blockCached(nx, cur.y + 1, nz);
         if (
-          isClimbableBlock(nextFeet) &&
+          feetClimb &&
           !isSolidBlock(nextFloor) &&
           (isPassableBlock(nextHead) || isClimbableBlock(nextHead)) &&
           !isHazardBlock(nextFeet)
@@ -1174,10 +1232,10 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
             ladderPos: { x: nx, y: cur.y, z: nz },
           });
         } else if (
-          !isClimbableBlock(nextFeet) &&
+          !feetClimb &&
           isPassableBlock(nextFeet) &&
           isPassableBlock(nextHead) &&
-          isClimbableBlock(nextFloor) &&
+          floorClimb &&
           !isHazardBlock(nextFloor)
         ) {
           tryPushCandidate(cur, nx, cur.y - 1, nz, 1.35, cur.openSky, 'climb_down', {
@@ -1190,21 +1248,32 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     if (!allowActions) continue;
 
     // Kiểm tra nền dưới chân hiện tại (là nền đặc thực HOẶC khối ảo vừa đặt từ pillar_up/bridge)
-    const curFloorReal = getBlockSafe(bot, cur.x, cur.y - 1, cur.z);
+    const curFloorReal = blockCached(cur.x, cur.y - 1, cur.z);
     const hasSolidFoot =
       (curFloorReal && isSolidBlock(curFloorReal) && !isHazardBlock(curFloorReal)) ||
       cur.action === 'pillar_up' ||
       cur.action === 'bridge';
 
     // 2. Leo cao bằng đặt khối dưới chân (Pillar-Up: cur.y -> cur.y + 1)
-    if (allowPillar && hasSolidFoot) {
+    // Chỉ leo khi đích ở cao hơn, thoát hang, HOẶC ngay sát vách tường cần trèo vượt qua (tránh nổ nhánh trên đất phẳng!)
+    const needClimbHigher = cur.y < gy;
+    const wallBesideToClimbOver =
+      !needClimbHigher &&
+      cur.y <= gy + 1 &&
+      cur.action !== 'bridge' &&
+      (isSolidBlock(blockCached(cur.x + 1, cur.y, cur.z)) ||
+        isSolidBlock(blockCached(cur.x - 1, cur.y, cur.z)) ||
+        isSolidBlock(blockCached(cur.x, cur.y, cur.z + 1)) ||
+        isSolidBlock(blockCached(cur.x, cur.y, cur.z - 1)));
+    if (allowPillar && hasSolidFoot && (escapeMode || needClimbHigher || wallBesideToClimbOver)) {
       const ny = cur.y + 1;
       const blockedHere = blockedCoordsFn ? blockedCoordsFn(cur.x, cur.y, cur.z) : false;
       if (!blockedHere) {
-        const headAbove = getBlockSafe(bot, cur.x, cur.y + 2, cur.z);
+        const headAbove = blockCached(cur.x, cur.y + 2, cur.z);
         if (isPassableBlock(headAbove) && !isHazardBlock(headAbove)) {
           const openSkyUp = escapeMode ? skyCached(bot, cur.x, ny, cur.z, 20) : cur.openSky;
-          tryPushCandidate(cur, cur.x, ny, cur.z, 2.85, openSkyUp, 'pillar_up', {
+          const pillarCost = cur.action === 'pillar_up' ? 2.15 : 2.65;
+          tryPushCandidate(cur, cur.x, ny, cur.z, pillarCost, openSkyUp, 'pillar_up', {
             placePos: { x: cur.x, y: cur.y, z: cur.z },
           });
         }
@@ -1212,6 +1281,12 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     }
 
     // Các cạnh 4 hướng trục chính (parkour, bridge, dig_move, dig_step_up, mlg_drop)
+    // Khi đang giữa cột pillar_up: chỉ cho phép bắc cầu ngang khi đã lên gần ngang độ cao mục tiêu (tránh nổ nhánh giữa không trung!)
+    const canBridgeFromHere =
+      allowBridge &&
+      hasSolidFoot &&
+      (cur.action !== 'pillar_up' || escapeMode || Math.abs(cur.y - gy) <= 1);
+
     for (let d = 0; d < CARDINAL_4.length; d++) {
       const dx = CARDINAL_4[d][0];
       const dz = CARDINAL_4[d][1];
@@ -1219,14 +1294,13 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
       const nz = cur.z + dz;
       if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange) continue;
 
-      const nextFeet = getBlockSafe(bot, nx, cur.y, nz);
-      const nextHead = getBlockSafe(bot, nx, cur.y + 1, nz);
-      const nextFloor = getBlockSafe(bot, nx, cur.y - 1, nz);
+      const nextFeet = blockCached(nx, cur.y, nz);
+      const nextHead = blockCached(nx, cur.y + 1, nz);
+      const nextFloor = blockCached(nx, cur.y - 1, nz);
 
       // 3. Bắc cầu (Bridge) qua khoảng trống / nước / vực ở (nx, cur.y - 1, nz)
       if (
-        allowBridge &&
-        hasSolidFoot &&
+        canBridgeFromHere &&
         isPassableBlock(nextFeet) &&
         isPassableBlock(nextHead) &&
         !isHazardBlock(nextFeet) &&
@@ -1237,7 +1311,8 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
       ) {
         const blockedBridge = blockedCoordsFn ? blockedCoordsFn(nx, cur.y - 1, nz) : false;
         if (!blockedBridge) {
-          tryPushCandidate(cur, nx, cur.y, nz, 2.75, cur.openSky, 'bridge', {
+          const bridgeCost = cur.action === 'bridge' ? 2.05 : 2.45;
+          tryPushCandidate(cur, nx, cur.y, nz, bridgeCost, cur.openSky, 'bridge', {
             placePos: { x: nx, y: cur.y - 1, z: nz },
           });
         }
@@ -1245,16 +1320,16 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
 
       // 4. Nhảy Parkour qua khe 1 hoặc 2 block (hoặc rãnh nước) khi đầu cất cánh thoáng
       if (allowParkour && hasSolidFoot && !isSolidBlock(nextFloor) && isPassableBlock(nextFeet) && isPassableBlock(nextHead)) {
-        const takeoffHead = getBlockSafe(bot, cur.x, cur.y + 2, cur.z);
+        const takeoffHead = blockCached(cur.x, cur.y + 2, cur.z);
         if (isPassableBlock(takeoffHead)) {
           for (let gap = 1; gap <= 2; gap++) {
             let gapClear = true;
             for (let k = 1; k <= gap; k++) {
               const gxCell = cur.x + dx * k;
               const gzCell = cur.z + dz * k;
-              const gf = getBlockSafe(bot, gxCell, cur.y, gzCell);
-              const gh = getBlockSafe(bot, gxCell, cur.y + 1, gzCell);
-              const ga = getBlockSafe(bot, gxCell, cur.y + 2, gzCell);
+              const gf = blockCached(gxCell, cur.y, gzCell);
+              const gh = blockCached(gxCell, cur.y + 1, gzCell);
+              const ga = blockCached(gxCell, cur.y + 2, gzCell);
               if (
                 !isPassableBlock(gf) ||
                 !isPassableBlock(gh) ||
@@ -1276,10 +1351,10 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
             const yOffsets = gap === 1 ? [0, 1, -1] : [0, -1];
             for (let yo = 0; yo < yOffsets.length; yo++) {
               const ly = cur.y + yOffsets[yo];
-              const lFloor = getBlockSafe(bot, lx, ly - 1, lz);
-              const lFeet = getBlockSafe(bot, lx, ly, lz);
-              const lHead = getBlockSafe(bot, lx, ly + 1, lz);
-              const lAbove = getBlockSafe(bot, lx, ly + 2, lz);
+              const lFloor = blockCached(lx, ly - 1, lz);
+              const lFeet = blockCached(lx, ly, lz);
+              const lHead = blockCached(lx, ly + 1, lz);
+              const lAbove = blockCached(lx, ly + 2, lz);
               if (
                 isSolidBlock(lFloor) &&
                 !isHazardBlock(lFloor) &&
@@ -1344,9 +1419,9 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
 
         // 5b. Đào bậc thang đi lên tới (nx, cur.y + 1, nz)
         if (isSolidBlock(nextFeet) && !isHazardBlock(nextFeet) && !isWaterBlock(nextFeet)) {
-          const curHead2 = getBlockSafe(bot, cur.x, cur.y + 2, cur.z);
-          const nextUpFeet = getBlockSafe(bot, nx, cur.y + 1, nz);
-          const nextUpHead = getBlockSafe(bot, nx, cur.y + 2, nz);
+          const curHead2 = blockCached(cur.x, cur.y + 2, cur.z);
+          const nextUpFeet = blockCached(nx, cur.y + 1, nz);
+          const nextUpHead = blockCached(nx, cur.y + 2, nz);
           const need1 = !isPassableBlock(curHead2);
           const need2 = !isPassableBlock(nextUpFeet);
           const need3 = !isPassableBlock(nextUpHead);
@@ -1389,7 +1464,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
         let safeDrop = true;
         for (let drop = 1; drop <= 24; drop++) {
           const checkY = cur.y - drop;
-          const b = getBlockSafe(bot, nx, checkY, nz);
+          const b = blockCached(nx, checkY, nz);
           if (isHazardBlock(b)) {
             safeDrop = false;
             break;
@@ -1406,8 +1481,8 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
         if (safeDrop && landY !== null) {
           const dropHeight = cur.y - landY;
           if (dropHeight >= 4 && dropHeight <= 24) {
-            const lFeet = getBlockSafe(bot, nx, landY, nz);
-            const lHead = getBlockSafe(bot, nx, landY + 1, nz);
+            const lFeet = blockCached(nx, landY, nz);
+            const lHead = blockCached(nx, landY + 1, nz);
             if ((isPassableBlock(lFeet) || isWaterBlock(lFeet)) && isPassableBlock(lHead)) {
               const mlgCost = 2.6 + dropHeight * 0.12;
               tryPushCandidate(cur, nx, landY, nz, mlgCost, cur.openSky, 'mlg_drop', {
