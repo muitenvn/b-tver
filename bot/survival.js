@@ -754,6 +754,7 @@ function createSurvivalController(bot, deps) {
     normalizeAngle,
     probeColumn3D,
     isOpenToSky,
+    findBestShoreDirection,
     isDirectionSafeStep,
     findPath3D,
     carveEscapeStep3D,
@@ -775,6 +776,7 @@ function createSurvivalController(bot, deps) {
       .map((s) => String(s || '').trim().toLowerCase())
       .filter(Boolean)
   );
+  let bodyguardOwnerName = null;
 
   let isEating = false;
   let eatKiteStartedAt = 0;
@@ -841,6 +843,33 @@ function createSurvivalController(bot, deps) {
   function isAdminPlayer(name) {
     if (!name || adminOwnerSet.size === 0) return false;
     return adminOwnerSet.has(String(name).toLowerCase());
+  }
+
+  function addAdminOwner(name) {
+    const clean = String(name || '').trim().toLowerCase();
+    if (!clean) return false;
+    adminOwnerSet.add(clean);
+    return true;
+  }
+
+  function removeAdminOwner(name) {
+    const clean = String(name || '').trim().toLowerCase();
+    if (!clean) return false;
+    return adminOwnerSet.delete(clean);
+  }
+
+  function setBodyguardTarget(playerName) {
+    bodyguardOwnerName = playerName ? String(playerName).trim() : null;
+    if (bodyguardOwnerName && pvpRetaliateTargetName && pvpRetaliateTargetName.toLowerCase() === bodyguardOwnerName.toLowerCase()) {
+      pvpRetaliateTargetName = null;
+      pvpRetaliateUntil = 0;
+    }
+    return bodyguardOwnerName;
+  }
+
+  function clearActiveMobTarget() {
+    activeMobId = null;
+    clearChasePath();
   }
 
   function findRecentPlayerAttacker(pos, now) {
@@ -955,13 +984,18 @@ function createSurvivalController(bot, deps) {
           }
         }
 
-        // Chế độ PvP phản công (!pvp): ai đụng bot là quật lại — kể cả quản trị viên, TRỪ KHI quản trị viên đang Sáng tạo!
+        // Chế độ PvP phản công (!pvp): ai đụng bot là quật lại — trừ quản trị viên đang Sáng tạo và trừ chủ đang Hộ vệ!
         if (pvpRetaliationEnabled && bot.entity?.position) {
           const attacker = findRecentPlayerAttacker(bot.entity.position, now);
           if (attacker) {
+            const isProtectedOwner =
+              Boolean(bodyguardOwnerName) &&
+              attacker.toLowerCase() === bodyguardOwnerName.toLowerCase();
             const attackerInCreative = isPlayerCreativeOrSpectator(bot, attacker);
             const attackerIsAdmin = isAdminPlayer(attacker);
-            if (attackerInCreative) {
+            if (isProtectedOwner) {
+              // Không bao giờ phản công lại chính chủ đang được hộ vệ
+            } else if (attackerInCreative) {
               log(
                 'PVP',
                 attackerIsAdmin
@@ -1431,6 +1465,90 @@ function createSurvivalController(bot, deps) {
     }
   }
 
+  let lastWaterWarnAt = 0;
+
+  function getWaterStatus(pos) {
+    if (!pos) {
+      return { inWater: false, headSubmerged: false, deepWater: false, ceilingBlocked: false, oxygen: 20 };
+    }
+    const feetBlk = getBlockSafe(bot, pos.x, pos.y, pos.z);
+    const headBlk = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
+    const aboveBlk = getBlockSafe(bot, pos.x, pos.y + 2, pos.z);
+    const headSubmerged = Boolean(isWaterBlock(headBlk));
+    const inWater = Boolean(bot.entity?.isInWater || isWaterBlock(feetBlk) || headSubmerged);
+    const deepWater = Boolean(headSubmerged && isWaterBlock(aboveBlk));
+    const ceilingBlocked = Boolean(
+      inWater && aboveBlk && !isPassableBlock(aboveBlk) && !isWaterBlock(aboveBlk)
+    );
+    const oxygen = typeof bot.oxygenLevel === 'number' ? bot.oxygenLevel : 20;
+    return { inWater, headSubmerged, deepWater, ceilingBlocked, oxygen };
+  }
+
+  function swimTowardYaw(pos, desiredYaw, allowSprint = false, overrideLook = true) {
+    const ws = getWaterStatus(pos);
+    const swimYaw =
+      ws.ceilingBlocked && typeof findBestShoreDirection === 'function'
+        ? findBestShoreDirection(bot, pos, desiredYaw)
+        : desiredYaw;
+
+    if (overrideLook) {
+      const pitch = ws.headSubmerged && !ws.ceilingBlocked ? 0.34 : 0.06;
+      setLookTarget(swimYaw, pitch);
+    }
+
+    try {
+      bot.setControlState('sneak', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('forward', true);
+      // Không bật sprint khi đang chìm dưới nước (tránh tư thế bơi lặn chúi xuống đáy)
+      bot.setControlState('sprint', Boolean(allowSprint && !ws.headSubmerged));
+      // Luôn giữ phím nhảy để nổi lên mặt nước / trèo lên bờ, trừ khi ngay trên đầu là trần đá cứng
+      bot.setControlState('jump', !ws.ceilingBlocked);
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
+  /**
+   * Phản xạ sinh tồn CHỐNG CHẾT ĐUỐI (ưu tiên ngay sau MLG & Khiên Crystal, chạy ở 20 TPS kể cả lúc PvP/ăn/lệnh):
+   * - Chìm sâu dưới nước (>= 2 lớp nước trên đầu), hơi thở giảm <= 14/20, hoặc bị trần đá đè dưới nước -> nổi gấp lên mặt thoáng & bơi vào bờ!
+   */
+  function tickWaterSurvival(now = Date.now()) {
+    if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+    const pos = bot.entity.position;
+    const ws = getWaterStatus(pos);
+    if (!ws.inWater) return false;
+
+    const urgentAir =
+      ws.oxygen <= 10 ||
+      (ws.headSubmerged && ws.oxygen <= 14) ||
+      ws.deepWater ||
+      (ws.headSubmerged && ws.ceilingBlocked);
+    if (!urgentAir) return false;
+
+    const shoreYaw =
+      typeof findBestShoreDirection === 'function'
+        ? findBestShoreDirection(bot, pos, bot.entity.yaw)
+        : bot.entity.yaw;
+
+    clearChasePath();
+    swimTowardYaw(pos, shoreYaw, false, true);
+
+    if (now - lastWaterWarnAt >= 3500) {
+      lastWaterWarnAt = now;
+      log(
+        'SURVIVAL',
+        ws.ceilingBlocked
+          ? `Bị kẹt dưới mái che trong nước sâu (hơi thở ${ws.oxygen}/20) — đang bơi thoát ngang ra mặt thoáng!`
+          : `Hơi thở dưới nước sâu còn ${ws.oxygen}/20 — đang nổi gấp lên mặt nước & bơi vào bờ!`
+      );
+    }
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
   // Lái địa hình 3D toàn vòng 360° trong chiến đấu (KHÔNG đâm cây/kẹt góc, KHÔNG ép openSky!)
   // ---------------------------------------------------------------------------
@@ -1438,6 +1556,11 @@ function createSurvivalController(bot, deps) {
     if (!bot.entity || !bot.entity.position) return false;
     const pos = bot.entity.position;
     const now = Date.now();
+
+    // Khi đang dưới nước: KHÔNG dùng kiểm tra đi bộ trên cạn (vì mọi hướng nước đều bị chặn khiến bot đứng im chết đuối!)
+    if (getWaterStatus(pos).inWater) {
+      return swimTowardYaw(pos, desiredYaw, allowSprint, overrideLook);
+    }
 
     if (steerProgressAt === 0) {
       steerProgressAt = now;
@@ -1540,6 +1663,19 @@ function createSurvivalController(bot, deps) {
     if (!bot.entity || !bot.entity.position || !targetPos) return false;
     const pos = bot.entity.position;
     const now = Date.now();
+
+    // Đang ở dưới nước: bơi nổi chủ động về phía mục tiêu (hoặc bờ gần nhất nếu có tường chắn) thay vì để A* cạn trả rỗng rồi đứng chìm!
+    const ws = getWaterStatus(pos);
+    if (ws.inWater) {
+      clearChasePath();
+      const targetYaw = Math.atan2(-(targetPos.x - pos.x), -(targetPos.z - pos.z));
+      const desiredSwimYaw =
+        ws.ceilingBlocked && typeof findBestShoreDirection === 'function'
+          ? findBestShoreDirection(bot, pos, targetYaw)
+          : targetYaw;
+      return swimTowardYaw(pos, desiredSwimYaw, allowSprint, !keepAimAtTarget);
+    }
+
     const distToGoal = Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z);
     const dyToGoal = Math.abs((targetPos.y ?? pos.y) - pos.y);
     const isCloseMeleeLos = keepAimAtTarget && distToGoal <= 5.5 && dyToGoal <= 1.2;
@@ -1894,6 +2030,14 @@ function createSurvivalController(bot, deps) {
   function moveWhileEatingTick(pos) {
     const now = Date.now();
     bot.setControlState('sprint', false);
+    if (getWaterStatus(pos).inWater) {
+      const shoreYaw =
+        typeof findBestShoreDirection === 'function'
+          ? findBestShoreDirection(bot, pos, bot.entity.yaw)
+          : bot.entity.yaw;
+      swimTowardYaw(pos, shoreYaw, false, true);
+      return;
+    }
     if (now > rangedZigZagUntil) {
       rangedZigZagDir = -rangedZigZagDir;
       rangedZigZagUntil = now + randomInt(420, 720);
@@ -3086,6 +3230,11 @@ function createSurvivalController(bot, deps) {
       return true;
     }
 
+    // Ưu tiên 0.6: Chống chết đuối khẩn cấp khi chìm sâu dưới nước
+    if (tickWaterSurvival(now)) {
+      return true;
+    }
+
     // Đang ăn -> LUÔN tiếp tục di chuyển né quái trong lúc nhai (không bao giờ đứng yên cho quái đấm!)
     if (isEating) {
       moveWhileEatingTick(pos);
@@ -3141,14 +3290,19 @@ function createSurvivalController(bot, deps) {
   function setPvpMode(enabled) {
     pvpRetaliationEnabled = Boolean(enabled);
     if (!pvpRetaliationEnabled) {
+      pvpHuntTargetName = null;
       pvpRetaliateTargetName = null;
       pvpRetaliateUntil = 0;
+      lastPlayerSwingAt.clear();
+      releaseShield();
+      pvpSkills.reset();
+      clearChasePath();
     }
     log(
       'PVP',
       pvpRetaliationEnabled
         ? 'Đã BẬT chế độ PvP phản công (ai tấn công bot sẽ bị quật lại, trừ quản trị viên đang Sáng tạo).'
-        : 'Đã TẮT chế độ PvP phản công.'
+        : 'Đã TẮT chế độ PvP phản công và xóa sạch mục tiêu đang khóa.'
     );
     return pvpRetaliationEnabled;
   }
@@ -3169,6 +3323,10 @@ function createSurvivalController(bot, deps) {
     pvpRetaliateTargetName = null;
     pvpRetaliateUntil = 0;
     activeMobId = null;
+    lastPlayerSwingAt.clear();
+    releaseShield();
+    pvpSkills.reset();
+    clearChasePath();
     if (had && reason) {
       log('PVP', reason);
     }
@@ -3245,12 +3403,18 @@ function createSurvivalController(bot, deps) {
     tick,
     tickSafeLanding: () => pvpSkills.tickSafeLanding(Date.now()),
     tickReactiveCrystalShield: () => pvpSkills.tickReactiveCrystalShield(Date.now()),
+    tickWaterSurvival: () => tickWaterSurvival(Date.now()),
     resetOnSpawn,
     stop,
     setPvpMode,
     isPvpModeEnabled: () => pvpRetaliationEnabled,
     setPvpHuntTarget,
     clearPvpTargets,
+    addAdminOwner,
+    removeAdminOwner,
+    setBodyguardTarget,
+    getBodyguardTarget: () => bodyguardOwnerName,
+    clearActiveMobTarget,
     getPvpState: () => ({
       pvpMode: pvpRetaliationEnabled,
       huntTarget: pvpHuntTargetName,

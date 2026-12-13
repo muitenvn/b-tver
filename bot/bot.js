@@ -939,6 +939,28 @@ function attachSmartBehaviors(bot) {
     },
     allowedChatOwners: CONFIG.commandOwners,
     getSurvivalController: () => survivalController,
+    getRuntimeConfig: () => ({
+      enableWander: CONFIG.enableWander,
+      enableMobCombat: CONFIG.enableMobCombat,
+      enableSpawnChest: CONFIG.enableSpawnChest,
+    }),
+    setRuntimeSetting: (settingKey, enabled) => {
+      if (
+        settingKey === 'enableWander' ||
+        settingKey === 'enableMobCombat' ||
+        settingKey === 'enableSpawnChest'
+      ) {
+        CONFIG[settingKey] = Boolean(enabled);
+      }
+    },
+    onOwnerListChanged: (updatedOwners) => {
+      if (Array.isArray(updatedOwners)) {
+        CONFIG.commandOwners = [...updatedOwners];
+      }
+    },
+    requestShutdown: (reason) => {
+      gracefulShutdown(0, reason || 'Remote !thoat command');
+    },
     onCommandStateChanged: () => {
       emitMapSnapshot2D();
     },
@@ -995,17 +1017,48 @@ function attachSmartBehaviors(bot) {
     }
   }
 
+  let lastWhisperHandledKey = '';
+  let lastWhisperHandledAt = 0;
+
   bot.on('chat', (username, message) => {
     handleIncomingPlayerMessage(username, message, false);
   });
 
   bot.on('whisper', (username, message) => {
+    lastWhisperHandledKey = `${String(username || '').toLowerCase()}|${String(message || '').trim()}`;
+    lastWhisperHandledAt = Date.now();
     handleIncomingPlayerMessage(username, message, true);
   });
 
   bot.on('messagestr', (message) => {
     if (!alive || shuttingDown) return;
     commandEngine.onServerMessage(message);
+
+    // Fallback an toàn cho định dạng /msg tùy chỉnh (EssentialsX / CMI / Việt hóa) khi Mineflayer không kích sự kiện whisper
+    const cleaned = String(message || '').replace(/§[0-9a-fk-or]/gi, '').trim();
+    if (cleaned && !cleaned.startsWith('<') && cleaned.includes('!')) {
+      const m =
+        cleaned.match(/^\[(?:[^\]]*\s)?([A-Za-z0-9_]{3,16})\s*(?:->|→|»)\s*(?:me|you|tôi|bạn)\]\s*(![^\r\n]+)$/i) ||
+        cleaned.match(/^([A-Za-z0-9_]{3,16})\s*(?:->|→)\s*(?:me|you|tôi|bạn):\s*(![^\r\n]+)$/i);
+      if (m) {
+        const wSender = m[1];
+        const wText = m[2].trim();
+        const isOnlinePlayer = Boolean(
+          bot.players &&
+            Object.keys(bot.players).some((n) => n.toLowerCase() === wSender.toLowerCase())
+        );
+        const dedupKey = `${wSender.toLowerCase()}|${wText}`;
+        if (
+          isOnlinePlayer &&
+          wSender.toLowerCase() !== String(bot.username || '').toLowerCase() &&
+          !(dedupKey === lastWhisperHandledKey && Date.now() - lastWhisperHandledAt < 650)
+        ) {
+          lastWhisperHandledKey = dedupKey;
+          lastWhisperHandledAt = Date.now();
+          handleIncomingPlayerMessage(wSender, wText, true);
+        }
+      }
+    }
   });
 
   bot.on('playerJoined', (player) => {
@@ -1206,6 +1259,7 @@ function attachSmartBehaviors(bot) {
     normalizeAngle,
     probeColumn3D,
     isOpenToSky,
+    findBestShoreDirection,
     isDirectionSafeStep,
     findPath3D,
     carveEscapeStep3D,
@@ -1637,6 +1691,12 @@ function attachSmartBehaviors(bot) {
       return;
     }
 
+    // 3. Phản xạ chống chết đuối khẩn cấp ở 20 TPS (luôn nổi lên thở ngay cả khi đang chiến đấu/ăn/thực thi lệnh!)
+    if (survivalController.tickWaterSurvival()) {
+      clearActivePath();
+      return;
+    }
+
     if (carvingBusy || blockPlacer.isBusy()) return;
     if (humanizer.isInWarmup(Date.now())) return;
 
@@ -1644,7 +1704,7 @@ function attachSmartBehaviors(bot) {
 
     humanizer.enforcePhysicsSanity();
     const activeCmd = commandEngine.getPublicState();
-    const emergencyOnly = commandEngine.isBusy() && activeCmd?.type !== 'pvp';
+    const emergencyOnly = commandEngine.isBusy() && activeCmd?.type !== 'pvp' && activeCmd?.type !== 'bodyguard';
     const selfDefenseOnly = CONFIG.enableSpawnChest && spawnChestRefiller.hasStableSpawnFood();
     if (survivalController.tick({ emergencyOnly, selfDefenseOnly })) {
       clearActivePath();
@@ -1727,27 +1787,34 @@ function attachSmartBehaviors(bot) {
       return;
     }
 
-    // 1. Tự bơi và tìm bờ thoáng trời gần nhất (quét xa 7 block 12 hướng) khi xuống nước
+    // 1. Tự bơi và tìm bờ thoáng trời gần nhất (kể cả khi chìm sâu hoặc kẹt dưới mái che ngầm)
     const feetBlock = getBlockSafe(bot, pos.x, pos.y, pos.z);
     const headBlock = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
-    const inWater = Boolean(bot.entity.isInWater || isWaterBlock(feetBlock) || isWaterBlock(headBlock));
+    const aboveHeadBlock = getBlockSafe(bot, pos.x, pos.y + 2, pos.z);
+    const headSubmerged = isWaterBlock(headBlock);
+    const inWater = Boolean(bot.entity.isInWater || isWaterBlock(feetBlock) || headSubmerged);
 
     if (inWater) {
+      const ceilingBlocked = Boolean(
+        aboveHeadBlock && !isPassableBlock(aboveHeadBlock) && !isWaterBlock(aboveHeadBlock)
+      );
       clearActivePath();
       bot.setControlState('sneak', false);
       bot.setControlState('sprint', false);
       bot.setControlState('back', false);
-      bot.setControlState('jump', true);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('jump', !ceilingBlocked);
       bot.setControlState('forward', true);
       targetYaw = findBestShoreDirection(bot, pos, bot.entity.yaw);
-      targetPitch = -0.14;
+      targetPitch = headSubmerged && !ceilingBlocked ? 0.34 : 0.06;
       return;
     }
 
     // 1.1. Ưu tiên thực thi lệnh tường minh từ người dùng (bao gồm !stop đứng yên nhận đồ và !danh PvP)
     if (commandEngine.isBusy()) {
       const activeCmd = commandEngine.getPublicState();
-      const emergencyOnly = activeCmd?.type !== 'pvp';
+      const emergencyOnly = activeCmd?.type !== 'pvp' && activeCmd?.type !== 'bodyguard';
       if (survivalController.tick({ emergencyOnly })) {
         return;
       }

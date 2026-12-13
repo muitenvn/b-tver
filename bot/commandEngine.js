@@ -104,6 +104,24 @@ const KNOWN_COMMAND_VERBS = new Set([
   'donrac',
   'trado',
   'xado',
+  'auth',
+  'hove',
+  'baove',
+  'guard',
+  'bodyguard',
+  'caidat',
+  'config',
+  'setting',
+  'settings',
+  'themchu',
+  'addowner',
+  'xoachu',
+  'delowner',
+  'removeowner',
+  'thoat',
+  'quit',
+  'tatbot',
+  'disconnect',
 ]);
 
 // Danh mục lệnh nguồn duy nhất (Single Source of Truth) cho !help / !hap — luôn tự đồng bộ mọi lệnh của bot!
@@ -111,22 +129,22 @@ const COMMAND_HELP_CATALOG = [
   {
     key: 'move',
     adminOnly: false,
-    line: '[Lệnh 1/4] Di chuyển & TPA: !di <bac/nam/dong/tay> [số] | !den [tên] | !goto <x> [y] <z> | !tpa [tên] | !tpaccept / !tpdeny / !huytpa',
+    line: '[Lệnh 1/4] Di chuyển & TPA: !di <bac/nam/dong/tay> [số] | !den [tên] | !hove (hộ vệ) | !goto <x> [y] <z> | !tpa [tên]',
   },
   {
     key: 'items',
     adminOnly: false,
-    line: '[Lệnh 2/4] Đào & Vứt đồ: !dao <block> [số] | !ve [tên] (giao đồ đào) | !vutdo [tên] (vứt đồ không dùng vào bạn, >=100 block tự /tpa)',
+    line: '[Lệnh 2/4] Đào & Vứt đồ: !dao <block> [số] | !ve [tên] (giao đồ đào) | !vutdo [tên] (vứt đồ không dùng vào bạn)',
   },
   {
     key: 'core',
     adminOnly: false,
-    line: '[Lệnh 3/4] Điều khiển: !stop / !dung (đứng yên nhận đồ) | !tiep (đi lại) | !trangthai (xem trạng thái) | !help (xem bảng lệnh)',
+    line: '[Lệnh 3/4] Điều khiển: !stop / !dung (đứng yên) | !tiep (đi lại) | !trangthai (HP/Totem/PvP) | !help',
   },
   {
     key: 'pvp',
     adminOnly: true,
-    line: '[Lệnh 4/4] PvP (Quản trị viên): !pvp [on|off] (bật/tắt phản công, bỏ qua Sáng tạo) | !danh <tên> (khóa mục tiêu tấn công)',
+    line: '[Lệnh 4/4] Quản trị & PvP: !pvp [on|off] | !danh <tên> | !caidat <langthang|danhquai|ruongspawn> <on|off> | !themchu/!xoachu | !thoat',
   },
 ];
 
@@ -421,6 +439,112 @@ function parseCommandText(rawInput, context = {}) {
     return { ok: true, action: 'status' };
   }
 
+  // 2a. Nhận diện Mod Client qua tin nhắn riêng (/msg <tên_bot> !auth TouchSMP)
+  if (verb === 'auth') {
+    const modName = tokens[1] ? String(tokens[1]).trim() : '';
+    if (!modName || modName.toLowerCase() !== 'touchsmp' || tokens.length > 2) {
+      return {
+        ok: false,
+        error: 'Tên mod nhận diện không hợp lệ. Cú pháp: /msg <tên_bot> !auth TouchSMP',
+      };
+    }
+    return { ok: true, action: 'mod_auth', modName: 'TouchSMP' };
+  }
+
+  // 2a2. Chế độ Hộ vệ (theo sát bảo vệ liên tục): !hove [on|off|<ten>]
+  if (verb === 'hove' || verb === 'baove' || verb === 'guard' || verb === 'bodyguard') {
+    if (tokens.length === 1) {
+      return { ok: true, action: 'bodyguard', mode: 'toggle', targetPlayer: null };
+    }
+    const arg1Norm = stripDiacriticsLower(tokens[1]);
+    if (arg1Norm === 'on' || arg1Norm === 'bat' || arg1Norm === 'mo' || arg1Norm === '1') {
+      const targetPlayer = tokens[2] ? String(tokens[2]).trim() : '';
+      if (targetPlayer && !PLAYER_NAME_REGEX.test(targetPlayer)) {
+        return { ok: false, error: 'Tên người cần hộ vệ không hợp lệ (3–16 ký tự chữ, số hoặc _).' };
+      }
+      return { ok: true, action: 'bodyguard', mode: 'on', targetPlayer: targetPlayer || null };
+    }
+    if (arg1Norm === 'off' || arg1Norm === 'tat' || arg1Norm === 'dung' || arg1Norm === '0') {
+      return { ok: true, action: 'bodyguard', mode: 'off', targetPlayer: null };
+    }
+    if (PLAYER_NAME_REGEX.test(tokens[1])) {
+      return { ok: true, action: 'bodyguard', mode: 'on', targetPlayer: tokens[1] };
+    }
+    return { ok: false, error: 'Cú pháp: !hove (bật/tắt), !hove on [tên] hoặc !hove off.' };
+  }
+
+  // 2a3. Cài đặt từ xa (thay trang web — chỉ chủ bot): !caidat <langthang|danhquai|ruongspawn> <on|off>
+  if (verb === 'caidat' || verb === 'config' || verb === 'setting' || verb === 'settings') {
+    if (tokens.length === 1) {
+      return { ok: true, action: 'setting_status' };
+    }
+    const keyNorm = stripDiacriticsLower(tokens[1]);
+    const keyMap = {
+      langthang: 'enableWander',
+      wander: 'enableWander',
+      didạo: 'enableWander',
+      didao: 'enableWander',
+      danhquai: 'enableMobCombat',
+      mobcombat: 'enableMobCombat',
+      quai: 'enableMobCombat',
+      ruongspawn: 'enableSpawnChest',
+      spawnchest: 'enableSpawnChest',
+      ruong: 'enableSpawnChest',
+    };
+    const settingKey = keyMap[keyNorm];
+    if (!settingKey) {
+      return {
+        ok: false,
+        error: 'Mục cài đặt không hợp lệ. Dùng: !caidat <langthang|danhquai|ruongspawn> <on|off>',
+      };
+    }
+    if (tokens.length < 3) {
+      return {
+        ok: false,
+        error: `Thiếu trạng thái on/off. Dùng: !caidat ${tokens[1]} on hoặc !caidat ${tokens[1]} off`,
+      };
+    }
+    const valNorm = stripDiacriticsLower(tokens[2]);
+    if (valNorm === 'on' || valNorm === 'bat' || valNorm === 'mo' || valNorm === 'true' || valNorm === '1') {
+      return { ok: true, action: 'setting', settingKey, settingLabel: keyNorm, enabled: true };
+    }
+    if (valNorm === 'off' || valNorm === 'tat' || valNorm === 'false' || valNorm === '0') {
+      return { ok: true, action: 'setting', settingKey, settingLabel: keyNorm, enabled: false };
+    }
+    return {
+      ok: false,
+      error: `Giá trị "${tokens[2]}" không hợp lệ. Hãy nhập on hoặc off.`,
+    };
+  }
+
+  // 2a4. Thêm / xóa chủ bot từ xa (chỉ chủ bot): !themchu <tên>, !xoachu <tên>
+  if (verb === 'themchu' || verb === 'addowner') {
+    const targetPlayer = tokens[1] ? String(tokens[1]).trim() : '';
+    if (!targetPlayer) {
+      return { ok: false, error: 'Thiếu tên người chơi. Ví dụ: !themchu TenNguoiChoi' };
+    }
+    if (!PLAYER_NAME_REGEX.test(targetPlayer)) {
+      return { ok: false, error: 'Tên người chơi không hợp lệ (3–16 ký tự chữ, số hoặc _).' };
+    }
+    return { ok: true, action: 'owner_add', targetPlayer };
+  }
+
+  if (verb === 'xoachu' || verb === 'delowner' || verb === 'removeowner') {
+    const targetPlayer = tokens[1] ? String(tokens[1]).trim() : '';
+    if (!targetPlayer) {
+      return { ok: false, error: 'Thiếu tên người chơi. Ví dụ: !xoachu TenNguoiChoi' };
+    }
+    if (!PLAYER_NAME_REGEX.test(targetPlayer)) {
+      return { ok: false, error: 'Tên người chơi không hợp lệ (3–16 ký tự chữ, số hoặc _).' };
+    }
+    return { ok: true, action: 'owner_remove', targetPlayer };
+  }
+
+  // 2a5. Tắt/thoát bot an toàn từ xa (chỉ chủ bot): !thoat
+  if (verb === 'thoat' || verb === 'quit' || verb === 'tatbot' || verb === 'disconnect') {
+    return { ok: true, action: 'shutdown' };
+  }
+
   // 2b. Danh sách lệnh tự động cập nhật (!help / !hap / !trogiup / !lenh / !menu)
   if (
     verb === 'help' ||
@@ -686,6 +810,10 @@ function createCommandEngine(bot, deps) {
     allowedChatOwners = [],
     onCommandStateChanged,
     getSurvivalController,
+    getRuntimeConfig,
+    setRuntimeSetting,
+    onOwnerListChanged,
+    requestShutdown,
   } = deps;
 
   const ownerSet = new Set(
@@ -693,7 +821,67 @@ function createCommandEngine(bot, deps) {
       .map((s) => String(s || '').trim().toLowerCase())
       .filter(Boolean)
   );
-  const primaryOwnerName = allowedChatOwners[0] || null;
+  const ownerDisplayNames = new Map();
+  for (const rawOwner of allowedChatOwners) {
+    const clean = String(rawOwner || '').trim();
+    if (clean) ownerDisplayNames.set(clean.toLowerCase(), clean);
+  }
+  let primaryOwnerName = allowedChatOwners[0] || null;
+
+  function syncOwnerChange() {
+    const list = Array.from(ownerDisplayNames.values());
+    if (typeof onOwnerListChanged === 'function') {
+      onOwnerListChanged(list);
+    }
+  }
+
+  function addOwnerRuntime(name) {
+    const clean = String(name || '').trim();
+    if (!clean || !PLAYER_NAME_REGEX.test(clean)) return false;
+    const lower = clean.toLowerCase();
+    const existed = ownerSet.has(lower);
+    ownerSet.add(lower);
+    ownerDisplayNames.set(lower, clean);
+    if (!primaryOwnerName) primaryOwnerName = clean;
+    const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+    surv?.addAdminOwner?.(clean);
+    syncOwnerChange();
+    return !existed;
+  }
+
+  function removeOwnerRuntime(name) {
+    const clean = String(name || '').trim();
+    if (!clean || !PLAYER_NAME_REGEX.test(clean)) return false;
+    const lower = clean.toLowerCase();
+    const removed = ownerSet.delete(lower);
+    ownerDisplayNames.delete(lower);
+    if (primaryOwnerName && primaryOwnerName.toLowerCase() === lower) {
+      primaryOwnerName = ownerDisplayNames.values().next().value || null;
+    }
+    const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+    surv?.removeAdminOwner?.(clean);
+    if (removed) syncOwnerChange();
+    return removed;
+  }
+
+  function countTotemsInInventory() {
+    if (!bot?.inventory) return 0;
+    let total = 0;
+    const offhand = bot.inventory.slots?.[45];
+    if (offhand && offhand.name === 'totem_of_undying') {
+      total += offhand.count || 1;
+    }
+    if (typeof bot.inventory.items === 'function') {
+      const items = bot.inventory.items();
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it || it.name !== 'totem_of_undying') continue;
+        if (it === offhand) continue;
+        total += it.count || 1;
+      }
+    }
+    return total;
+  }
 
   let nextTaskId = 1;
   let activeTask = null;
@@ -1021,6 +1209,9 @@ function createCommandEngine(bot, deps) {
     if (activeTask && activeTask.type === 'pvp' && surv && typeof surv.clearPvpTargets === 'function') {
       surv.clearPvpTargets(reason || 'Đã dừng mục tiêu PvP');
     }
+    if (activeTask && activeTask.type === 'bodyguard' && surv && typeof surv.setBodyguardTarget === 'function') {
+      surv.setBodyguardTarget(null);
+    }
     if (!activeTask) {
       if (reason) log('CMD', reason);
       return;
@@ -1044,13 +1235,13 @@ function createCommandEngine(bot, deps) {
     if (ownerSet.size === 0) {
       return {
         ok: false,
-        error: 'Chưa cấu hình Quản trị viên (COMMAND_OWNERS) trên bảng điều khiển nên lệnh PvP qua chat đang bị khóa.',
+        error: 'Chưa có tài khoản chủ bot (gửi /msg <tên_bot> !auth TouchSMP hoặc cấu hình COMMAND_OWNERS trên web).',
       };
     }
     if (!sender || !ownerSet.has(sender.toLowerCase())) {
       return {
         ok: false,
-        error: 'Chỉ quản trị viên mới được phép sử dụng lệnh PvP này.',
+        error: 'Chỉ chủ sở hữu / quản trị viên mới được phép sử dụng lệnh này.',
       };
     }
     return { ok: true };
@@ -1111,13 +1302,16 @@ function createCommandEngine(bot, deps) {
     if (fromChat && sender && sender !== bot.username && res && !res.ignore) {
       if (res.ok) {
         if (!res.suppressDefaultAck) {
-          safeWhisper(sender, `Đã nhận: ${res.message || 'Đang thực hiện yêu cầu.'}`);
+          const replyText = res.rawWhisper
+            ? String(res.message || 'Đã thực hiện yêu cầu.')
+            : `Đã nhận: ${res.message || 'Đang thực hiện yêu cầu.'}`;
+          safeWhisper(sender, replyText, Boolean(res.bypassWhisperThrottle));
         }
       } else {
         // Chỉ nhắn từ chối khi là lệnh của bot hoặc gửi trực tiếp qua tin nhắn riêng (tránh bắt nhầm plugin !home/!kit)
         const verb = extractCommandVerbIfPrefixed(rawText);
         if (fromWhisper || (verb && KNOWN_COMMAND_VERBS.has(verb))) {
-          safeWhisper(sender, `Từ chối: ${res.error || 'Yêu cầu không hợp lệ.'}`);
+          safeWhisper(sender, `Từ chối: ${res.error || 'Yêu cầu không hợp lệ.'}`, Boolean(res.bypassWhisperThrottle));
         }
       }
     }
@@ -1137,9 +1331,16 @@ function createCommandEngine(bot, deps) {
       const verb = extractCommandVerbIfPrefixed(rawText);
       const isKnownBotCommand = Boolean(verb && KNOWN_COMMAND_VERBS.has(verb));
 
+      // Kiểm tra ngoại lệ duy nhất: nhận diện Mod TouchSMP CHỈ QUA TIN NHẮN RIÊNG (/msg <tên_bot> !auth TouchSMP)
+      const trimmedCmd = String(rawText || '').trim();
+      const isModAuthWhisper =
+        fromWhisper &&
+        /^!auth\s+touchsmp$/i.test(trimmedCmd) &&
+        PLAYER_NAME_REGEX.test(sender);
+
       // Nếu cấu hình có danh sách chủ sở hữu, chỉ cho phép người trong danh sách ra lệnh qua chat/nhắn riêng
-      if (ownerSet.size > 0 && !ownerSet.has(sender.toLowerCase())) {
-        if (isKnownBotCommand || (fromWhisper && String(rawText || '').trim().startsWith('!'))) {
+      if (!isModAuthWhisper && ownerSet.size > 0 && !ownerSet.has(sender.toLowerCase())) {
+        if (isKnownBotCommand || (fromWhisper && trimmedCmd.startsWith('!'))) {
           const nowUnauth = Date.now();
           const prevReject = lastUnauthRejectBySender.get(sender.toLowerCase()) || 0;
           if (nowUnauth - prevReject >= 4000) {
@@ -1221,6 +1422,178 @@ function createCommandEngine(bot, deps) {
         lines,
         message: lines.join(' | '),
       };
+    }
+
+    // Lệnh nhận diện Mod TouchSMP (!auth TouchSMP): CHỈ chấp nhận qua tin nhắn riêng (/msg)
+    if (parsed.action === 'mod_auth') {
+      if (fromChat && !fromWhisper) {
+        log('AUTH', `Từ chối !auth từ ${sender} trên chat công khai (chỉ chấp nhận qua tin nhắn riêng /msg).`);
+        return {
+          ok: false,
+          error: 'Lệnh !auth TouchSMP chỉ chấp nhận qua tin nhắn riêng (/msg).',
+        };
+      }
+      if (!sender || !PLAYER_NAME_REGEX.test(sender)) {
+        return {
+          ok: true,
+          rawWhisper: true,
+          bypassWhisperThrottle: true,
+          message: `Đã nhận diện mod TouchSMP (Bot: ${bot.username}).`,
+        };
+      }
+      const isNewOwner = addOwnerRuntime(sender);
+      const confirmMsg = `Đã nhận diện mod TouchSMP! Đã cấp quyền chủ sở hữu cho ${sender} (Bot: ${bot.username}).`;
+      log(
+        'AUTH',
+        isNewOwner
+          ? `Đã nhận diện mod TouchSMP từ ${sender} qua /msg — đã cấp quyền chủ sở hữu mới!`
+          : `Đã nhận diện lại mod TouchSMP từ chủ bot ${sender} qua /msg.`
+      );
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: confirmMsg,
+      };
+    }
+
+    // Chế độ Hộ vệ (!hove [on|off|<tên>]): theo sát và bảo vệ liên tục
+    if (parsed.action === 'bodyguard') {
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      const isCurrentlyGuarding = Boolean(activeTask && activeTask.type === 'bodyguard');
+      const requestedTarget = parsed.targetPlayer || sender || primaryOwnerName || null;
+
+      const shouldTurnOff =
+        parsed.mode === 'off' ||
+        (parsed.mode === 'toggle' &&
+          isCurrentlyGuarding &&
+          (!parsed.targetPlayer ||
+            (activeTask.targetPlayer && activeTask.targetPlayer.toLowerCase() === parsed.targetPlayer.toLowerCase())));
+
+      if (shouldTurnOff) {
+        if (isCurrentlyGuarding) {
+          cancelTask('Tắt chế độ Hộ vệ theo lệnh !hove');
+        } else {
+          surv?.setBodyguardTarget?.(null);
+        }
+        return {
+          ok: true,
+          rawWhisper: true,
+          bypassWhisperThrottle: true,
+          message: 'Đã Tắt hộ vệ — quay lại chế độ bình thường.',
+        };
+      }
+
+      if (!requestedTarget) {
+        return { ok: false, error: 'Không rõ cần hộ vệ ai. Hãy gõ !hove <tên_người_chơi>.' };
+      }
+
+      const found = findOnlinePlayerEntry(requestedTarget);
+      const targetName = found ? found.name : requestedTarget;
+      const targetEntPos =
+        found?.player?.entity?.position || lastKnownPlayerPositions.get(targetName.toLowerCase()) || null;
+
+      clearCmdPath();
+      surv?.setBodyguardTarget?.(targetName);
+      activeTask = {
+        id: nextTaskId++,
+        type: 'bodyguard',
+        state: found ? 'guarding' : 'guarding_offline',
+        summary: `Hộ vệ theo sát & bảo vệ ${targetName}`,
+        targetPlayer: targetName,
+        requester: sender || targetName,
+        waitingOffline: !found,
+        goalPos: targetEntPos ? { x: targetEntPos.x, y: targetEntPos.y, z: targetEntPos.z } : { x: pos.x, y: pos.y, z: pos.z },
+        startedAt: now,
+        lastProgressAt: now,
+        lastProgressPos: { x: pos.x, z: pos.z },
+      };
+      log('CMD', `Đã Bật hộ vệ: luôn theo sát và bảo vệ ${targetName}.`);
+      notifyChanged();
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: `Đã Bật hộ vệ: luôn theo sát và bảo vệ ${targetName} (gõ !hove lần nữa để tắt).`,
+      };
+    }
+
+    // Nhóm lệnh cài đặt & quản trị từ xa (chỉ Chủ bot / Web Console): !caidat, !themchu, !xoachu, !thoat
+    if (
+      parsed.action === 'setting_status' ||
+      parsed.action === 'setting' ||
+      parsed.action === 'owner_add' ||
+      parsed.action === 'owner_remove' ||
+      parsed.action === 'shutdown'
+    ) {
+      const auth = isAdminAuthorizedForPvp(fromChat, sender);
+      if (!auth.ok) {
+        log('CMD', `Từ chối lệnh quản trị (${parsed.action}) từ ${sender || 'không rõ'}: ${auth.error}`);
+        return { ok: false, error: auth.error, bypassWhisperThrottle: true };
+      }
+
+      if (parsed.action === 'setting_status') {
+        const cfg = typeof getRuntimeConfig === 'function' ? getRuntimeConfig() : {};
+        const msg = `Cài đặt: langthang=${cfg.enableWander ? 'ON' : 'OFF'} | danhquai=${cfg.enableMobCombat ? 'ON' : 'OFF'} | ruongspawn=${cfg.enableSpawnChest ? 'ON' : 'OFF'}`;
+        log('CMD', msg);
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+      }
+
+      if (parsed.action === 'setting') {
+        if (typeof setRuntimeSetting === 'function') {
+          setRuntimeSetting(parsed.settingKey, parsed.enabled);
+        }
+        const labelMap = {
+          enableWander: 'Tự đi lang thang (langthang)',
+          enableMobCombat: 'Tự đánh quái (danhquai)',
+          enableSpawnChest: 'Rương spawn (ruongspawn)',
+        };
+        const label = labelMap[parsed.settingKey] || parsed.settingLabel;
+        if (parsed.settingKey === 'enableMobCombat' && !parsed.enabled) {
+          const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+          surv?.clearActiveMobTarget?.();
+        }
+        const msg = `Đã ${parsed.enabled ? 'BẬT' : 'TẮT'} ${label}.`;
+        log('CONFIG', `${msg} (từ ${sender || 'Web Console'}).`);
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+      }
+
+      if (parsed.action === 'owner_add') {
+        const added = addOwnerRuntime(parsed.targetPlayer);
+        const msg = added
+          ? `Đã thêm "${parsed.targetPlayer}" vào danh sách chủ bot (hiện có ${ownerSet.size} chủ).`
+          : `"${parsed.targetPlayer}" đã có sẵn trong danh sách chủ bot.`;
+        log('AUTH', `${msg} (bởi ${sender || 'Web Console'}).`);
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+      }
+
+      if (parsed.action === 'owner_remove') {
+        const removed = removeOwnerRuntime(parsed.targetPlayer);
+        if (!removed) {
+          return {
+            ok: false,
+            bypassWhisperThrottle: true,
+            error: `"${parsed.targetPlayer}" không có trong danh sách chủ bot.`,
+          };
+        }
+        const msg = `Đã xóa "${parsed.targetPlayer}" khỏi danh sách chủ bot (còn ${ownerSet.size} chủ).`;
+        log('AUTH', `${msg} (bởi ${sender || 'Web Console'}).`);
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+      }
+
+      if (parsed.action === 'shutdown') {
+        const msg = `Đã nhận lệnh !thoat từ ${sender || 'Web Console'} — bot đang ngắt kết nối an toàn...`;
+        log('SESSION', msg);
+        if (fromChat && sender) {
+          safeWhisper(sender, 'Đã nhận lệnh !thoat — bot đang ngắt kết nối an toàn, tạm biệt!', true);
+        }
+        if (typeof requestShutdown === 'function') {
+          setTimeout(() => {
+            requestShutdown(`Lệnh !thoat từ ${sender || 'Web Console'}`);
+          }, 380);
+        }
+        return { ok: true, suppressDefaultAck: true, message: msg };
+      }
     }
 
     // Lệnh !vutdo / !drop / !donrac: kiểm tra đồ không dùng, tự /tpa nếu xa >= 100 block, tới tận nơi vứt vào người yêu cầu!
@@ -1337,15 +1710,19 @@ function createCommandEngine(bot, deps) {
         const nextEnabled =
           parsed.action === 'pvp_toggle' ? !surv.isPvpModeEnabled() : Boolean(parsed.enabled);
         surv.setPvpMode(nextEnabled);
-        if (!nextEnabled && activeTask && activeTask.type === 'pvp') {
-          surv.clearPvpTargets('Đã tắt chế độ PvP');
-          cancelTask('Đã tắt chế độ PvP');
+        if (!nextEnabled) {
+          surv.clearPvpTargets('Đã tắt chế độ PvP và xóa sạch mục tiêu đang khóa');
+          if (activeTask && activeTask.type === 'pvp') {
+            cancelTask('Đã tắt chế độ PvP');
+          }
         }
         return {
           ok: true,
+          rawWhisper: true,
+          bypassWhisperThrottle: true,
           message: nextEnabled
-            ? 'Đã BẬT chế độ PvP phản công (ai đánh bot sẽ bị quật lại, trừ quản trị viên đang Sáng tạo).'
-            : 'Đã TẮT chế độ PvP phản công.',
+            ? 'PvP: ON — Đã BẬT chế độ PvP phản công (trừ quản trị viên đang Sáng tạo).'
+            : 'PvP: OFF — Đã TẮT chế độ PvP và xóa sạch mục tiêu đang khóa.',
         };
       }
 
@@ -1518,19 +1895,27 @@ function createCommandEngine(bot, deps) {
 
     if (parsed.action === 'status') {
       const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
-      const pvpStatusText = surv?.isPvpModeEnabled?.() ? ' | PvP phản công: BẬT' : '';
+      const hpVal = typeof bot.health === 'number' ? Math.round(bot.health) : 20;
+      const totemVal = countTotemsInInventory();
+      const pvpOn = Boolean(surv?.isPvpModeEnabled?.());
+      const hudPrefix = `HP: ${hpVal} | Totem: ${totemVal} | PvP: ${pvpOn ? 'ON' : 'OFF'}`;
       if (!activeTask) {
-        const msg = `Bot đang ở chế độ tự do tại (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)})${pvpStatusText}.`;
+        const msg = `${hudPrefix} | Tự do (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)})`;
         log('CMD', msg);
-        return { ok: true, message: msg };
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+      }
+      if (activeTask.type === 'bodyguard') {
+        const msg = `${hudPrefix} | Hộ vệ: BẬT (${activeTask.targetPlayer})`;
+        log('CMD', msg);
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
       }
       const progressText = activeTask.blockName
-        ? ` | Tiến độ: ${activeTask.collected}${activeTask.targetCount ? `/${activeTask.targetCount}` : ''} ${activeTask.blockName}`
+        ? ` (${activeTask.collected}${activeTask.targetCount ? `/${activeTask.targetCount}` : ''} ${activeTask.blockName})`
         : '';
-      const offlineText = activeTask.waitingOffline ? ' | Đang chờ người yêu cầu vào lại server' : '';
-      const msg = `Lệnh #${activeTask.id}: ${activeTask.summary}${progressText}${offlineText}${pvpStatusText}.`;
+      const offlineText = activeTask.waitingOffline ? ' [chờ online]' : '';
+      const msg = `${hudPrefix} | ${activeTask.summary}${progressText}${offlineText}`;
       log('CMD', msg);
-      return { ok: true, message: msg };
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
     }
 
     if (parsed.action === 'deliver') {
@@ -1760,6 +2145,19 @@ function createCommandEngine(bot, deps) {
   function onPlayerJoined(player) {
     if (!player || !player.username || !activeTask) return;
     if (
+      activeTask.type === 'bodyguard' &&
+      activeTask.targetPlayer &&
+      player.username.toLowerCase() === activeTask.targetPlayer.toLowerCase()
+    ) {
+      activeTask.waitingOffline = false;
+      activeTask.state = 'guarding';
+      activeTask.summary = `Hộ vệ theo sát & bảo vệ ${activeTask.targetPlayer}`;
+      log('CMD', `${activeTask.targetPlayer} đã vào lại server — tiếp tục chế độ Hộ vệ!`);
+      clearCmdPath();
+      notifyChanged();
+      return;
+    }
+    if (
       activeTask.waitingOffline &&
       activeTask.requester &&
       player.username.toLowerCase() === activeTask.requester.toLowerCase()
@@ -1775,6 +2173,19 @@ function createCommandEngine(bot, deps) {
 
   function onPlayerLeft(player) {
     if (!player || !player.username || !activeTask) return;
+    if (
+      activeTask.type === 'bodyguard' &&
+      activeTask.targetPlayer &&
+      player.username.toLowerCase() === activeTask.targetPlayer.toLowerCase()
+    ) {
+      activeTask.waitingOffline = true;
+      activeTask.state = 'guarding_offline';
+      activeTask.summary = `Hộ vệ: đang chờ ${activeTask.targetPlayer} vào lại server`;
+      clearCmdPath();
+      notifyChanged();
+      log('CMD', `${activeTask.targetPlayer} vừa thoát server — bot giữ chế độ Hộ vệ chờ quay lại.`);
+      return;
+    }
     if (
       activeTask.type === 'pvp' &&
       activeTask.targetPlayer &&
@@ -2762,6 +3173,126 @@ function createCommandEngine(bot, deps) {
     }
 
     // -------------------------------------------------------------------------
+    // 0c2. Chế độ Hộ vệ liên tục (!hove) — luôn đi sát bảo vệ chủ, tự /tpa nếu bị bỏ xa >= 100 block
+    // -------------------------------------------------------------------------
+    if (activeTask.type === 'bodyguard') {
+      const found = findOnlinePlayerEntry(activeTask.targetPlayer);
+      if (!found) {
+        activeTask.waitingOffline = true;
+        activeTask.state = 'guarding_offline';
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('back', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('jump', false);
+        clearCmdPath();
+        return true;
+      }
+
+      activeTask.waitingOffline = false;
+
+      // Đang chờ chủ /tpaccept khi hộ vệ từ xa
+      if (activeTask.state === 'guarding_tpa') {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('back', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('jump', false);
+        clearCmdPath();
+
+        const origin = activeTask.tpaOriginPos;
+        const jumpedDist = origin ? Math.hypot(pos.x - origin.x, pos.z - origin.z) : 0;
+        const jumpedY = origin ? Math.abs(pos.y - origin.y) : 0;
+        const targetPos = found.player?.entity?.position || null;
+        const nearNow = Boolean(targetPos) && Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z) <= 12;
+
+        if (jumpedDist >= 10 || jumpedY >= 8 || nearNow) {
+          updateHomeToCurrentPos(pos);
+          activeTask.state = 'guarding';
+          activeTask.tpaSentAt = 0;
+          activeTask.summary = `Hộ vệ theo sát & bảo vệ ${found.name}`;
+          notifyChanged();
+          return true;
+        }
+        if (now >= (activeTask.tpaExpiresAt || 0)) {
+          safeServerSlashCommand('/tpacancel');
+          activeTask.state = 'guarding';
+          activeTask.tpaSentAt = 0;
+          activeTask.summary = `Hộ vệ theo sát & bảo vệ ${found.name}`;
+          notifyChanged();
+          return true;
+        }
+        return true;
+      }
+
+      const targetEnt = found.player?.entity;
+      if (targetEnt && targetEnt.position) {
+        const tp = targetEnt.position;
+        activeTask.goalPos = { x: tp.x, y: tp.y, z: tp.z };
+        const distHoriz = Math.hypot(tp.x - pos.x, tp.z - pos.z);
+        const distY = Math.abs(tp.y - pos.y);
+
+        if (distHoriz >= TPA_AUTO_DISTANCE_THRESHOLD && !tpaServerUnsupported) {
+          const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: true });
+          if (sendRes.ok) {
+            activeTask.state = 'guarding_tpa';
+            activeTask.tpaOriginPos = { x: pos.x, y: pos.y, z: pos.z };
+            activeTask.tpaSentAt = now;
+            activeTask.tpaExpiresAt = now + TPA_WAIT_TIMEOUT_MS;
+            activeTask.summary = `Hộ vệ: đã gửi /tpa đuổi theo ${found.name}`;
+            notifyChanged();
+            return true;
+          }
+        }
+
+        if (distHoriz > 3.6 || distY > 2.4) {
+          navigateTowardTarget(pos, activeTask.goalPos, now, 2.6);
+          return true;
+        }
+
+        // Đang đứng sát chủ -> giữ yên vị trí, quay nhìn theo chủ và sẵn sàng ứng chiến!
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('back', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('jump', false);
+        clearCmdPath();
+        const lookYaw = Math.atan2(-(tp.x - pos.x), -(tp.z - pos.z));
+        const lookPitch = Math.max(-0.4, Math.min(0.4, Math.atan2((tp.y + 1.55) - (pos.y + 1.62), Math.max(0.5, distHoriz))));
+        setLookTarget(lookYaw, lookPitch);
+        return true;
+      }
+
+      // Chủ online nhưng ở ngoài tầm tải chunk -> tự gửi /tpa nếu được, không thì chạy tới vị trí cuối
+      if (!tpaServerUnsupported) {
+        const sendRes = sendTpaRequestToPlayer(found.name, { autoMode: true });
+        if (sendRes.ok) {
+          activeTask.state = 'guarding_tpa';
+          activeTask.tpaOriginPos = { x: pos.x, y: pos.y, z: pos.z };
+          activeTask.tpaSentAt = now;
+          activeTask.tpaExpiresAt = now + TPA_WAIT_TIMEOUT_MS;
+          activeTask.summary = `Hộ vệ: đã gửi /tpa đuổi theo ${found.name}`;
+          notifyChanged();
+          return true;
+        }
+      }
+      const lastKnown = lastKnownPlayerPositions.get(found.name.toLowerCase());
+      if (lastKnown) {
+        const dLast = Math.hypot(lastKnown.x - pos.x, lastKnown.z - pos.z);
+        if (dLast > 3.5) {
+          navigateTowardTarget(pos, lastKnown, now, 2.8);
+          return true;
+        }
+      }
+      bot.setControlState('forward', false);
+      bot.setControlState('sprint', false);
+      return true;
+    }
+
+    // -------------------------------------------------------------------------
     // 0d. Lệnh vứt đồ không dùng vào người yêu cầu (!vutdo [tên]) — hỗ trợ tự /tpa khi cách >= 100 block!
     // -------------------------------------------------------------------------
     if (activeTask.type === 'dump_unused') {
@@ -3219,6 +3750,8 @@ function createCommandEngine(bot, deps) {
     deliverBusy = false;
     suppressDroppedPickupUntil = 0;
     clearCmdPath(true);
+    const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+    surv?.setBodyguardTarget?.(null);
     if (activeTask) {
       log('CMD', `Nhân vật vừa chết — tạm hủy lệnh "${activeTask.summary}".`);
       activeTask = null;

@@ -1643,36 +1643,90 @@ function pickSmartSurfaceWaypoint(bot, pos, homePos, orbitSign, countRecentVisit
 }
 
 /**
- * Quét 12 hướng tới 7 block khi rơi xuống nước để chọn bờ cạn thoáng trời gần nhất.
+ * Quét 12 hướng tới 10 block khi ở dưới nước (kể cả nước sâu hoặc kẹt dưới mái vòm/hang ngầm)
+ * để tìm hướng thoát mái che lên mặt nước hoặc bờ cạn thoáng trời gần nhất.
  */
 function findBestShoreDirection(bot, pos, currentYaw) {
   let bestYaw = currentYaw;
   let bestScore = -9999;
+  const bx = Math.floor(pos.x);
+  const by = Math.floor(pos.y);
+  const bz = Math.floor(pos.z);
+
+  // Dò mặt nước phía trên đầu (tối đa 18 block) và kiểm tra xem có mái đá chắn trên đầu không
+  let surfaceAirY = null;
+  let ceilingBlocked = false;
+  for (let dy = 1; dy <= 18; dy++) {
+    const b = getBlockSafe(bot, bx, by + dy, bz);
+    if (!b) break;
+    if (isWaterBlock(b)) continue;
+    if (isPassableBlock(b) && !isHazardBlock(b)) {
+      surfaceAirY = by + dy;
+      break;
+    }
+    ceilingBlocked = true;
+    break;
+  }
+
+  // Nếu đang chìm sâu trong hồ/biển: quét bờ ở độ cao mặt nước (surfaceAirY - 1), không quét đáy hồ!
+  const scanY = surfaceAirY !== null ? surfaceAirY - 1 : by;
 
   for (let deg = 0; deg < 360; deg += 30) {
     const yaw = normalizeAngle((deg * Math.PI) / 180);
     const fx = -Math.sin(yaw);
     const fz = -Math.cos(yaw);
-    let score = -Math.abs(normalizeAngle(yaw - currentYaw)) * 3;
+    let score = -Math.abs(normalizeAngle(yaw - currentYaw)) * 2.5;
 
-    for (let d = 1; d <= 7; d++) {
+    for (let d = 1; d <= 10; d++) {
       const tx = pos.x + fx * d;
       const tz = pos.z + fz * d;
-      const feet = getBlockSafe(bot, tx, pos.y, tz);
-      const head = getBlockSafe(bot, tx, pos.y + 1, tz);
-      const above = getBlockSafe(bot, tx, pos.y + 2, tz);
+
+      // Nếu đang bị mái che đè trên đầu dưới nước: ưu tiên CỰC MẠNH hướng có khoảng mở thông lên mặt nước!
+      if (ceilingBlocked) {
+        const curFeet = getBlockSafe(bot, tx, by, tz);
+        const curHead = getBlockSafe(bot, tx, by + 1, tz);
+        if (isHazardBlock(curFeet) || isHazardBlock(curHead)) {
+          score -= 220;
+          break;
+        }
+        if ((!isWaterBlock(curFeet) && !isPassableBlock(curFeet)) || (!isWaterBlock(curHead) && !isPassableBlock(curHead))) {
+          score -= 60;
+          break;
+        }
+        // Kiểm tra cột nước ở điểm (tx, tz) có thông thẳng lên mặt thoáng không
+        let colHasAirAbove = false;
+        for (let up = 2; up <= 16; up++) {
+          const ub = getBlockSafe(bot, tx, by + up, tz);
+          if (!ub) break;
+          if (isWaterBlock(ub)) continue;
+          if (isPassableBlock(ub) && !isHazardBlock(ub)) {
+            colHasAirAbove = true;
+          }
+          break;
+        }
+        if (colHasAirAbove) {
+          score += 140 - d * 10;
+          break;
+        }
+        score += 10;
+        continue;
+      }
+
+      const feet = getBlockSafe(bot, tx, scanY, tz);
+      const head = getBlockSafe(bot, tx, scanY + 1, tz);
+      const above = getBlockSafe(bot, tx, scanY + 2, tz);
 
       if (isHazardBlock(feet) || isHazardBlock(head)) {
         score -= 220;
         break;
       }
-      // Bờ đất có thể leo lên (ưu tiên mạnh bờ thoáng trời)
+      // Bờ đất có thể trèo lên ngay tại mặt nước (ưu tiên mạnh bờ thoáng trời)
       if (isSolidBlock(feet) && isPassableBlock(head) && isPassableBlock(above)) {
-        const skyBonus = isOpenToSky(bot, tx, pos.y + 1, tz, 18) ? 45 : -25;
-        score += 95 - d * 9 + skyBonus;
+        const skyBonus = isOpenToSky(bot, tx, scanY + 1, tz, 18) ? 45 : -20;
+        score += 110 - d * 8 + skyBonus;
         break;
       }
-      // Tường chắn cao
+      // Vách tường cao chắn bờ
       if (isSolidBlock(head)) {
         score -= 45;
         break;
