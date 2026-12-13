@@ -7,6 +7,9 @@ const {
   isPassableBlock,
   isSolidBlock,
   isSafeNaturalDigBlock,
+  isClimbableBlock,
+  isOpenGateOrDoor,
+  isHandOpenableDoorOrGate,
 } = require('./navigation3d');
 const { hasPlaceableBlock } = require('./blockPlacer');
 const { selectBestClutchItem, hasZeroDamageMlgItem } = require('./pvpSkills');
@@ -14,7 +17,7 @@ const { selectBestClutchItem, hasZeroDamageMlgItem } = require('./pvpSkills');
 // =============================================================================
 // Bộ thực thi lộ trình 3D hợp nhất (Unified 3D Path Executor):
 // Thực thi mượt mọi đốt hành động của A* 3D:
-//   walk | step_up | parkour | pillar_up | bridge | dig_move | dig_step_up | mlg_drop
+//   walk | step_up | parkour | pillar_up | bridge | dig_move | dig_step_up | mlg_drop | open_door | climb_up | climb_down
 // Dùng chung cho cả Lệnh (!den, !goto, !dao, !ve, !vutdo) lẫn Truy đuổi PvP (với cơ chế hủy tức thì khi áp sát)!
 // =============================================================================
 
@@ -22,15 +25,23 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function hasPickaxeInInventory(bot) {
-  if (!bot?.inventory) return false;
+function getAllInventoryItems(bot) {
+  if (!bot?.inventory) return [];
   try {
     const items = typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
-    const all = bot.heldItem ? [bot.heldItem, ...items] : items;
-    return all.some((it) => it && typeof it.name === 'string' && it.name.includes('pickaxe'));
+    return bot.heldItem ? [bot.heldItem, ...items] : items;
   } catch {
-    return false;
+    return [];
   }
+}
+
+function hasToolByKeyword(bot, keyword) {
+  const all = getAllInventoryItems(bot);
+  return all.some((it) => it && typeof it.name === 'string' && it.name.includes(keyword));
+}
+
+function hasPickaxeInInventory(bot) {
+  return hasToolByKeyword(bot, 'pickaxe');
 }
 
 function createPathExecutor(bot, deps) {
@@ -84,11 +95,32 @@ function createPathExecutor(bot, deps) {
    * Lấy khả năng di chuyển thực tế theo kho đồ hiện tại (chạy < 0.05ms).
    */
   function getMovementCapabilities() {
+    const all = getAllInventoryItems(bot);
+    let hasPickaxe = false;
+    let hasShovel = false;
+    let hasAxe = false;
+    let hasHoe = false;
+    let hasShears = false;
+
+    for (let i = 0; i < all.length; i++) {
+      const n = all[i]?.name;
+      if (typeof n !== 'string') continue;
+      if (n.includes('pickaxe')) hasPickaxe = true;
+      else if (n.includes('shovel')) hasShovel = true;
+      else if (n.includes('_axe') || n === 'axe') hasAxe = true;
+      else if (n.includes('_hoe') || n === 'hoe') hasHoe = true;
+      else if (n === 'shears') hasShears = true;
+    }
+
     return {
       hasBlocks: hasPlaceableBlock(bot, { allowGravity: false }),
       hasAnyBlocks: hasPlaceableBlock(bot, { allowGravity: true }),
       hasMlgWater: hasZeroDamageMlgItem(bot),
-      hasPickaxe: hasPickaxeInInventory(bot),
+      hasPickaxe,
+      hasShovel,
+      hasAxe,
+      hasHoe,
+      hasShears,
     };
   }
 
@@ -242,7 +274,7 @@ function createPathExecutor(bot, deps) {
         }
 
         if (typeof equipBestToolForBlock === 'function') {
-          await Promise.resolve(equipBestToolForBlock(blk)).catch(() => {});
+          await Promise.resolve(equipBestToolForBlock(bot, blk)).catch(() => {});
         }
         if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
 
@@ -361,11 +393,83 @@ function createPathExecutor(bot, deps) {
     }
   }
 
+  async function runOpenDoorAsync(wp, myToken, onComplete) {
+    actionBusy = true;
+    setManualLookLock(true);
+    try {
+      const dp = wp.doorPos || { x: Math.floor(wp.x), y: Math.floor(wp.y), z: Math.floor(wp.z) };
+      const blk = getBlockSafe(bot, dp.x, dp.y, dp.z);
+
+      bot.clearControlStates();
+
+      if (blk && isHandOpenableDoorOrGate(blk)) {
+        const center = new Vec3(dp.x + 0.5, dp.y + 0.5, dp.z + 0.5);
+        await bot.lookAt(center, true).catch(() => {});
+        if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
+
+        let activated = false;
+        if (typeof bot.activateBlock === 'function') {
+          try {
+            await Promise.race([
+              bot.activateBlock(blk),
+              new Promise((_, reject) => setTimeout(() => reject(new Error('door_timeout')), 450)),
+            ]);
+            activated = true;
+          } catch {
+            activated = false;
+          }
+        }
+        await sleep(90);
+        if (myToken !== actionToken) return;
+
+        const afterBlk = getBlockSafe(bot, dp.x, dp.y, dp.z);
+        if (!activated && afterBlk && !isOpenGateOrDoor(afterBlk) && !isPassableBlock(afterBlk)) {
+          markDigBlocked(dp.x, dp.y, dp.z, 12000);
+          lastActionResult = { ok: false, at: Date.now(), action: 'open_door' };
+          onComplete?.(false);
+          return;
+        }
+      }
+
+      // Bước thẳng qua khung cửa/cổng vừa mở
+      if (myToken === actionToken && bot.entity?.position) {
+        const pos = bot.entity.position;
+        const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+        setLookTarget(moveYaw, 0);
+        await bot.look(moveYaw, 0, true).catch(() => {});
+        bot.setControlState('sneak', false);
+        bot.setControlState('forward', true);
+        await sleep(230);
+        bot.setControlState('forward', false);
+      }
+
+      if (myToken === actionToken) {
+        lastActionResult = { ok: true, at: Date.now(), action: 'open_door' };
+        onComplete?.(true);
+      }
+    } catch {
+      if (myToken === actionToken) {
+        lastActionResult = { ok: false, at: Date.now(), action: 'open_door' };
+        onComplete?.(false);
+      }
+    } finally {
+      if (myToken === actionToken) {
+        try {
+          bot.setControlState('forward', false);
+        } catch {
+          // ignore
+        }
+        setManualLookLock(false);
+        actionBusy = false;
+      }
+    }
+  }
+
   /**
    * Thực thi 1 đốt hành động đặc biệt từ lộ trình A* 3D.
    * Trả về:
-   * - 'busy': đang thực hiện thao tác bất đồng bộ (pillar/bridge/dig/mlg)
-   * - 'steering': đang chạy đà nhảy parkour hoặc đi bộ tới đốt
+   * - 'busy': đang thực hiện thao tác bất đồng bộ (pillar/bridge/dig/mlg/open_door)
+   * - 'steering': đang chạy đà nhảy parkour hoặc leo/xuống thang mượt từng tick
    * - 'not_special': đốt đi bộ/bước bậc thường (để caller điều khiển mượt như bình thường)
    */
   function tickSpecialWaypoint(wp, pos, now, callbacks = {}) {
@@ -375,6 +479,64 @@ function createPathExecutor(bot, deps) {
     const act = wp.action || 'walk';
     if (act === 'walk' || act === 'step_up') {
       return 'not_special';
+    }
+
+    if (act === 'open_door') {
+      const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+      if (distXZ > 2.35) {
+        // Tiến lại gần tầm tay mở cửa trước
+        const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+        setLookTarget(moveYaw, 0);
+        bot.setControlState('sneak', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('forward', true);
+        return 'steering';
+      }
+      const myToken = ++actionToken;
+      void runOpenDoorAsync(wp, myToken, (ok) => {
+        if (ok) callbacks.onAdvance?.();
+        else callbacks.onFailed?.('open_door');
+      });
+      return 'busy';
+    }
+
+    if (act === 'climb_up') {
+      const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+      const moveYaw = distXZ > 0.08 ? Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z)) : bot.entity.yaw;
+      setLookTarget(moveYaw, 0.35);
+      bot.setControlState('sneak', false);
+      bot.setControlState('sprint', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('forward', distXZ > 0.14);
+      bot.setControlState('jump', true);
+      return 'steering';
+    }
+
+    if (act === 'climb_down') {
+      const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+      const moveYaw = distXZ > 0.08 ? Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z)) : bot.entity.yaw;
+      setLookTarget(moveYaw, -0.35);
+      bot.setControlState('sprint', false);
+      bot.setControlState('jump', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+
+      const lp = wp.ladderPos || { x: Math.floor(wp.x), y: Math.floor(wp.y), z: Math.floor(wp.z) };
+      const climbBlk = getBlockSafe(bot, lp.x, lp.y, lp.z);
+      const isScaffolding = Boolean(isClimbableBlock(climbBlk) && climbBlk.name === 'scaffolding');
+
+      if (distXZ > 0.28) {
+        bot.setControlState('sneak', false);
+        bot.setControlState('forward', true);
+      } else {
+        // Đã nằm gọn trong trục thang: nhả sneak để trượt xuống thang/dây leo, hoặc giữ sneak để tụt giàn giáo
+        bot.setControlState('forward', false);
+        bot.setControlState('sneak', isScaffolding);
+      }
+      return 'steering';
     }
 
     if (act === 'pillar_up') {

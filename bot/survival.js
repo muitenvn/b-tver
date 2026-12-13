@@ -808,6 +808,7 @@ function createSurvivalController(bot, deps) {
   let rangedZigZagDir = Math.random() < 0.5 ? -1 : 1;
   let rangedZigZagUntil = 0;
   let lastProjectileFlipAt = 0;
+  let lastMemoryPruneAt = 0;
 
   // Trạng thái PvP quản trị viên:
   // - pvpRetaliationEnabled: bật qua lệnh !pvp -> ai đánh bot đều bị quật lại (kể cả quản trị viên nếu đang Sinh tồn, trừ khi quản trị viên đang Sáng tạo!)
@@ -1558,13 +1559,14 @@ function createSurvivalController(bot, deps) {
         hasBlocks: caps.hasBlocks,
         hasMlgWater: caps.hasMlgWater,
         hasPickaxe: caps.hasPickaxe,
+        toolCaps: caps,
         isCoordBlocked: pathExecutor ? pathExecutor.isCoordBlocked : null,
       });
       if (plan.waypoints.length > 0) {
         chasePath = plan.waypoints;
         chasePathIdx = 0;
 
-        // Chỉ bỏ qua đốt 'walk' quá gần/sau lưng — KHÔNG BAO GIỜ bỏ qua đốt hành động (pillar/bridge/parkour/dig/mlg)!
+        // Chỉ bỏ qua đốt 'walk' quá gần/sau lưng — KHÔNG BAO GIỜ bỏ qua đốt hành động (pillar/bridge/parkour/dig/mlg/door/climb)!
         const toGoalX = targetPos.x - pos.x;
         const toGoalZ = targetPos.z - pos.z;
         while (chasePathIdx < chasePath.length - 1) {
@@ -1591,10 +1593,19 @@ function createSurvivalController(bot, deps) {
       const reached =
         act === 'pillar_up'
           ? distWp <= 0.95 && pos.y >= wp.y - 0.35
-          : act === 'walk' || act === 'step_up'
-            ? distWp <= 0.95 && dyWp <= 1.35
-            : distWp <= 0.85 && dyWp <= 0.95;
+          : act === 'climb_up'
+            ? distWp <= 0.95 && pos.y >= wp.y - 0.2
+            : act === 'climb_down'
+              ? distWp <= 0.95 && pos.y <= wp.y + 0.35
+              : act === 'walk' || act === 'step_up'
+                ? distWp <= 0.95 && dyWp <= 1.35
+                : distWp <= 0.85 && dyWp <= 0.95;
       if (reached) {
+        if (act === 'climb_up') {
+          try { bot.setControlState('jump', false); } catch { /* ignore */ }
+        } else if (act === 'climb_down') {
+          try { bot.setControlState('sneak', false); } catch { /* ignore */ }
+        }
         chasePathIdx++;
       } else {
         break;
@@ -1605,8 +1616,10 @@ function createSurvivalController(bot, deps) {
       const wp = chasePath[chasePathIdx];
       const act = wp.action || 'walk';
 
-      // Thực thi đốt hành động 3D (leo cao, bắc cầu, parkour, đập khối mở lối, nhảy MLG) khi truy đuổi
-      if (!isCloseMeleeLos && pathExecutor && act !== 'walk' && act !== 'step_up') {
+      // Thực thi đốt hành động 3D (mở cửa, trèo thang, leo cao, bắc cầu, parkour, đập khối mở lối, nhảy MLG) khi truy đuổi
+      const allowSpecialHere =
+        !isCloseMeleeLos || act === 'open_door' || act === 'climb_up' || act === 'climb_down';
+      if (allowSpecialHere && pathExecutor && act !== 'walk' && act !== 'step_up') {
         const st = pathExecutor.tickSpecialWaypoint(wp, pos, now, {
           onAdvance: () => {
             chasePathIdx++;
@@ -2683,26 +2696,27 @@ function createSurvivalController(bot, deps) {
     const aim = computeOptimalHitboxAim(pos, target, isBaby);
     const aimYaw = normalizeAngle(aim.aimYaw + randomBetween(-0.015, 0.015));
     const aimPitch = Math.max(-1.05, Math.min(1.05, aim.aimPitch + randomBetween(-0.012, 0.012)));
+    const los = dist <= 2.9 ? true : hasLineOfSightToEntity(pos, target);
 
     // 6b. Kích hoạt kỹ năng PvP nâng cao khi đủ đồ:
-    //  - Đập Chùy Mace CHỈ khi đang rơi từ trên xuống mục tiêu nằm dưới chân mình trong tầm đập!
-    //  - Phá khiên bằng Rìu khi đối thủ giơ khiên -> đổi lại Kiếm dồn combo!
-    //  - Bay cánh Elytra + pháo hoa đập Mace, nhảy Wind Charge đập Mace, lướt Đinh ba Riptide, ném Pearl / Cobweb!
+    //  - Giơ Khiên đỡ End Crystal nguy hiểm của đối thủ!
+    //  - Đập Chùy Mace, Phá khiên Rìu, Hit-Crystal phá Totem, Respawn Anchor, Bắn Cung/Nỏ đón hướng, Pearl/Cobweb!
     const trickState = pvpSkills.evaluateAndRunPvpTricks(
       target,
       aim,
       dist,
       isPlayerTarget,
       isPackFight,
-      now
+      now,
+      los
     );
     if (trickState.handledMovement) {
       return true;
     }
 
     // KHÓA VŨ KHÍ LIÊN TỤC TRONG GIAO TRANH:
-    // Nếu không đang thực hiện pha đặt tiện ích / đập Mace / chặt Rìu phá khiên mà tay bot lỡ cầm cục Obsidian/Crystal/Block/Táo
-    // -> LẬP TỨC rút Kiếm mạnh nhất ngay trong 0ms, tuyệt đối không để cầm cục đứng đánh tay không!
+    // Nếu không đang thực hiện pha đặt tiện ích / giơ khiên Crystal / kéo cung / đập Mace / chặt Rìu phá khiên
+    // mà tay bot lỡ cầm cục Obsidian/Crystal/Block/Táo -> LẬP TỨC rút Kiếm mạnh nhất ngay trong 0ms!
     const handUtilityBusy = Boolean(trickState.handUtilityBusy || pvpSkills.isHandUtilityBusy());
     if (
       !handUtilityBusy &&
@@ -2715,9 +2729,11 @@ function createSurvivalController(bot, deps) {
       void equipBestWeaponFast();
     }
 
-    setLookTarget(aimYaw, aimPitch);
+    // Chỉ xoay góc nhìn vào mục tiêu cận chiến khi không đang khóa góc nhìn cho Khiên đỡ Crystal hoặc ngắm Cung đón hướng!
+    if (!handUtilityBusy) {
+      setLookTarget(aimYaw, aimPitch);
+    }
 
-    const los = dist <= 2.9 ? true : hasLineOfSightToEntity(pos, target);
     const minSafeDist = isRangedTarget ? 1.55 : isCreeperTarget ? 2.55 : isBaby ? 2.55 : 2.48;
     const maxLegalSurfaceReach = 2.98;
 
@@ -2967,8 +2983,26 @@ function createSurvivalController(bot, deps) {
     const pos = bot.entity.position;
     const now = Date.now();
 
-    // Ưu tiên 0 (MỌI LÚC): MLG đáp đất giảm/triệt tiêu sát thương rơi (nước -> tuyết bột -> slime -> cobweb -> wind charge -> ... -> rơm)
+    // Dọn rác RAM định kỳ mỗi 20 giây để không phình bộ nhớ trên Render 512MB
+    if (now - lastMemoryPruneAt >= 20000) {
+      lastMemoryPruneAt = now;
+      for (const [k, exp] of unreachableTargets.entries()) {
+        if (now >= exp) unreachableTargets.delete(k);
+      }
+      if (creeperCloseSince.size > 16) {
+        for (const [k, ts] of creeperCloseSince.entries()) {
+          if (now - ts > 10000) creeperCloseSince.delete(k);
+        }
+      }
+    }
+
+    // Ưu tiên 0 (MỌI LÚC): MLG đáp đất giảm/triệt tiêu sát thương rơi
     if (pvpSkills.tickSafeLanding(now)) {
+      return true;
+    }
+
+    // Ưu tiên 0.5: Giơ Khiên xoay mặt đỡ End Crystal nguy hiểm (kể cả khi đang ăn hoặc đang lùi!)
+    if (pvpSkills.tickReactiveCrystalShield(now)) {
       return true;
     }
 
@@ -3130,6 +3164,7 @@ function createSurvivalController(bot, deps) {
   return {
     tick,
     tickSafeLanding: () => pvpSkills.tickSafeLanding(Date.now()),
+    tickReactiveCrystalShield: () => pvpSkills.tickReactiveCrystalShield(Date.now()),
     resetOnSpawn,
     stop,
     setPvpMode,

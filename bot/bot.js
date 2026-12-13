@@ -512,6 +512,11 @@ function getPreferredToolCategoryForBlock(block) {
     n.includes('calcite') ||
     n.includes('coal') ||
     n.includes('brick') ||
+    n.includes('terracotta') ||
+    n.includes('tuff') ||
+    n.includes('calcite') ||
+    n.includes('end_stone') ||
+    n.includes('sandstone') ||
     n.includes('basalt') ||
     n.includes('blackstone') ||
     n.includes('netherrack') ||
@@ -521,7 +526,7 @@ function getPreferredToolCategoryForBlock(block) {
     n.includes('quartz') ||
     n.includes('amethyst') ||
     n.includes('magma') ||
-    n.includes('concrete') ||
+    n.includes('concrete') && !n.includes('powder') ||
     n.includes('copper') ||
     n.includes('iron_block') ||
     n.includes('gold_block') ||
@@ -547,7 +552,9 @@ function getPreferredToolCategoryForBlock(block) {
     n.includes('mud') ||
     n.includes('podzol') ||
     n.includes('mycelium') ||
-    n.includes('soul_soil')
+    n.includes('soul_soil') ||
+    n.includes('farmland') ||
+    n.includes('concrete_powder')
   ) {
     return 'shovel';
   }
@@ -557,8 +564,14 @@ function getPreferredToolCategoryForBlock(block) {
     n.includes('plank') ||
     n.includes('stem') ||
     n.includes('hyphae') ||
+    n.includes('bamboo') ||
+    n.includes('pumpkin') ||
+    n.includes('melon') ||
+    n.includes('barrel') ||
     n.includes('chest') ||
     n.includes('fence') ||
+    n.includes('door') ||
+    n.includes('sign') ||
     n.includes('crafting_table') ||
     n.includes('bookshelf')
   ) {
@@ -570,9 +583,15 @@ function getPreferredToolCategoryForBlock(block) {
     n.includes('sponge') ||
     n.includes('sculk') ||
     n.includes('wart_block') ||
-    n.includes('moss')
+    n.includes('moss') ||
+    n.includes('shroomlight') ||
+    n.includes('target') ||
+    n.includes('dried_kelp_block')
   ) {
     return 'hoe';
+  }
+  if (n.includes('wool') || n === 'cobweb') {
+    return 'shears';
   }
   return null;
 }
@@ -589,13 +608,28 @@ const TOOL_MATERIAL_RANK = {
 async function equipBestToolForBlock(bot, block) {
   if (!block || !block.name || !bot?.inventory) return { equipped: false, hasProperTool: false };
   const category = getPreferredToolCategoryForBlock(block);
-  const items = typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+  const invItems = typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+  const items = bot.heldItem ? [bot.heldItem, ...invItems] : invItems;
 
   let bestTool = null;
   let bestScore = -1;
 
-  // 1. Ưu tiên công cụ khớp đúng loại vật liệu (pickaxe/shovel/axe/hoe) + điểm Efficiency
-  if (category) {
+  // 1. Ưu tiên công cụ khớp đúng loại vật liệu (pickaxe/shovel/axe/hoe/shears) + điểm Efficiency
+  if (category === 'shears') {
+    const shears = items.find((it) => it && it.name === 'shears');
+    if (shears) {
+      bestTool = shears;
+      bestScore = 50;
+    }
+  } else if (category) {
+    // Với lá cây: kéo (shears) cắt tức thì 1 tick -> ưu tiên hơn cuốc nếu có!
+    if (block.name.includes('leaves')) {
+      const shears = items.find((it) => it && it.name === 'shears');
+      if (shears) {
+        bestTool = shears;
+        bestScore = 65;
+      }
+    }
     const suffix = `_${category}`;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
@@ -1358,10 +1392,19 @@ function attachSmartBehaviors(bot) {
       const reached =
         act === 'pillar_up'
           ? distXZ <= 0.95 && pos.y >= wp.y - 0.35
-          : act === 'walk' || act === 'step_up'
-            ? distXZ <= reachThreshold && dy <= 1.35
-            : distXZ <= 0.88 && dy <= 0.95;
+          : act === 'climb_up'
+            ? distXZ <= 0.95 && pos.y >= wp.y - 0.2
+            : act === 'climb_down'
+              ? distXZ <= 0.95 && pos.y <= wp.y + 0.35
+              : act === 'walk' || act === 'step_up'
+                ? distXZ <= reachThreshold && dy <= 1.35
+                : distXZ <= 0.88 && dy <= 0.95;
       if (reached) {
+        if (act === 'climb_up') {
+          try { bot.setControlState('jump', false); } catch { /* ignore */ }
+        } else if (act === 'climb_down') {
+          try { bot.setControlState('sneak', false); } catch { /* ignore */ }
+        }
         pathIndex++;
         waypointStartedAt = now;
       } else {
@@ -1579,8 +1622,14 @@ function attachSmartBehaviors(bot) {
     if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
 
     // Ưu tiên TỐI THƯỢNG 20 TPS mọi lúc (CHẠY TRƯỚC CẢ carvingBusy, blockPlacer, pathExecutor và warmup):
-    // MLG xô nước / vật phẩm đáp đất 2 pha (Pre-Arm + Burst) để cứu sống bot khi rơi từ mọi độ cao!
+    // 1. MLG xô nước / vật phẩm đáp đất 2 pha (Pre-Arm + Burst) để cứu sống bot khi rơi từ mọi độ cao!
     if (survivalController.tickSafeLanding()) {
+      clearActivePath();
+      return;
+    }
+
+    // 2. Khiên phản xạ xoay mặt đỡ End Crystal nguy hiểm của đối thủ ở 20 TPS!
+    if (survivalController.tickReactiveCrystalShield()) {
       clearActivePath();
       return;
     }
@@ -1644,6 +1693,14 @@ function attachSmartBehaviors(bot) {
 
     const pos = bot.entity.position;
     const now = Date.now();
+    const combatUrgentNow = Boolean(survivalController && survivalController.isCombatUrgent());
+
+    // PHÂN BỔ CPU/RAM THÔNG MINH: Khi đang giao tranh PvP khẩn cấp, bỏ qua toàn bộ cảm biến đi dạo/vùng đất
+    // để nhường 100% tài nguyên 0.1 vCPU cho vòng lặp chiến đấu 20 TPS!
+    if (combatUrgentNow) {
+      return;
+    }
+
     recordVisitedZone(pos.x, pos.z);
     areaSensor.update(pos, now);
 
@@ -1753,6 +1810,7 @@ function attachSmartBehaviors(bot) {
             allowMlgDrop: false,
             hasBlocks: caps.hasBlocks,
             hasPickaxe: caps.hasPickaxe,
+            toolCaps: caps,
             isCoordBlocked: pathExecutor.isCoordBlocked,
           });
           const climbsOut =
@@ -2216,8 +2274,18 @@ function attachSmartBehaviors(bot) {
     return { cx, cz, radius: r, cells: cachedGridStr };
   }
 
+  let lastCombatMapEmitAt = 0;
+
   function emitMapSnapshot2D() {
     if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
+
+    // PHÂN BỔ CPU/RAM: Trong giao tranh PvP khẩn cấp, giảm tần suất quét bản đồ 2D xuống 15s/lần
+    // để tiết kiệm hàng trăm lệnh blockAt/giây trên máy chủ CPU yếu (Render Free 0.1 vCPU)!
+    const nowCheck = Date.now();
+    if (survivalController && survivalController.isCombatUrgent() && nowCheck - lastCombatMapEmitAt < 15000) {
+      return;
+    }
+    lastCombatMapEmitAt = nowCheck;
 
     try {
       const pos = bot.entity.position;

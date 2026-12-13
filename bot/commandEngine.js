@@ -2064,10 +2064,19 @@ function createCommandEngine(bot, deps) {
         const reached =
           act === 'pillar_up'
             ? d <= 0.95 && pos.y >= wp.y - 0.35
-            : act === 'walk' || act === 'step_up'
-              ? d <= 0.98 && dy <= 1.4
-              : d <= 0.88 && dy <= 0.95;
+            : act === 'climb_up'
+              ? d <= 0.95 && pos.y >= wp.y - 0.2
+              : act === 'climb_down'
+                ? d <= 0.95 && pos.y <= wp.y + 0.35
+                : act === 'walk' || act === 'step_up'
+                  ? d <= 0.98 && dy <= 1.4
+                  : d <= 0.88 && dy <= 0.95;
         if (reached) {
+          if (act === 'climb_up') {
+            try { bot.setControlState('jump', false); } catch { /* ignore */ }
+          } else if (act === 'climb_down') {
+            try { bot.setControlState('sneak', false); } catch { /* ignore */ }
+          }
           pathIndex++;
           waypointStartedAt = now;
         } else {
@@ -2160,6 +2169,7 @@ function createCommandEngine(bot, deps) {
         hasBlocks: caps.hasBlocks,
         hasMlgWater: caps.hasMlgWater,
         hasPickaxe: caps.hasPickaxe,
+        toolCaps: caps,
         isCoordBlocked: pathExecutor ? pathExecutor.isCoordBlocked : null,
       });
 
