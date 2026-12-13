@@ -726,7 +726,7 @@ export function BotCommandPanel({
           </form>
 
           <p className="text-[12px] leading-relaxed text-[#8ca397]">
-            Bot tự tận dụng trang bị có trong túi: Crystal PvP (Obsidian + End Crystal che chân an toàn), đập Chùy (Mace) khi rơi trúng mục tiêu dưới chân, bay Elytra + pháo hoa, lướt Đinh ba Riptide, ném Đinh ba Loyalty, rìu phá khiên, tự đổi Totem và đáp đất giảm/triệt tiêu sát thương rơi (ưu tiên nước, tuyết bột, slime, mạng nhện, wind charge trước rơm).
+            Bot tự tận dụng trang bị có trong túi: Hit-Crystal (chém hất tung + Obsidian/End Crystal che chân, khóa nhảy lúc nổ), Anchor PvP (Mỏ neo hồi sinh + Đá phát sáng tự đặt khối che chân), đập Chùy (Mace) khi rơi trúng mục tiêu dưới chân, bay Elytra + pháo hoa, lướt Đinh ba Riptide, ném Đinh ba Loyalty, rìu phá khiên, tự đổi Totem và đáp đất giảm/triệt tiêu sát thương rơi (ưu tiên nước, tuyết bột, slime, mạng nhện, wind charge trước rơm).
           </p>
         </div>
       ) : null}

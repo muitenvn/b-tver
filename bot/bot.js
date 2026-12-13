@@ -11,6 +11,7 @@ const {
   detectBridgeOpportunity,
   detectTwoBlockStepOpportunity,
 } = require('./blockPlacer');
+const { createPathExecutor } = require('./pathExecutor');
 const { createGoalEngine, isPoiBlockName, FRIENDLY_ANIMALS } = require('./goalEngine');
 const { createAreaSensor } = require('./areaSensor');
 const {
@@ -867,6 +868,17 @@ function attachSmartBehaviors(bot) {
     }
   };
 
+  const pathExecutor = createPathExecutor(bot, {
+    log,
+    isAlive: () => alive,
+    isShuttingDown: () => shuttingDown || fatalExit,
+    blockPlacer,
+    equipBestToolForBlock,
+    setManualLookLock: setManualLookLockSafe,
+    setLookTarget: setLookTargetSafe,
+    triggerShortJump,
+  });
+
   const spawnChestRefiller = createSpawnChestRefiller(bot, {
     log,
     isAlive: () => alive,
@@ -883,6 +895,7 @@ function attachSmartBehaviors(bot) {
     isShuttingDown: () => shuttingDown || fatalExit,
     equipBestToolForBlock,
     blockPlacer,
+    pathExecutor,
     setManualLookLock: setManualLookLockSafe,
     setLookTarget: setLookTargetSafe,
     triggerShortJump,
@@ -908,8 +921,10 @@ function attachSmartBehaviors(bot) {
       gearEquipTimer = null;
       if (!alive || shuttingDown) return;
       if (survivalController && typeof survivalController.equipBestArmorAndGear === 'function') {
-        // KHÔNG bao giờ cướp mất cúp/xẻng/rìu khỏi tay chính lúc bot đang đào thoát hang hoặc đang thực hiện lệnh !dao!
-        const currentlyDigging = Boolean(carvingBusy || commandEngine.isDigging?.() || bot.targetDigBlock);
+        // KHÔNG bao giờ cướp mất cúp/xẻng/rìu khỏi tay chính lúc bot đang đào thoát hang, đào đường 3D hoặc đang thực hiện lệnh !dao!
+        const currentlyDigging = Boolean(
+          carvingBusy || pathExecutor.isDigging() || commandEngine.isDigging?.() || bot.targetDigBlock
+        );
         survivalController.equipBestArmorAndGear({ includeWeapon: !currentlyDigging }).catch(() => {});
       }
     }, delayMs);
@@ -1160,6 +1175,8 @@ function attachSmartBehaviors(bot) {
     isDirectionSafeStep,
     findPath3D,
     carveEscapeStep3D,
+    pathExecutor,
+    isSuppressingItemPickup: (now) => commandEngine.isSuppressingItemPickup(now),
     getBlockSafe,
     isHazardBlock,
     isWaterBlock,
@@ -1334,10 +1351,17 @@ function attachSmartBehaviors(bot) {
     // Tự động tiến qua các điểm đã đi tới
     while (pathIndex < activePath.length) {
       const wp = activePath[pathIndex];
+      const act = wp.action || 'walk';
       const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
       const dy = Math.abs(wp.y - pos.y);
       const reachThreshold = pathIndex === activePath.length - 1 ? 0.9 : 1.02;
-      if (distXZ <= reachThreshold && dy <= 1.35) {
+      const reached =
+        act === 'pillar_up'
+          ? distXZ <= 0.95 && pos.y >= wp.y - 0.35
+          : act === 'walk' || act === 'step_up'
+            ? distXZ <= reachThreshold && dy <= 1.35
+            : distXZ <= 0.88 && dy <= 0.95;
+      if (reached) {
         pathIndex++;
         waypointStartedAt = now;
       } else {
@@ -1350,12 +1374,31 @@ function attachSmartBehaviors(bot) {
       return 'arrived';
     }
 
-    if (waypointStartedAt > 0 && now - waypointStartedAt > 4500) {
+    const wp = activePath[pathIndex];
+    const act = wp.action || 'walk';
+    const wpTimeout = act === 'dig_move' || act === 'dig_step_up' ? 9000 : 4800;
+
+    if (waypointStartedAt > 0 && now - waypointStartedAt > wpTimeout) {
       clearActivePath();
       return 'blocked';
     }
 
-    const wp = activePath[pathIndex];
+    // Thực thi đốt hành động đặc biệt (leo cột khối, đập khối mở lối, bắc cầu, parkour) khi thoát hang/hố!
+    if (act !== 'walk' && act !== 'step_up') {
+      const st = pathExecutor.tickSpecialWaypoint(wp, pos, now, {
+        onAdvance: () => {
+          pathIndex++;
+          waypointStartedAt = Date.now();
+        },
+        onFailed: () => {
+          clearActivePath();
+        },
+      });
+      if (st === 'busy' || st === 'steering') {
+        return 'following';
+      }
+    }
+
     const nextWp = activePath[pathIndex + 1] || null;
     const distToWp = Math.hypot(wp.x - pos.x, wp.z - pos.z);
 
@@ -1363,7 +1406,13 @@ function attachSmartBehaviors(bot) {
     let steerX = wp.x;
     let steerY = wp.y;
     let steerZ = wp.z;
-    if (nextWp && distToWp < 1.5 && Math.abs(nextWp.y - wp.y) <= 1) {
+    if (
+      nextWp &&
+      act === 'walk' &&
+      (!nextWp.action || nextWp.action === 'walk') &&
+      distToWp < 1.5 &&
+      Math.abs(nextWp.y - wp.y) <= 1
+    ) {
       const blend = Math.max(0, Math.min(0.6, (1.5 - distToWp) / 1.5));
       const candX = wp.x + (nextWp.x - wp.x) * blend;
       const candZ = wp.z + (nextWp.z - wp.z) * blend;
@@ -1527,15 +1576,17 @@ function attachSmartBehaviors(bot) {
    * giúp xoay khóa mục tiêu 360°, né Creeper, combo đẩy lùi & ăn khi đang di chuyển không bị trễ nhịp.
    */
   function tickCombatFast() {
-    if (!alive || shuttingDown || carvingBusy || blockPlacer.isBusy()) return;
-    if (!bot.entity || !bot.entity.position) return;
-    if (humanizer.isInWarmup(Date.now())) return;
+    if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
 
-    // Ưu tiên tuyệt đối 20 TPS mọi lúc (kể cả khi đi bình thường): MLG đáp đất giảm/triệt tiêu sát thương rơi
+    // Ưu tiên TỐI THƯỢNG 20 TPS mọi lúc (CHẠY TRƯỚC CẢ carvingBusy, blockPlacer, pathExecutor và warmup):
+    // MLG xô nước / vật phẩm đáp đất 2 pha (Pre-Arm + Burst) để cứu sống bot khi rơi từ mọi độ cao!
     if (survivalController.tickSafeLanding()) {
       clearActivePath();
       return;
     }
+
+    if (carvingBusy || blockPlacer.isBusy()) return;
+    if (humanizer.isInWarmup(Date.now())) return;
 
     if (!survivalController.hasNearbyThreat()) return;
 
@@ -1589,7 +1640,7 @@ function attachSmartBehaviors(bot) {
   function tickWanderSensor() {
     if (!alive || shuttingDown || !bot.entity || !bot.entity.position) return;
     humanizer.enforcePhysicsSanity();
-    if (carvingBusy || blockPlacer.isBusy()) return;
+    if (carvingBusy || blockPlacer.isBusy() || pathExecutor.isBusy()) return;
 
     const pos = bot.entity.position;
     const now = Date.now();
@@ -1599,7 +1650,9 @@ function attachSmartBehaviors(bot) {
     // Định kỳ kiểm tra & tự mặc giáp/vũ khí tốt nhất trong túi (KHÔNG đổi tay chính lúc đang đào!)
     if (now - lastArmorAutoEquipAt >= 4500 && !survivalController.isBusy()) {
       lastArmorAutoEquipAt = now;
-      const currentlyDigging = Boolean(carvingBusy || commandEngine.isDigging?.() || bot.targetDigBlock);
+      const currentlyDigging = Boolean(
+        carvingBusy || pathExecutor.isDigging() || commandEngine.isDigging?.() || bot.targetDigBlock
+      );
       survivalController.equipBestArmorAndGear({ includeWeapon: !currentlyDigging }).catch(() => {});
     }
 
@@ -1643,7 +1696,8 @@ function attachSmartBehaviors(bot) {
     }
 
     // 1.15. Nếu chủ/người chơi đang đứng gần và vừa ném vật phẩm trong tầm 4.2 block (chưa kịp gõ !stop), chủ động bước lại nhặt!
-    if (!survivalController.hasNearbyThreat()) {
+    // QUAN TRỌNG: Bỏ qua hoàn toàn trong 9 giây sau khi bot vừa dùng !vutdo / giao đồ để KHÔNG BAO GIỜ tự nhặt lại đồ mình vừa vứt!
+    if (!survivalController.hasNearbyThreat() && !commandEngine.isSuppressingItemPickup(now)) {
       const giftedDrop = findDroppedItemNearPlayer(pos);
       if (giftedDrop && giftedDrop.position) {
         const dropYaw = Math.atan2(-(giftedDrop.position.x - pos.x), -(giftedDrop.position.z - pos.z));
@@ -1688,11 +1742,18 @@ function attachSmartBehaviors(bot) {
 
         if (now - lastPathPlanAt >= 550) {
           lastPathPlanAt = now;
+          const caps = pathExecutor.getMovementCapabilities();
           const escPlan = findPath3D(bot, pos, homePos, {
             escapeMode: true,
             avoidCaves: false,
-            maxNodes: 180,
-            maxRange: 20,
+            maxNodes: 260,
+            maxMs: 10,
+            maxRange: 22,
+            allowActions: true,
+            allowMlgDrop: false,
+            hasBlocks: caps.hasBlocks,
+            hasPickaxe: caps.hasPickaxe,
+            isCoordBlocked: pathExecutor.isCoordBlocked,
           });
           const climbsOut =
             escPlan.waypoints.length > 0 &&
@@ -2290,6 +2351,7 @@ function attachSmartBehaviors(bot) {
     survivalController.resetOnSpawn();
     spawnChestRefiller.resetOnSpawn();
     blockPlacer.reset();
+    pathExecutor.reset();
     goalEngine.reset();
     areaSensor.reset();
     cachedGridStr = '';

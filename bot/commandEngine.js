@@ -143,6 +143,8 @@ const KEEP_ESSENTIAL_ITEM_NAMES = new Set([
   'firework_rocket',
   'end_crystal',
   'obsidian',
+  'respawn_anchor',
+  'glowstone',
   'wind_charge',
   'ender_pearl',
   'cobweb',
@@ -675,6 +677,7 @@ function createCommandEngine(bot, deps) {
     isShuttingDown,
     equipBestToolForBlock,
     blockPlacer,
+    pathExecutor,
     setManualLookLock,
     setLookTarget,
     triggerShortJump,
@@ -700,6 +703,7 @@ function createCommandEngine(bot, deps) {
   let waypointStartedAt = 0;
   let digBusy = false;
   let deliverBusy = false;
+  let suppressDroppedPickupUntil = 0;
   let lastSearchAt = 0;
   let lastChatCmdBySender = new Map();
   let lastWhisperBySender = new Map();
@@ -851,9 +855,12 @@ function createCommandEngine(bot, deps) {
   // Ghi nhớ vị trí cuối nhìn thấy của từng người chơi để xử lý khi họ đi xa hoặc thoát server
   const lastKnownPlayerPositions = new Map();
 
-  function clearCmdPath() {
+  function clearCmdPath(abortAction = false) {
     activePath = [];
     pathIndex = 0;
+    if (abortAction && pathExecutor && typeof pathExecutor.abortCurrentAction === 'function') {
+      pathExecutor.abortCurrentAction();
+    }
   }
 
   function updateKnownPlayers() {
@@ -1470,7 +1477,8 @@ function createCommandEngine(bot, deps) {
       if (surv && typeof surv.clearPvpTargets === 'function') {
         surv.clearPvpTargets('Đã hủy khóa mục tiêu PvP theo lệnh !stop');
       }
-      clearCmdPath();
+      suppressDroppedPickupUntil = 0;
+      clearCmdPath(true);
       try {
         bot.clearControlStates();
       } catch {
@@ -2024,27 +2032,42 @@ function createCommandEngine(bot, deps) {
   }
 
   /**
-   * Di chuyển từng bước mượt bằng Micro-A* 3D hướng về đích (hỗ trợ đi xa hàng trăm block bằng cách chia chặng 14 block).
+   * Di chuyển thông minh bằng A* 3D Đa Hành Động (Ngân sách đầy đủ cho Lệnh):
+   * Hỗ trợ đi vòng, nhảy parkour 1-2 block, leo cột khối (pillar_up), bắc cầu (bridge),
+   * đập khối tự nhiên mở lối (dig_move / dig_step_up), và nhảy rơi MLG xô nước (mlg_drop)!
    */
   function navigateTowardTarget(pos, targetPos, now, stopRadius = 1.6) {
     const dx = targetPos.x - pos.x;
     const dz = targetPos.z - pos.z;
+    const dyTarget = typeof targetPos.y === 'number' ? Math.abs(targetPos.y - pos.y) : 0;
     const distXZ = Math.hypot(dx, dz);
 
-    if (distXZ <= stopRadius) {
+    if (distXZ <= stopRadius && dyTarget <= 2.2) {
       bot.setControlState('forward', false);
       bot.setControlState('sprint', false);
-      clearCmdPath();
+      clearCmdPath(true);
       return 'arrived';
     }
 
-    // Nếu đang bám đường Micro-A* hiện tại
+    // Nếu PathExecutor đang thực hiện thao tác bất đồng bộ (leo cột, bắc cầu, đập khối, chuẩn bị MLG) -> chờ hoàn tất
+    if (pathExecutor && pathExecutor.isBusy()) {
+      return 'moving';
+    }
+
+    // Nếu đang bám đường A* 3D hiện tại
     if (activePath.length > 0 && pathIndex < activePath.length) {
       while (pathIndex < activePath.length) {
         const wp = activePath[pathIndex];
         const d = Math.hypot(wp.x - pos.x, wp.z - pos.z);
         const dy = Math.abs(wp.y - pos.y);
-        if (d <= 0.98 && dy <= 1.4) {
+        const act = wp.action || 'walk';
+        const reached =
+          act === 'pillar_up'
+            ? d <= 0.95 && pos.y >= wp.y - 0.35
+            : act === 'walk' || act === 'step_up'
+              ? d <= 0.98 && dy <= 1.4
+              : d <= 0.88 && dy <= 0.95;
+        if (reached) {
           pathIndex++;
           waypointStartedAt = now;
         } else {
@@ -2053,17 +2076,38 @@ function createCommandEngine(bot, deps) {
       }
 
       if (pathIndex < activePath.length) {
-        if (waypointStartedAt > 0 && now - waypointStartedAt > 4200) {
-          clearCmdPath();
+        const wp = activePath[pathIndex];
+        const act = wp.action || 'walk';
+        const wpTimeoutMs = act === 'dig_move' || act === 'dig_step_up' ? 9000 : 4800;
+
+        if (waypointStartedAt > 0 && now - waypointStartedAt > wpTimeoutMs) {
+          clearCmdPath(true);
         } else {
-          const wp = activePath[pathIndex];
+          // 1. Các đốt hành động đặc biệt (pillar_up, bridge, dig_move, dig_step_up, parkour, mlg_drop)
+          if (pathExecutor && act !== 'walk' && act !== 'step_up') {
+            const st = pathExecutor.tickSpecialWaypoint(wp, pos, now, {
+              onAdvance: () => {
+                pathIndex++;
+                waypointStartedAt = Date.now();
+              },
+              onFailed: () => {
+                clearCmdPath(false);
+                lastPathPlanAt = 0; // Cho phép tìm đường mới ngay lập tức!
+              },
+            });
+            if (st === 'busy' || st === 'steering') {
+              return 'moving';
+            }
+          }
+
+          // 2. Đốt đi bộ / bước bậc 1 block thường
           const wdx = wp.x - pos.x;
           const wdz = wp.z - pos.z;
           const moveYaw = Math.atan2(-wdx, -wdz);
           const nearCheck = isDirectionSafeStep(bot, pos, moveYaw, 0.72, false);
 
           if (!nearCheck.safe) {
-            clearCmdPath();
+            clearCmdPath(false);
           } else {
             setLookTarget(moveYaw, Math.max(-0.4, Math.min(0.4, (wp.y - pos.y) * 0.28)));
             const yawErr = Math.abs(normalizeAngle(moveYaw - bot.entity.yaw));
@@ -2075,10 +2119,10 @@ function createCommandEngine(bot, deps) {
             bot.setControlState('sneak', false);
             bot.setControlState('back', false);
             bot.setControlState('forward', true);
-            bot.setControlState('sprint', distXZ > 6 && nearCheck.kind === 'flat' && yawErr < 0.35);
+            bot.setControlState('sprint', distXZ > 5.5 && nearCheck.kind === 'flat' && yawErr < 0.35);
 
             if (
-              (nearCheck.kind === 'step_up' || wp.y > pos.y + 0.45) &&
+              (nearCheck.kind === 'step_up' || act === 'step_up' || wp.y > pos.y + 0.45) &&
               bot.entity.onGround
             ) {
               triggerShortJump(240);
@@ -2087,26 +2131,36 @@ function createCommandEngine(bot, deps) {
           }
         }
       } else {
-        clearCmdPath();
+        clearCmdPath(false);
       }
     }
 
-    // Lập kế hoạch chặng mới tối đa 18 block hướng về đích bằng A* có cache nhanh
-    if (now - lastPathPlanAt >= 450) {
+    // Lập kế hoạch chặng mới bằng Action-Weighted A* 3D (Full Command Budget: 550 nút / 14ms / tầm 30 block)
+    if (now - lastPathPlanAt >= 420) {
       lastPathPlanAt = now;
-      const hopDist = Math.min(distXZ, 18);
-      const ratio = hopDist / Math.max(0.001, distXZ);
+      const hopDist = Math.min(distXZ, 26);
+      const ratio = distXZ > 0.001 ? hopDist / distXZ : 1;
       const subTarget = {
         x: pos.x + dx * ratio,
-        y: targetPos.y ?? pos.y,
+        y: typeof targetPos.y === 'number' ? targetPos.y : pos.y,
         z: pos.z + dz * ratio,
       };
 
+      const caps = pathExecutor
+        ? pathExecutor.getMovementCapabilities()
+        : { hasBlocks: false, hasMlgWater: false, hasPickaxe: false };
+
       const plan = findPath3D(bot, pos, subTarget, {
         avoidCaves: false,
-        maxNodes: 200,
-        maxRange: 22,
+        maxNodes: 550,
+        maxMs: 14,
+        maxRange: 30,
         goalRadius: Math.min(stopRadius, 1.5),
+        allowActions: true,
+        hasBlocks: caps.hasBlocks,
+        hasMlgWater: caps.hasMlgWater,
+        hasPickaxe: caps.hasPickaxe,
+        isCoordBlocked: pathExecutor ? pathExecutor.isCoordBlocked : null,
       });
 
       if (plan.waypoints.length > 0) {
@@ -2116,7 +2170,7 @@ function createCommandEngine(bot, deps) {
         return 'moving';
       }
 
-      // Nếu A* không qua được -> thử bước trực tiếp an toàn theo hướng đích
+      // Dự phòng cuối: thử bước trực tiếp an toàn theo hướng đích
       const directYaw = Math.atan2(-dx, -dz);
       const angles = [0, 0.45, -0.45, 0.9, -0.9, 1.35, -1.35];
       for (let i = 0; i < angles.length; i++) {
@@ -2316,18 +2370,47 @@ function createCommandEngine(bot, deps) {
     }
   }
 
+  /**
+   * Lùi nhẹ ra khoảng cách ném đẹp (~2.5-3.2 block) nếu đang đứng quá sát người nhận
+   * để đồ vứt ra bay thẳng vào người họ chứ không rớt ngay chân bot rồi bị bot hút ngược lại!
+   */
+  async function stepBackToSafeThrowDistance(targetPos, minThrowDist = 2.25, durationMs = 340) {
+    if (!bot.entity?.position || !targetPos) return;
+    const pos = bot.entity.position;
+    const curDist = Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z);
+    if (curDist >= minThrowDist) return;
+    const awayYaw = Math.atan2(-(pos.x - targetPos.x), -(pos.z - targetPos.z));
+    const backSafe = isDirectionSafeStep(bot, pos, awayYaw, 0.9, false).safe;
+    if (!backSafe) return;
+    try {
+      await bot.lookAt(targetPos.offset(0, 1.35, 0), true).catch(() => {});
+      bot.setControlState('back', true);
+      await new Promise((r) => setTimeout(r, durationMs));
+      bot.setControlState('back', false);
+    } catch {
+      try {
+        bot.setControlState('back', false);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async function tossCollectedItemsToPlayer(targetPlayerEntity) {
     if (deliverBusy || !activeTask || !targetPlayerEntity || !targetPlayerEntity.position) return;
     deliverBusy = true;
+    suppressDroppedPickupUntil = Date.now() + 9500;
     const taskId = activeTask.id;
 
     try {
       bot.clearControlStates();
       setManualLookLock(true);
 
+      await stepBackToSafeThrowDistance(targetPlayerEntity.position, 2.2, 320);
+
       const tp = targetPlayerEntity.position;
-      await bot.lookAt(tp.offset(0, 1.15, 0), false);
-      await new Promise((r) => setTimeout(r, 200 + Math.floor(Math.random() * 180)));
+      await bot.lookAt(tp.offset(0, 1.38, 0), true);
+      await new Promise((r) => setTimeout(r, 150 + Math.floor(Math.random() * 120)));
 
       if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) return;
 
@@ -2335,7 +2418,6 @@ function createCommandEngine(bot, deps) {
         ? Math.min(activeTask.targetCount, Math.max(activeTask.collected, 1))
         : Math.max(activeTask.collected, 64);
 
-      // Nếu inventory có ít hơn remainingToDrop thì thả toàn bộ phần thu được
       const matchingItems = bot.inventory
         .items()
         .filter((it) => activeTask.dropItemNames?.has(it.name));
@@ -2347,10 +2429,19 @@ function createCommandEngine(bot, deps) {
         const qty = Math.min(item.count, remainingToDrop);
         if (qty <= 0) continue;
 
+        if (targetPlayerEntity.position) {
+          await bot.lookAt(targetPlayerEntity.position.offset(0, 1.38, 0), true).catch(() => {});
+        }
         await bot.toss(item.type, null, qty);
         totalDropped += qty;
         remainingToDrop -= qty;
-        await new Promise((r) => setTimeout(r, 240 + Math.floor(Math.random() * 180)));
+        suppressDroppedPickupUntil = Date.now() + 9000;
+        await new Promise((r) => setTimeout(r, 200 + Math.floor(Math.random() * 120)));
+      }
+
+      if (totalDropped > 0 && targetPlayerEntity.position) {
+        suppressDroppedPickupUntil = Date.now() + 9000;
+        await stepBackToSafeThrowDistance(targetPlayerEntity.position, 3.3, 420);
       }
 
       const who = activeTask.requester || 'người chơi';
@@ -2374,6 +2465,11 @@ function createCommandEngine(bot, deps) {
     } catch (err) {
       log('CMD', `Lỗi khi thả đồ giao cho người chơi: ${err?.message || err}. Sẽ thử lại.`);
     } finally {
+      try {
+        bot.setControlState('back', false);
+      } catch {
+        // ignore
+      }
       setManualLookLock(false);
       deliverBusy = false;
     }
@@ -2381,19 +2477,26 @@ function createCommandEngine(bot, deps) {
 
   /**
    * Quay mặt thẳng về phía người yêu cầu và vứt toàn bộ đồ KHÔNG SỬ DỤNG / DƯ THỪA vào người họ!
+   * Chống tự nhặt lại 2 lớp:
+   *  1) Lùi ra khoảng cách ném an toàn (2.3-3.2 block) & ngắm cao vào ngực người nhận trước khi ném + lùi thêm sau khi ném.
+   *  2) Kích hoạt cờ suppressDroppedPickupUntil (9 giây) khóa sạch auto-nhặt đồ rơi xung quanh!
    */
   async function tossUnusedItemsToPlayer(targetPlayerEntity) {
     if (deliverBusy || !activeTask || !targetPlayerEntity || !targetPlayerEntity.position) return;
     deliverBusy = true;
+    suppressDroppedPickupUntil = Date.now() + 9500;
     const taskId = activeTask.id;
 
     try {
       bot.clearControlStates();
       setManualLookLock(true);
 
+      // Lùi nhẹ ra khoảng cách ném chuẩn để đồ bay thẳng vào người nhận, không rớt xuống chân bot!
+      await stepBackToSafeThrowDistance(targetPlayerEntity.position, 2.25, 340);
+
       const tp = targetPlayerEntity.position;
-      await bot.lookAt(tp.offset(0, 1.15, 0), false);
-      await new Promise((r) => setTimeout(r, 180 + Math.floor(Math.random() * 140)));
+      await bot.lookAt(tp.offset(0, 1.38, 0), true);
+      await new Promise((r) => setTimeout(r, 140 + Math.floor(Math.random() * 100)));
 
       if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) return;
 
@@ -2406,9 +2509,8 @@ function createCommandEngine(bot, deps) {
         const item = unusedList[i];
         if (!item || (item.count || 0) <= 0) continue;
 
-        // Cập nhật hướng nhìn bám sát người nhận trước mỗi lần ném để đồ bay thẳng vào người họ!
         if (targetPlayerEntity.position) {
-          await bot.lookAt(targetPlayerEntity.position.offset(0, 1.15, 0), false).catch(() => {});
+          await bot.lookAt(targetPlayerEntity.position.offset(0, 1.38, 0), true).catch(() => {});
         }
         try {
           if (typeof bot.tossStack === 'function') {
@@ -2418,10 +2520,17 @@ function createCommandEngine(bot, deps) {
           }
           totalDropped += item.count || 1;
           stacksDropped += 1;
+          suppressDroppedPickupUntil = Date.now() + 9000;
         } catch {
           // ignore individual slot mismatch
         }
-        await new Promise((r) => setTimeout(r, 160 + Math.floor(Math.random() * 100)));
+        await new Promise((r) => setTimeout(r, 150 + Math.floor(Math.random() * 90)));
+      }
+
+      // Lùi hẳn ra khỏi vùng nhặt vật phẩm sau khi ném xong để bot KHÔNG BAO GIỜ tự hút lại món vừa vứt!
+      if (totalDropped > 0 && targetPlayerEntity.position) {
+        suppressDroppedPickupUntil = Date.now() + 9000;
+        await stepBackToSafeThrowDistance(targetPlayerEntity.position, 3.4, 440);
       }
 
       const who = activeTask.targetPlayer || activeTask.requester || 'bạn';
@@ -2449,6 +2558,11 @@ function createCommandEngine(bot, deps) {
     } catch (err) {
       log('CMD', `Lỗi khi vứt đồ dư cho người chơi: ${err?.message || err}.`);
     } finally {
+      try {
+        bot.setControlState('back', false);
+      } catch {
+        // ignore
+      }
       setManualLookLock(false);
       deliverBusy = false;
     }
@@ -3077,13 +3191,22 @@ function createCommandEngine(bot, deps) {
   }
 
   function isDigging() {
-    return Boolean(digBusy || (activeTask && activeTask.type === 'mine' && activeTask.state === 'searching'));
+    return Boolean(
+      digBusy ||
+      (pathExecutor && pathExecutor.isDigging()) ||
+      (activeTask && activeTask.type === 'mine' && activeTask.state === 'searching')
+    );
+  }
+
+  function isSuppressingItemPickup(now = Date.now()) {
+    return now < suppressDroppedPickupUntil;
   }
 
   function resetOnDeath() {
     digBusy = false;
     deliverBusy = false;
-    clearCmdPath();
+    suppressDroppedPickupUntil = 0;
+    clearCmdPath(true);
     if (activeTask) {
       log('CMD', `Nhân vật vừa chết — tạm hủy lệnh "${activeTask.summary}".`);
       activeTask = null;
@@ -3100,6 +3223,7 @@ function createCommandEngine(bot, deps) {
     tick,
     isBusy,
     isDigging,
+    isSuppressingItemPickup,
     getPublicState,
     getActiveGoalForMap,
     getActivePathForMap,

@@ -1,0 +1,484 @@
+'use strict';
+
+const { Vec3 } = require('vec3');
+const {
+  normalizeAngle,
+  getBlockSafe,
+  isPassableBlock,
+  isSolidBlock,
+  isSafeNaturalDigBlock,
+} = require('./navigation3d');
+const { hasPlaceableBlock } = require('./blockPlacer');
+const { selectBestClutchItem, hasZeroDamageMlgItem } = require('./pvpSkills');
+
+// =============================================================================
+// Bộ thực thi lộ trình 3D hợp nhất (Unified 3D Path Executor):
+// Thực thi mượt mọi đốt hành động của A* 3D:
+//   walk | step_up | parkour | pillar_up | bridge | dig_move | dig_step_up | mlg_drop
+// Dùng chung cho cả Lệnh (!den, !goto, !dao, !ve, !vutdo) lẫn Truy đuổi PvP (với cơ chế hủy tức thì khi áp sát)!
+// =============================================================================
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function hasPickaxeInInventory(bot) {
+  if (!bot?.inventory) return false;
+  try {
+    const items = typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+    const all = bot.heldItem ? [bot.heldItem, ...items] : items;
+    return all.some((it) => it && typeof it.name === 'string' && it.name.includes('pickaxe'));
+  } catch {
+    return false;
+  }
+}
+
+function createPathExecutor(bot, deps) {
+  const {
+    log,
+    isAlive,
+    isShuttingDown,
+    blockPlacer,
+    equipBestToolForBlock,
+    setManualLookLock,
+    setLookTarget,
+    triggerShortJump,
+  } = deps;
+
+  let actionBusy = false;
+  let diggingNow = false;
+  let actionToken = 0;
+  let lastActionResult = null; // null | { ok: boolean, at: number, action: string }
+  let lastParkourJumpAt = 0;
+  const failedDigCoords = new Map(); // key "x,y,z" -> expiresAt
+
+  function coordKey(x, y, z) {
+    return `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+  }
+
+  function isCoordBlocked(x, y, z, now = Date.now()) {
+    if (blockPlacer && typeof blockPlacer.isCoordBlocked === 'function' && blockPlacer.isCoordBlocked(x, y, z, now)) {
+      return true;
+    }
+    const key = coordKey(x, y, z);
+    const exp = failedDigCoords.get(key);
+    if (!exp) return false;
+    if (now >= exp) {
+      failedDigCoords.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function markDigBlocked(x, y, z, ttlMs = 15000) {
+    const now = Date.now();
+    if (failedDigCoords.size > 64) {
+      for (const [k, exp] of failedDigCoords.entries()) {
+        if (now >= exp) failedDigCoords.delete(k);
+      }
+    }
+    failedDigCoords.set(coordKey(x, y, z), now + ttlMs);
+  }
+
+  /**
+   * Lấy khả năng di chuyển thực tế theo kho đồ hiện tại (chạy < 0.05ms).
+   */
+  function getMovementCapabilities() {
+    return {
+      hasBlocks: hasPlaceableBlock(bot, { allowGravity: false }),
+      hasAnyBlocks: hasPlaceableBlock(bot, { allowGravity: true }),
+      hasMlgWater: hasZeroDamageMlgItem(bot),
+      hasPickaxe: hasPickaxeInInventory(bot),
+    };
+  }
+
+  /**
+   * Hủy tức thì hành động di chuyển đang chạy (ví dụ: khi kẻ địch PvP bất ngờ lọt vào tầm chém trực diện <= 4.5 block!).
+   */
+  function abortCurrentAction() {
+    actionToken++;
+    if (diggingNow && typeof bot.stopDigging === 'function') {
+      try {
+        bot.stopDigging();
+      } catch {
+        // ignore
+      }
+    }
+    diggingNow = false;
+    actionBusy = false;
+    try {
+      bot.setControlState('sneak', false);
+      bot.setControlState('jump', false);
+    } catch {
+      // ignore
+    }
+    setManualLookLock(false);
+  }
+
+  async function runPillarUpAsync(wp, myToken, onComplete) {
+    actionBusy = true;
+    try {
+      if (!blockPlacer || typeof blockPlacer.tryPillarUpFast !== 'function') {
+        onComplete?.(false);
+        return;
+      }
+      const ok = await blockPlacer.tryPillarUpFast('leo cao theo lộ trình 3D');
+      if (myToken !== actionToken) return;
+      lastActionResult = { ok, at: Date.now(), action: 'pillar_up' };
+      onComplete?.(ok);
+    } catch {
+      if (myToken === actionToken) {
+        lastActionResult = { ok: false, at: Date.now(), action: 'pillar_up' };
+        onComplete?.(false);
+      }
+    } finally {
+      if (myToken === actionToken) {
+        actionBusy = false;
+      }
+    }
+  }
+
+  async function runBridgeStepAsync(wp, myToken, onComplete) {
+    actionBusy = true;
+    try {
+      if (!wp.placePos || !blockPlacer || typeof blockPlacer.tryPlaceBlockAt !== 'function') {
+        onComplete?.(false);
+        return;
+      }
+      if (!bot.entity?.position) {
+        onComplete?.(false);
+        return;
+      }
+
+      const targetX = wp.placePos.x + 0.5;
+      const targetZ = wp.placePos.z + 0.5;
+      const pos = bot.entity.position;
+      const walkYaw = Math.atan2(-(targetX - pos.x), -(targetZ - pos.z));
+
+      // Giữ sneak tiến sát mép khối đang đứng để với tới mặt bên khe hở
+      bot.clearControlStates();
+      bot.setControlState('sneak', true);
+      setLookTarget(walkYaw, -0.5);
+      await bot.look(walkYaw, -0.5, true).catch(() => {});
+
+      const distHoriz = Math.hypot(targetX - pos.x, targetZ - pos.z);
+      if (distHoriz > 1.05) {
+        bot.setControlState('forward', true);
+        await sleep(Math.min(260, Math.max(100, Math.round((distHoriz - 0.85) * 320))));
+        bot.setControlState('forward', false);
+      }
+
+      if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
+
+      const placed = await blockPlacer.tryPlaceBlockAt(wp.placePos, {
+        allowGravity: false,
+        sneak: true,
+        keepSneak: true,
+      });
+      if (myToken !== actionToken) return;
+
+      if (placed) {
+        // Bước nhẹ lên khối cầu vừa đặt
+        await bot.look(walkYaw, -0.1, true).catch(() => {});
+        bot.setControlState('forward', true);
+        await sleep(220);
+        bot.setControlState('forward', false);
+        bot.setControlState('sneak', false);
+        lastActionResult = { ok: true, at: Date.now(), action: 'bridge' };
+        onComplete?.(true);
+      } else {
+        bot.setControlState('sneak', false);
+        lastActionResult = { ok: false, at: Date.now(), action: 'bridge' };
+        onComplete?.(false);
+      }
+    } catch {
+      if (myToken === actionToken) {
+        try {
+          bot.setControlState('sneak', false);
+          bot.setControlState('forward', false);
+        } catch {
+          // ignore
+        }
+        lastActionResult = { ok: false, at: Date.now(), action: 'bridge' };
+        onComplete?.(false);
+      }
+    } finally {
+      if (myToken === actionToken) {
+        try {
+          bot.setControlState('sneak', false);
+          bot.setControlState('forward', false);
+        } catch {
+          // ignore
+        }
+        actionBusy = false;
+      }
+    }
+  }
+
+  async function runDigStepAsync(wp, myToken, onComplete) {
+    actionBusy = true;
+    diggingNow = true;
+    setManualLookLock(true);
+    try {
+      const blocksToDig = Array.isArray(wp.digBlocks) ? wp.digBlocks : [];
+      if (blocksToDig.length === 0) {
+        onComplete?.(true);
+        return;
+      }
+
+      bot.clearControlStates();
+
+      for (let i = 0; i < blocksToDig.length; i++) {
+        if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
+        const bc = blocksToDig[i];
+        const blk = getBlockSafe(bot, bc.x, bc.y, bc.z);
+        if (!blk || isPassableBlock(blk)) continue;
+
+        if (!isSafeNaturalDigBlock(bot, blk, bc.x, bc.y, bc.z)) {
+          markDigBlocked(bc.x, bc.y, bc.z, 15000);
+          lastActionResult = { ok: false, at: Date.now(), action: wp.action };
+          onComplete?.(false);
+          return;
+        }
+
+        if (typeof equipBestToolForBlock === 'function') {
+          await Promise.resolve(equipBestToolForBlock(blk)).catch(() => {});
+        }
+        if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
+
+        const center = new Vec3(bc.x + 0.5, bc.y + 0.5, bc.z + 0.5);
+        await bot.lookAt(center, true).catch(() => {});
+
+        // Giới hạn cứng 5.5s mỗi khối để không bao giờ treo vĩnh viễn nếu server có vùng bảo vệ
+        let digOk = false;
+        try {
+          await Promise.race([
+            bot.dig(blk, true),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('dig_timeout')), 5500)),
+          ]);
+          digOk = true;
+        } catch {
+          if (typeof bot.stopDigging === 'function') {
+            try {
+              bot.stopDigging();
+            } catch {
+              // ignore
+            }
+          }
+          digOk = false;
+        }
+
+        if (myToken !== actionToken) return;
+
+        const afterBlk = getBlockSafe(bot, bc.x, bc.y, bc.z);
+        if (!digOk && afterBlk && !isPassableBlock(afterBlk)) {
+          markDigBlocked(bc.x, bc.y, bc.z, 15000);
+          lastActionResult = { ok: false, at: Date.now(), action: wp.action };
+          onComplete?.(false);
+          return;
+        }
+      }
+
+      // Đập xong: bước thẳng vào ô vừa mở (kèm nhảy nếu là dig_step_up!)
+      if (myToken === actionToken && bot.entity?.position) {
+        const pos = bot.entity.position;
+        const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+        setLookTarget(moveYaw, wp.action === 'dig_step_up' ? -0.18 : 0);
+        await bot.look(moveYaw, wp.action === 'dig_step_up' ? -0.18 : 0, true).catch(() => {});
+        bot.setControlState('forward', true);
+        if (wp.action === 'dig_step_up') {
+          bot.setControlState('jump', true);
+        }
+        await sleep(wp.action === 'dig_step_up' ? 320 : 220);
+        bot.setControlState('jump', false);
+        bot.setControlState('forward', false);
+      }
+
+      if (myToken === actionToken) {
+        lastActionResult = { ok: true, at: Date.now(), action: wp.action };
+        onComplete?.(true);
+      }
+    } catch (err) {
+      log('NAV', `Lỗi khi đập khối mở đường: ${err?.message || err}`);
+      if (myToken === actionToken) {
+        lastActionResult = { ok: false, at: Date.now(), action: wp.action };
+        onComplete?.(false);
+      }
+    } finally {
+      if (myToken === actionToken) {
+        try {
+          bot.setControlState('forward', false);
+          bot.setControlState('jump', false);
+        } catch {
+          // ignore
+        }
+        diggingNow = false;
+        setManualLookLock(false);
+        actionBusy = false;
+      }
+    }
+  }
+
+  async function runMlgDropPrepareAsync(wp, myToken, onComplete) {
+    actionBusy = true;
+    try {
+      const pick = selectBestClutchItem(bot, Math.max(8, wp.dropHeight || 10), { hasAdjacentWall: false });
+      if (pick && pick.item && typeof bot.equip === 'function' && bot.heldItem?.name !== pick.item.name) {
+        await bot.equip(pick.item, 'hand').catch(() => {});
+      }
+      if (myToken !== actionToken || !bot.entity?.position) return;
+
+      const pos = bot.entity.position;
+      const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+      setLookTarget(moveYaw, -0.35);
+      await bot.look(moveYaw, -0.35, true).catch(() => {});
+
+      // Bước thẳng ra khỏi mép vách — ngay khi rơi, tickSafeLanding (20 TPS tối thượng) sẽ đỡ bằng xô nước!
+      bot.setControlState('sneak', false);
+      bot.setControlState('forward', true);
+      bot.setControlState('sprint', false);
+      await sleep(280);
+      bot.setControlState('forward', false);
+
+      if (myToken === actionToken) {
+        lastActionResult = { ok: true, at: Date.now(), action: 'mlg_drop' };
+        onComplete?.(true);
+      }
+    } catch {
+      if (myToken === actionToken) {
+        lastActionResult = { ok: false, at: Date.now(), action: 'mlg_drop' };
+        onComplete?.(false);
+      }
+    } finally {
+      if (myToken === actionToken) {
+        try {
+          bot.setControlState('forward', false);
+        } catch {
+          // ignore
+        }
+        actionBusy = false;
+      }
+    }
+  }
+
+  /**
+   * Thực thi 1 đốt hành động đặc biệt từ lộ trình A* 3D.
+   * Trả về:
+   * - 'busy': đang thực hiện thao tác bất đồng bộ (pillar/bridge/dig/mlg)
+   * - 'steering': đang chạy đà nhảy parkour hoặc đi bộ tới đốt
+   * - 'not_special': đốt đi bộ/bước bậc thường (để caller điều khiển mượt như bình thường)
+   */
+  function tickSpecialWaypoint(wp, pos, now, callbacks = {}) {
+    if (!wp || !pos) return 'not_special';
+    if (actionBusy) return 'busy';
+
+    const act = wp.action || 'walk';
+    if (act === 'walk' || act === 'step_up') {
+      return 'not_special';
+    }
+
+    if (act === 'pillar_up') {
+      const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+      if (distXZ > 0.55) {
+        // Tiến về tâm khối cần leo trước khi nhảy đặt khối
+        const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+        setLookTarget(moveYaw, 0);
+        bot.setControlState('sneak', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('forward', true);
+        return 'steering';
+      }
+      if (!bot.entity?.onGround) return 'busy';
+      const myToken = ++actionToken;
+      void runPillarUpAsync(wp, myToken, (ok) => {
+        if (ok) callbacks.onAdvance?.();
+        else callbacks.onFailed?.('pillar_up');
+      });
+      return 'busy';
+    }
+
+    if (act === 'bridge') {
+      const myToken = ++actionToken;
+      void runBridgeStepAsync(wp, myToken, (ok) => {
+        if (ok) callbacks.onAdvance?.();
+        else callbacks.onFailed?.('bridge');
+      });
+      return 'busy';
+    }
+
+    if (act === 'dig_move' || act === 'dig_step_up') {
+      const myToken = ++actionToken;
+      void runDigStepAsync(wp, myToken, (ok) => {
+        if (ok) callbacks.onAdvance?.();
+        else callbacks.onFailed?.(act);
+      });
+      return 'busy';
+    }
+
+    if (act === 'mlg_drop') {
+      const myToken = ++actionToken;
+      void runMlgDropPrepareAsync(wp, myToken, (ok) => {
+        if (ok) callbacks.onAdvance?.();
+        else callbacks.onFailed?.('mlg_drop');
+      });
+      return 'busy';
+    }
+
+    if (act === 'parkour') {
+      const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+      setLookTarget(moveYaw, -0.05);
+      bot.setControlState('sneak', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('forward', true);
+      bot.setControlState('sprint', true);
+
+      // Phát hiện mép khe hở phía trước chân (cách 0.52 block không có đất nền) -> bật nhảy parkour đúng nhịp!
+      const fx = -Math.sin(moveYaw);
+      const fz = -Math.cos(moveYaw);
+      const aheadFloor = getBlockSafe(bot, pos.x + fx * 0.58, Math.floor(pos.y + 0.15) - 1, pos.z + fz * 0.58);
+      const nearLedge = !isSolidBlock(aheadFloor);
+      if (nearLedge && bot.entity?.onGround && now - lastParkourJumpAt >= 320) {
+        lastParkourJumpAt = now;
+        if (typeof triggerShortJump === 'function') {
+          triggerShortJump(280);
+        } else {
+          bot.setControlState('jump', true);
+          setTimeout(() => {
+            try {
+              bot.setControlState('jump', false);
+            } catch {
+              // ignore
+            }
+          }, 280);
+        }
+      }
+      return 'steering';
+    }
+
+    return 'not_special';
+  }
+
+  function reset() {
+    abortCurrentAction();
+    failedDigCoords.clear();
+    lastActionResult = null;
+  }
+
+  return {
+    getMovementCapabilities,
+    isCoordBlocked,
+    tickSpecialWaypoint,
+    abortCurrentAction,
+    isBusy: () => actionBusy,
+    isDigging: () => diggingNow,
+    getLastActionResult: () => lastActionResult,
+    reset,
+  };
+}
+
+module.exports = {
+  createPathExecutor,
+  hasPickaxeInInventory,
+};

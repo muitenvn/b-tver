@@ -757,6 +757,8 @@ function createSurvivalController(bot, deps) {
     isDirectionSafeStep,
     findPath3D,
     carveEscapeStep3D,
+    pathExecutor,
+    isSuppressingItemPickup,
     getBlockSafe,
     isSolidBlock,
     isWaterBlock,
@@ -1504,40 +1506,70 @@ function createSurvivalController(bot, deps) {
   }
 
   /**
-   * Di chuyển thông minh tới mục tiêu bằng Micro-A* 3D GIỮ ĐÀ LIÊN TỤC (cho phép chui qua tán cây/mái hiên để đánh quái!):
+   * Di chuyển thông minh tới mục tiêu với PHÂN BỔ TÀI NGUYÊN CHUẨN GIỮA PvP VÀ TÌM ĐƯỜNG:
+   * - Cận chiến có tầm nhìn (dist <= 5.5 & keepAimAtTarget): KHÔNG chạy A* nặng (ưu tiên ~100% CPU cho PvP combo),
+   *   chỉ chạy bước siêu nhẹ <= 3ms để giữ nhịp nhảy/đánh 20 TPS!
+   * - Truy đuổi tầm xa hoặc bị chắn tường/vách cao (!keepAimAtTarget || dist > 5.5 || |dy| > 1.2):
+   *   dùng Ngân Sách Truy Đuổi PvP Nhanh (maxNodes: 240, maxMs: 6ms, replan >= 450ms) có đủ nhảy parkour,
+   *   leo cột khối (pillar_up), bắc cầu (bridge), đập khối tự nhiên & MLG xô nước để đuổi không bao giờ kẹt!
    */
   function steerTowardPointSmart(targetPos, allowSprint = false, keepAimAtTarget = false) {
     if (!bot.entity || !bot.entity.position || !targetPos) return false;
     const pos = bot.entity.position;
     const now = Date.now();
+    const distToGoal = Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z);
+    const dyToGoal = Math.abs((targetPos.y ?? pos.y) - pos.y);
+    const isCloseMeleeLos = keepAimAtTarget && distToGoal <= 5.5 && dyToGoal <= 1.2;
 
-    const goalMoved = Math.hypot(targetPos.x - chaseGoalX, targetPos.z - chaseGoalZ) > 1.65;
+    if (isCloseMeleeLos && pathExecutor && pathExecutor.isBusy()) {
+      pathExecutor.abortCurrentAction();
+    }
+
+    // Nếu PathExecutor đang hoàn tất bước leo/bắc cầu/đào khi truy đuổi mục tiêu xa/bị chắn
+    if (!isCloseMeleeLos && pathExecutor && pathExecutor.isBusy()) {
+      return true;
+    }
+
+    const goalMoved = Math.hypot(targetPos.x - chaseGoalX, targetPos.z - chaseGoalZ) > 1.85;
+    const replanThrottle = isCloseMeleeLos ? 500 : 450;
     const needReplan =
       chasePath.length === 0 ||
       chasePathIdx >= chasePath.length ||
-      (now - chasePathPlanAt >= 360 && goalMoved) ||
-      now - chasePathPlanAt >= 1000;
+      (now - chasePathPlanAt >= replanThrottle && goalMoved) ||
+      now - chasePathPlanAt >= 1200;
 
     if (needReplan) {
       chasePathPlanAt = now;
       chaseGoalX = targetPos.x;
       chaseGoalZ = targetPos.z;
+      const caps =
+        !isCloseMeleeLos && pathExecutor
+          ? pathExecutor.getMovementCapabilities()
+          : { hasBlocks: false, hasMlgWater: false, hasPickaxe: false };
+
       const plan = findPath3D(bot, pos, targetPos, {
         avoidCaves: false,
-        maxNodes: 140,
-        maxRange: 20,
+        maxNodes: isCloseMeleeLos ? 80 : 240,
+        maxMs: isCloseMeleeLos ? 3 : 6,
+        maxRange: isCloseMeleeLos ? 12 : 22,
         goalRadius: 1.5,
         checkAdjacentHazards: false,
+        allowActions: !isCloseMeleeLos,
+        hasBlocks: caps.hasBlocks,
+        hasMlgWater: caps.hasMlgWater,
+        hasPickaxe: caps.hasPickaxe,
+        isCoordBlocked: pathExecutor ? pathExecutor.isCoordBlocked : null,
       });
       if (plan.waypoints.length > 0) {
         chasePath = plan.waypoints;
         chasePathIdx = 0;
 
-        // Nhảy thẳng qua các điểm nút nằm quá gần hoặc phía sau hướng tới đích để giữ đà chạy mượt
+        // Chỉ bỏ qua đốt 'walk' quá gần/sau lưng — KHÔNG BAO GIỜ bỏ qua đốt hành động (pillar/bridge/parkour/dig/mlg)!
         const toGoalX = targetPos.x - pos.x;
         const toGoalZ = targetPos.z - pos.z;
         while (chasePathIdx < chasePath.length - 1) {
           const wp = chasePath[chasePathIdx];
+          if (wp.action && wp.action !== 'walk') break;
           const wx = wp.x - pos.x;
           const wz = wp.z - pos.z;
           const distWp = Math.hypot(wx, wz);
@@ -1549,12 +1581,20 @@ function createSurvivalController(bot, deps) {
           }
         }
       }
-      // Chú ý: Nếu plan rỗng, KHÔNG xóa đường cũ vội mà để rơi thẳng xuống steerTowardYaw3D giữ nguyên đà!
     }
 
     while (chasePathIdx < chasePath.length) {
       const wp = chasePath[chasePathIdx];
-      if (Math.hypot(wp.x - pos.x, wp.z - pos.z) <= 0.95 && Math.abs(wp.y - pos.y) <= 1.35) {
+      const act = wp.action || 'walk';
+      const distWp = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+      const dyWp = Math.abs(wp.y - pos.y);
+      const reached =
+        act === 'pillar_up'
+          ? distWp <= 0.95 && pos.y >= wp.y - 0.35
+          : act === 'walk' || act === 'step_up'
+            ? distWp <= 0.95 && dyWp <= 1.35
+            : distWp <= 0.85 && dyWp <= 0.95;
+      if (reached) {
         chasePathIdx++;
       } else {
         break;
@@ -1563,13 +1603,37 @@ function createSurvivalController(bot, deps) {
 
     if (chasePathIdx < chasePath.length) {
       const wp = chasePath[chasePathIdx];
+      const act = wp.action || 'walk';
+
+      // Thực thi đốt hành động 3D (leo cao, bắc cầu, parkour, đập khối mở lối, nhảy MLG) khi truy đuổi
+      if (!isCloseMeleeLos && pathExecutor && act !== 'walk' && act !== 'step_up') {
+        const st = pathExecutor.tickSpecialWaypoint(wp, pos, now, {
+          onAdvance: () => {
+            chasePathIdx++;
+          },
+          onFailed: () => {
+            clearChasePath();
+            chasePathPlanAt = 0;
+          },
+        });
+        if (st === 'busy' || st === 'steering') {
+          return true;
+        }
+      }
+
       const nextWp = chasePath[chasePathIdx + 1] || null;
       const distWp = Math.hypot(wp.x - pos.x, wp.z - pos.z);
 
-      // Pha trộn mềm sang điểm kế tiếp (look-ahead) để ôm cua trơn tru khi đang chạy
+      // Pha trộn mềm sang điểm kế tiếp (look-ahead) chỉ khi cả 2 là đốt đi bộ thường
       let steerX = wp.x;
       let steerZ = wp.z;
-      if (nextWp && distWp < 1.45 && Math.abs(nextWp.y - wp.y) <= 1) {
+      if (
+        nextWp &&
+        act === 'walk' &&
+        (!nextWp.action || nextWp.action === 'walk') &&
+        distWp < 1.45 &&
+        Math.abs(nextWp.y - wp.y) <= 1
+      ) {
         const blend = Math.max(0, Math.min(0.55, (1.45 - distWp) / 1.45));
         steerX = wp.x + (nextWp.x - wp.x) * blend;
         steerZ = wp.z + (nextWp.z - wp.z) * blend;
@@ -1584,13 +1648,15 @@ function createSurvivalController(bot, deps) {
 
       if (nearSafe.safe) {
         if (!keepAimAtTarget) {
-          setLookTarget(moveYaw, nearSafe.kind === 'step_up' ? -0.18 : 0.02);
+          setLookTarget(moveYaw, nearSafe.kind === 'step_up' || act === 'step_up' ? -0.18 : 0.02);
         } else if (Math.abs(normalizeAngle(moveYaw - bot.entity.yaw)) > 0.85) {
-          setLookTarget(moveYaw, nearSafe.kind === 'step_up' ? -0.16 : 0);
+          setLookTarget(moveYaw, nearSafe.kind === 'step_up' || act === 'step_up' ? -0.16 : 0);
         }
 
         const firstKind =
-          nearSafe.kind === 'step_up' || (midSafe.safe && midSafe.kind === 'step_up')
+          nearSafe.kind === 'step_up' ||
+          act === 'step_up' ||
+          (midSafe.safe && midSafe.kind === 'step_up')
             ? 'step_up'
             : nearSafe.kind;
 
@@ -2504,7 +2570,9 @@ function createSurvivalController(bot, deps) {
         bot.setControlState('sprint', false);
       }
 
-      if (!selfDefenseOnly && !emergencyOnly && now < postCombatLootUntil) {
+      const suppressPickup =
+        typeof isSuppressingItemPickup === 'function' && isSuppressingItemPickup(now);
+      if (!selfDefenseOnly && !emergencyOnly && !suppressPickup && now < postCombatLootUntil) {
         const drop = findNearbySurfaceDrop(6.8);
         if (drop && drop.position) {
           logStageOnce('LOOT_FLESH', 'Đang nhặt vật phẩm rơi trên mặt đất...');
@@ -2665,6 +2733,11 @@ function createSurvivalController(bot, deps) {
       antiArrowStrafeDir = meatDir === null ? rangedZigZagDir : meatDir;
     }
 
+    // Nếu đối thủ đã lọt vào tầm cận chiến trực diện (<= 4.5 block có tầm nhìn) -> HỦY TỨC THÌ mọi pha đào/bắc cầu để dồn 100% PvP!
+    if (los && aim.surfaceDist3D <= 4.5 && pathExecutor && pathExecutor.isBusy()) {
+      pathExecutor.abortCurrentAction();
+    }
+
     // 7. Điều khiển chân chuẩn PvP (FULL SPRINT-STRAFE khi lao vào xạ thủ, W-tap spacing & Sweeping Cleave với bầy quái!)
     if (!los || aim.surfaceDist3D > 3.05) {
       clearShieldIfAttackReady(now);
@@ -2686,7 +2759,7 @@ function createSurvivalController(bot, deps) {
             triggerShortJump(230);
           }
         } else {
-          // Bị cây/đá chắn trước mặt -> Micro-A* 3D luồn lách vòng qua cây cực nhanh!
+          // Bị cây/đá/vách cao chắn trước mặt -> Truy đuổi 3D (nhảy/leo/bắc cầu/đập khối) ngân sách nhẹ 6ms!
           steerTowardPointSmart(target.position, true, false);
         }
       } else {
@@ -2856,6 +2929,7 @@ function createSurvivalController(bot, deps) {
 
       try {
         bot.attack(target);
+        pvpSkills.onMeleeHitTarget(target, now);
         if (macePriorityStrike) {
           log('PVP', `Tung đòn đập Chùy MACE SMASH vào ${targetDisplayName} từ trên không!`);
         } else if (trickState.wantAxeBreak) {

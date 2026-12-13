@@ -50,10 +50,48 @@ const SOFT_DIG_KEYWORDS = [
   'moss',
 ];
 
+const NATURAL_DIG_KEYWORDS = [
+  'dirt',
+  'grass_block',
+  'coarse_dirt',
+  'rooted_dirt',
+  'podzol',
+  'mycelium',
+  'mud',
+  'sand',
+  'red_sand',
+  'gravel',
+  'clay',
+  'snow',
+  'ice',
+  'stone',
+  'cobblestone',
+  'deepslate',
+  'andesite',
+  'diorite',
+  'granite',
+  'tuff',
+  'calcite',
+  'dripstone',
+  'netherrack',
+  'soul_sand',
+  'soul_soil',
+  'basalt',
+  'blackstone',
+  'sandstone',
+  'end_stone',
+  'leaves',
+  'log',
+  'moss',
+  'terracotta',
+  'bamboo',
+];
+
 const UNSAFE_OR_PROTECTED_DIG_KEYWORDS = [
   'bedrock',
   'obsidian',
   'crying_obsidian',
+  'respawn_anchor',
   'barrier',
   'command_block',
   'spawner',
@@ -69,6 +107,9 @@ const UNSAFE_OR_PROTECTED_DIG_KEYWORDS = [
   'anvil',
   'bed',
   'door',
+  'trapdoor',
+  'gate',
+  'fence',
   'sign',
   'banner',
   'beacon',
@@ -79,6 +120,20 @@ const UNSAFE_OR_PROTECTED_DIG_KEYWORDS = [
   'dispenser',
   'dropper',
   'jukebox',
+  'glass',
+  'pane',
+  'planks',
+  'bricks',
+  'slab',
+  'stairs',
+  'wool',
+  'concrete',
+  'piston',
+  'observer',
+  'redstone',
+  'torch',
+  'lantern',
+  'rail',
 ];
 
 function normalizeAngle(angle) {
@@ -581,6 +636,92 @@ const NEIGHBORS_8 = [
   [1, 1],
 ];
 
+const CARDINAL_4 = [
+  [0, -1],
+  [0, 1],
+  [-1, 0],
+  [1, 0],
+];
+
+/**
+ * Kiểm tra một khối có phải địa hình TỰ NHIÊN an toàn để đập mở đường hay không:
+ * - Cấm tuyệt đối khối công trình/nhà người chơi (rương, giường, lò, cửa, kính, ván gỗ, gạch, bedrock, obsidian...)
+ * - Cấm đập khối tiếp giáp lava hoặc nước (tránh xả nham thạch / ngập nước)
+ */
+function isSafeNaturalDigBlock(bot, block, x, y, z) {
+  if (!block || !block.name) return false;
+  if (!isSolidBlock(block) || isHazardBlock(block) || isWaterBlock(block)) return false;
+  const n = block.name;
+  for (let i = 0; i < UNSAFE_OR_PROTECTED_DIG_KEYWORDS.length; i++) {
+    if (n.includes(UNSAFE_OR_PROTECTED_DIG_KEYWORDS[i])) return false;
+  }
+  let isNatural = false;
+  for (let i = 0; i < NATURAL_DIG_KEYWORDS.length; i++) {
+    if (n.includes(NATURAL_DIG_KEYWORDS[i])) {
+      isNatural = true;
+      break;
+    }
+  }
+  if (!isNatural) return false;
+  if (hasFluidOrHazardAdjacent(bot, x, y, z)) return false;
+  return true;
+}
+
+/**
+ * Ước lượng chi phí thời gian đập 1 khối tự nhiên (quy đổi sang đơn vị bước đi bộ của A*):
+ * - Đất/lá/cát/sỏi: rẻ (~2.4)
+ * - Đá/đá cuội/netherrack: ~3.2 khi có cúp; Infinity khi KHÔNG có cúp (không đấm đá bằng tay không!)
+ * - Deepslate: ~4.8 khi có cúp; Infinity khi không có cúp
+ */
+function estimateDigCost(block, hasPickaxe = false) {
+  if (!block || !block.name) return Infinity;
+  const n = block.name;
+  if (
+    n.includes('leaves') ||
+    n.includes('dirt') ||
+    n === 'grass_block' ||
+    n.includes('sand') ||
+    n === 'gravel' ||
+    n.includes('snow') ||
+    n === 'clay' ||
+    n.includes('mud') ||
+    n.includes('moss') ||
+    n === 'podzol' ||
+    n === 'mycelium' ||
+    n === 'soul_sand' ||
+    n === 'soul_soil'
+  ) {
+    return 2.4;
+  }
+  if (n.includes('log') || n.includes('bamboo')) {
+    return 3.4;
+  }
+  if (n.includes('deepslate')) {
+    return hasPickaxe ? 4.8 : Infinity;
+  }
+  if (
+    n.includes('stone') ||
+    n === 'andesite' ||
+    n === 'diorite' ||
+    n === 'granite' ||
+    n === 'tuff' ||
+    n === 'calcite' ||
+    n.includes('dripstone') ||
+    n === 'netherrack' ||
+    n === 'basalt' ||
+    n === 'blackstone' ||
+    n.includes('terracotta') ||
+    n.includes('ice')
+  ) {
+    return hasPickaxe ? 3.2 : Infinity;
+  }
+  return 3.8;
+}
+
+function isPlainWalkWaypoint(wp) {
+  return !wp || !wp.action || wp.action === 'walk';
+}
+
 /**
  * Kiểm tra đường thẳng nối giữa 2 điểm trên mặt phẳng có an toàn để cắt góc (String Pulling) không.
  */
@@ -625,6 +766,7 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
 
 /**
  * Làm mượt quỹ đạo dạng lưới thành đường thẳng/chéo tối ưu (String Pulling mở rộng tới 6 đốt).
+ * TUYỆT ĐỐI KHÔNG cắt bỏ các đốt hành động đặc biệt (pillar_up, bridge, dig_move, dig_step_up, parkour, mlg_drop)!
  */
 function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky) {
   if (!rawWaypoints || rawWaypoints.length <= 2) return rawWaypoints || [];
@@ -633,11 +775,19 @@ function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D
 
   while (anchor < rawWaypoints.length - 1) {
     let furthest = anchor + 1;
-    const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 6);
-    for (let test = maxLookAhead; test > anchor + 1; test--) {
-      if (hasSafeStraightWalk(bot, rawWaypoints[anchor], rawWaypoints[test], requireOpenSky, probeFn, skyFn)) {
-        furthest = test;
-        break;
+    if (isPlainWalkWaypoint(rawWaypoints[anchor])) {
+      const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 6);
+      // Không được nhảy qua bất kỳ đốt hành động đặc biệt nào nằm giữa anchor và test
+      let safeUpper = anchor + 1;
+      for (let k = anchor + 1; k <= maxLookAhead; k++) {
+        if (!isPlainWalkWaypoint(rawWaypoints[k])) break;
+        safeUpper = k;
+      }
+      for (let test = safeUpper; test > anchor + 1; test--) {
+        if (hasSafeStraightWalk(bot, rawWaypoints[anchor], rawWaypoints[test], requireOpenSky, probeFn, skyFn)) {
+          furthest = test;
+          break;
+        }
       }
     }
     smoothed.push(rawWaypoints[furthest]);
@@ -648,18 +798,29 @@ function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D
 }
 
 /**
- * Bộ tìm đường Fast Micro-A* 3D nâng cấp:
- * - Cache cục bộ cột địa hình & tia bầu trời trong suốt 1 lượt tìm đường (giảm ~75% lời gọi blockAt -> nhanh gấp 4-6 lần!)
- * - Dùng heuristic 3D Octile kèm tie-breaking nhẹ giúp đi thẳng mục tiêu cực chính xác, ít giãn nở nút thừa.
- * - Mở rộng tầm tìm đường mặc định lên 22 block / 200 nút mà vẫn siêu nhẹ CPU.
+ * Bộ tìm đường Action-Weighted 3D A* thế hệ mới:
+ * - Giữ nguyên tốc độ siêu nhẹ trên Render 0.1 vCPU nhờ cache cục bộ + giới hạn ngân sách thời gian maxMs.
+ * - Khi bật options.allowActions: tự động so sánh chi phí giữa đi vòng, nhảy parkour 1-2 block,
+ *   leo cột khối (pillar_up), bắc cầu (bridge), đập khối tự nhiên mở lối (dig_move / dig_step_up),
+ *   và nhảy rơi MLG xô nước (mlg_drop) để chọn CON ĐƯỜNG TỐT NHẤT & NHANH NHẤT trong không gian 3D!
  */
 function findPath3D(bot, startPos, goalPos, options = {}) {
   const maxNodes = options.maxNodes ?? 200;
   const maxRange = options.maxRange ?? 22;
+  const maxMs = options.maxMs ?? 12;
   const goalRadius = options.goalRadius ?? 1.25;
   const escapeMode = Boolean(options.escapeMode);
   const avoidCaves = options.avoidCaves !== false;
   const humanJitter = options.humanJitter === true;
+  const blockedCoordsFn = typeof options.isCoordBlocked === 'function' ? options.isCoordBlocked : null;
+
+  const allowActions = Boolean(options.allowActions);
+  const allowPillar = allowActions && options.allowPillar !== false && Boolean(options.hasBlocks);
+  const allowBridge = allowActions && options.allowBridge !== false && Boolean(options.hasBlocks);
+  const allowDig = allowActions && options.allowDig !== false;
+  const allowParkour = allowActions && options.allowParkour !== false;
+  const allowMlgDrop = allowActions && options.allowMlgDrop !== false && Boolean(options.hasMlgWater);
+  const hasPickaxe = Boolean(options.hasPickaxe);
 
   const sx = Math.floor(startPos.x);
   const sy = Math.floor(startPos.y + 0.15);
@@ -669,17 +830,17 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   const gy = goalPos ? Math.floor(goalPos.y + 0.15) : sy + 12;
   const gz = goalPos ? Math.floor(goalPos.z) : sz;
 
-  // Bộ đệm cục bộ cho mỗi lần tìm đường — tái sử dụng kết quả probe & sky giữa các nút kề nhau
   const probeCache = new Map();
   const skyCache = new Map();
 
-  // Mã hóa tọa độ tương đối thành số nguyên nhỏ để tránh tạo chuỗi rác GC trong vòng lặp A*
-  const STRIDE_Y = 64;
-  const STRIDE_Z = 64;
+  // Mở rộng STRIDE lên 96 (offset +48) để hỗ trợ maxRange tới 36 không bao giờ trùng khóa
+  const STRIDE_Y = 96;
+  const STRIDE_Z = 96;
+  const KEY_OFFSET = 48;
   function packRelKey(x, y, z) {
-    const rx = x - sx + 32;
-    const ry = y - sy + 32;
-    const rz = z - sz + 32;
+    const rx = x - sx + KEY_OFFSET;
+    const ry = y - sy + KEY_OFFSET;
+    const rz = z - sz + KEY_OFFSET;
     return (rx * STRIDE_Y + ry) * STRIDE_Z + rz;
   }
 
@@ -709,7 +870,6 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   const gScore = new Map();
   const closed = new Set();
 
-  // Heuristic 3D Octile chính xác kèm trọng số 1.05 giúp hội tụ hướng đích cực nhanh
   function heuristic(x, y, z) {
     if (escapeMode) {
       const climbRem = Math.max(0, sy + 10 - y) * 1.45;
@@ -719,7 +879,10 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     const adx = Math.abs(gx - x);
     const adz = Math.abs(gz - z);
     const octile = adx > adz ? adx + 0.4142 * adz : adz + 0.4142 * adx;
-    return (octile + Math.abs(gy - y) * 1.15) * 1.05;
+    const dy = gy - y;
+    // Leo lên tốn nhiều công hơn đi xuống khi có MLG/rơi bậc
+    const vertCost = dy > 0 ? dy * 1.55 : Math.abs(dy) * 0.75;
+    return (octile + vertCost) * 1.05;
   }
 
   const startKey = packRelKey(sx, sy, sz);
@@ -731,15 +894,18 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     f: heuristic(sx, sy, sz),
     parent: null,
     openSky: startUnderSky,
+    action: 'walk',
   };
   open.push(startNode);
   gScore.set(startKey, 0);
 
   let bestPartial = startNode;
-  let bestPartialScore = escapeMode ? sy * 10 : -Math.hypot(gx - sx, gz - sz);
+  let bestPartialScore = escapeMode ? sy * 10 : -Math.hypot(gx - sx, gz - sz) - Math.abs(gy - sy) * 0.85;
   let goalNode = null;
   let reachedSky = false;
   let nodesExpanded = 0;
+  const tStart = Date.now();
+  let timedOut = false;
 
   const stepOpts = {
     startUnderSky,
@@ -751,7 +917,41 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     skyCached,
   };
 
+  function tryPushCandidate(cur, nx, ny, nz, stepCost, openSky, action, extra = null) {
+    if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange || Math.abs(ny - sy) > 40) {
+      return;
+    }
+    const nKey = packRelKey(nx, ny, nz);
+    if (closed.has(nKey)) return;
+
+    const tentativeG = cur.g + stepCost;
+    const prevG = gScore.get(nKey);
+    if (prevG !== undefined && tentativeG >= prevG) return;
+
+    gScore.set(nKey, tentativeG);
+    const node = {
+      x: nx,
+      y: ny,
+      z: nz,
+      g: tentativeG,
+      f: tentativeG + heuristic(nx, ny, nz),
+      parent: cur,
+      openSky,
+      action,
+    };
+    if (extra) {
+      Object.assign(node, extra);
+    }
+    open.push(node);
+  }
+
   while (open.size > 0 && nodesExpanded < maxNodes) {
+    // Kiểm tra ngân sách CPU mỗi 16 nút để không bao giờ gây lag vòng lặp 50ms PvP!
+    if ((nodesExpanded & 15) === 15 && Date.now() - tStart >= maxMs) {
+      timedOut = true;
+      break;
+    }
+
     const cur = open.pop();
     const curKey = packRelKey(cur.x, cur.y, cur.z);
     if (closed.has(curKey)) continue;
@@ -772,75 +972,300 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     } else {
       const distGoal = Math.hypot(cur.x - gx, cur.z - gz);
       const dyGoal = Math.abs(cur.y - gy);
-      if (distGoal <= goalRadius && dyGoal <= 2) {
+      if (distGoal <= goalRadius && dyGoal <= 1.5) {
         goalNode = cur;
         break;
       }
-      const pScore = -distGoal - dyGoal * 0.85;
+      const pScore = -distGoal - dyGoal * 1.05;
       if (nodesExpanded > 1 && pScore > bestPartialScore) {
         bestPartialScore = pScore;
         bestPartial = cur;
       }
     }
 
+    // 1. Cạnh đi bộ / bước bậc 1 block / rơi an toàn 1-3 block (8 hướng)
     for (let i = 0; i < NEIGHBORS_8.length; i++) {
       const nx = cur.x + NEIGHBORS_8[i][0];
       const nz = cur.z + NEIGHBORS_8[i][1];
-
       if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange) continue;
 
       const step = canStepBetween(bot, cur.x, cur.y, cur.z, nx, nz, stepOpts);
       if (!step.ok) continue;
 
-      const nKey = packRelKey(nx, step.nextY, nz);
-      if (closed.has(nKey)) continue;
+      const act = step.kind === 'step_up' ? 'step_up' : 'walk';
+      tryPushCandidate(cur, nx, step.nextY, nz, step.cost, step.openSky, act);
+    }
 
-      const tentativeG = cur.g + step.cost;
-      const prevG = gScore.get(nKey);
-      if (prevG !== undefined && tentativeG >= prevG) continue;
+    if (!allowActions) continue;
 
-      gScore.set(nKey, tentativeG);
-      open.push({
-        x: nx,
-        y: step.nextY,
-        z: nz,
-        g: tentativeG,
-        f: tentativeG + heuristic(nx, step.nextY, nz),
-        parent: cur,
-        openSky: step.openSky,
-      });
+    // Kiểm tra nền dưới chân hiện tại (là nền đặc thực HOẶC khối ảo vừa đặt từ pillar_up/bridge)
+    const curFloorReal = getBlockSafe(bot, cur.x, cur.y - 1, cur.z);
+    const hasSolidFoot =
+      (curFloorReal && isSolidBlock(curFloorReal) && !isHazardBlock(curFloorReal)) ||
+      cur.action === 'pillar_up' ||
+      cur.action === 'bridge';
+
+    // 2. Leo cao bằng đặt khối dưới chân (Pillar-Up: cur.y -> cur.y + 1)
+    if (allowPillar && hasSolidFoot) {
+      const ny = cur.y + 1;
+      const blockedHere = blockedCoordsFn ? blockedCoordsFn(cur.x, cur.y, cur.z) : false;
+      if (!blockedHere) {
+        const headAbove = getBlockSafe(bot, cur.x, cur.y + 2, cur.z);
+        if (isPassableBlock(headAbove) && !isHazardBlock(headAbove)) {
+          const openSkyUp = escapeMode ? skyCached(bot, cur.x, ny, cur.z, 20) : cur.openSky;
+          tryPushCandidate(cur, cur.x, ny, cur.z, 2.85, openSkyUp, 'pillar_up', {
+            placePos: { x: cur.x, y: cur.y, z: cur.z },
+          });
+        }
+      }
+    }
+
+    // Các cạnh 4 hướng trục chính (parkour, bridge, dig_move, dig_step_up, mlg_drop)
+    for (let d = 0; d < CARDINAL_4.length; d++) {
+      const dx = CARDINAL_4[d][0];
+      const dz = CARDINAL_4[d][1];
+      const nx = cur.x + dx;
+      const nz = cur.z + dz;
+      if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange) continue;
+
+      const nextFeet = getBlockSafe(bot, nx, cur.y, nz);
+      const nextHead = getBlockSafe(bot, nx, cur.y + 1, nz);
+      const nextFloor = getBlockSafe(bot, nx, cur.y - 1, nz);
+
+      // 3. Bắc cầu (Bridge) qua khoảng trống / nước / vực ở (nx, cur.y - 1, nz)
+      if (
+        allowBridge &&
+        hasSolidFoot &&
+        isPassableBlock(nextFeet) &&
+        isPassableBlock(nextHead) &&
+        !isHazardBlock(nextFeet) &&
+        !isHazardBlock(nextHead) &&
+        !isHazardBlock(nextFloor) &&
+        !isSolidBlock(nextFloor) &&
+        (isPassableBlock(nextFloor) || isWaterBlock(nextFloor))
+      ) {
+        const blockedBridge = blockedCoordsFn ? blockedCoordsFn(nx, cur.y - 1, nz) : false;
+        if (!blockedBridge) {
+          tryPushCandidate(cur, nx, cur.y, nz, 2.75, cur.openSky, 'bridge', {
+            placePos: { x: nx, y: cur.y - 1, z: nz },
+          });
+        }
+      }
+
+      // 4. Nhảy Parkour qua khe 1 hoặc 2 block (hoặc rãnh nước) khi đầu cất cánh thoáng
+      if (allowParkour && hasSolidFoot && !isSolidBlock(nextFloor) && isPassableBlock(nextFeet) && isPassableBlock(nextHead)) {
+        const takeoffHead = getBlockSafe(bot, cur.x, cur.y + 2, cur.z);
+        if (isPassableBlock(takeoffHead)) {
+          for (let gap = 1; gap <= 2; gap++) {
+            let gapClear = true;
+            for (let k = 1; k <= gap; k++) {
+              const gxCell = cur.x + dx * k;
+              const gzCell = cur.z + dz * k;
+              const gf = getBlockSafe(bot, gxCell, cur.y, gzCell);
+              const gh = getBlockSafe(bot, gxCell, cur.y + 1, gzCell);
+              const ga = getBlockSafe(bot, gxCell, cur.y + 2, gzCell);
+              if (
+                !isPassableBlock(gf) ||
+                !isPassableBlock(gh) ||
+                !isPassableBlock(ga) ||
+                isHazardBlock(gf) ||
+                isHazardBlock(gh)
+              ) {
+                gapClear = false;
+                break;
+              }
+            }
+            if (!gapClear) break;
+
+            const lx = cur.x + dx * (gap + 1);
+            const lz = cur.z + dz * (gap + 1);
+            if (Math.abs(lx - sx) > maxRange || Math.abs(lz - sz) > maxRange) continue;
+
+            // Đáp ngang bằng (cur.y) hoặc lên 1 bậc nếu khe 1 block
+            const yOffsets = gap === 1 ? [0, 1, -1] : [0, -1];
+            for (let yo = 0; yo < yOffsets.length; yo++) {
+              const ly = cur.y + yOffsets[yo];
+              const lFloor = getBlockSafe(bot, lx, ly - 1, lz);
+              const lFeet = getBlockSafe(bot, lx, ly, lz);
+              const lHead = getBlockSafe(bot, lx, ly + 1, lz);
+              const lAbove = getBlockSafe(bot, lx, ly + 2, lz);
+              if (
+                isSolidBlock(lFloor) &&
+                !isHazardBlock(lFloor) &&
+                !isWaterBlock(lFloor) &&
+                isPassableBlock(lFeet) &&
+                isPassableBlock(lHead) &&
+                isPassableBlock(lAbove) &&
+                !isTallObstacle(lFeet)
+              ) {
+                const parkourCost = gap === 1 ? (yOffsets[yo] === 1 ? 2.35 : 1.95) : 2.55;
+                tryPushCandidate(cur, lx, ly, lz, parkourCost, cur.openSky, 'parkour', {
+                  jumpFrom: { x: cur.x + 0.5, y: cur.y, z: cur.z + 0.5 },
+                  gapWidth: gap,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 5. Đập khối tự nhiên mở đường ngang (dig_move) & đào bậc thang lên (dig_step_up)
+      if (allowDig) {
+        // 5a. Đào ngang tới (nx, cur.y, nz)
+        if (isSolidBlock(nextFloor) && !isHazardBlock(nextFloor) && !isWaterBlock(nextFloor)) {
+          const needDigFeet = !isPassableBlock(nextFeet);
+          const needDigHead = !isPassableBlock(nextHead);
+          if (needDigFeet || needDigHead) {
+            const digList = [];
+            let digCostSum = 0;
+            let digOk = true;
+            if (needDigFeet) {
+              if (!isSafeNaturalDigBlock(bot, nextFeet, nx, cur.y, nz)) {
+                digOk = false;
+              } else {
+                const c = estimateDigCost(nextFeet, hasPickaxe);
+                if (!Number.isFinite(c)) digOk = false;
+                else {
+                  digCostSum += c;
+                  digList.push({ x: nx, y: cur.y, z: nz });
+                }
+              }
+            }
+            if (digOk && needDigHead) {
+              if (!isSafeNaturalDigBlock(bot, nextHead, nx, cur.y + 1, nz)) {
+                digOk = false;
+              } else {
+                const c = estimateDigCost(nextHead, hasPickaxe);
+                if (!Number.isFinite(c)) digOk = false;
+                else {
+                  digCostSum += c;
+                  digList.push({ x: nx, y: cur.y + 1, z: nz });
+                }
+              }
+            }
+            if (digOk && digList.length > 0) {
+              tryPushCandidate(cur, nx, cur.y, nz, 1.8 + digCostSum, cur.openSky, 'dig_move', {
+                digBlocks: digList,
+              });
+            }
+          }
+        }
+
+        // 5b. Đào bậc thang đi lên tới (nx, cur.y + 1, nz)
+        if (isSolidBlock(nextFeet) && !isHazardBlock(nextFeet) && !isWaterBlock(nextFeet)) {
+          const curHead2 = getBlockSafe(bot, cur.x, cur.y + 2, cur.z);
+          const nextUpFeet = getBlockSafe(bot, nx, cur.y + 1, nz);
+          const nextUpHead = getBlockSafe(bot, nx, cur.y + 2, nz);
+          const need1 = !isPassableBlock(curHead2);
+          const need2 = !isPassableBlock(nextUpFeet);
+          const need3 = !isPassableBlock(nextUpHead);
+          if (need1 || need2 || need3) {
+            const checks = [
+              { need: need1, blk: curHead2, x: cur.x, y: cur.y + 2, z: cur.z },
+              { need: need2, blk: nextUpFeet, x: nx, y: cur.y + 1, z: nz },
+              { need: need3, blk: nextUpHead, x: nx, y: cur.y + 2, z: nz },
+            ];
+            const digList = [];
+            let digCostSum = 0;
+            let digOk = true;
+            for (let ci = 0; ci < checks.length; ci++) {
+              const ch = checks[ci];
+              if (!ch.need) continue;
+              if (!isSafeNaturalDigBlock(bot, ch.blk, ch.x, ch.y, ch.z)) {
+                digOk = false;
+                break;
+              }
+              const c = estimateDigCost(ch.blk, hasPickaxe);
+              if (!Number.isFinite(c)) {
+                digOk = false;
+                break;
+              }
+              digCostSum += c;
+              digList.push({ x: ch.x, y: ch.y, z: ch.z });
+            }
+            if (digOk && digList.length > 0) {
+              tryPushCandidate(cur, nx, cur.y + 1, nz, 2.2 + digCostSum, cur.openSky, 'dig_step_up', {
+                digBlocks: digList,
+              });
+            }
+          }
+        }
+      }
+
+      // 6. Nhảy rơi có chủ đích bằng MLG xô nước / vật phẩm 0% sát thương (rơi 4..24 block xuống vách sâu)
+      if (allowMlgDrop && isPassableBlock(nextFeet) && isPassableBlock(nextHead) && !isSolidBlock(nextFloor)) {
+        let landY = null;
+        let safeDrop = true;
+        for (let drop = 1; drop <= 24; drop++) {
+          const checkY = cur.y - drop;
+          const b = getBlockSafe(bot, nx, checkY, nz);
+          if (isHazardBlock(b)) {
+            safeDrop = false;
+            break;
+          }
+          if (isWaterBlock(b)) {
+            landY = checkY;
+            break;
+          }
+          if (isSolidBlock(b)) {
+            landY = checkY + 1;
+            break;
+          }
+        }
+        if (safeDrop && landY !== null) {
+          const dropHeight = cur.y - landY;
+          if (dropHeight >= 4 && dropHeight <= 24) {
+            const lFeet = getBlockSafe(bot, nx, landY, nz);
+            const lHead = getBlockSafe(bot, nx, landY + 1, nz);
+            if ((isPassableBlock(lFeet) || isWaterBlock(lFeet)) && isPassableBlock(lHead)) {
+              const mlgCost = 2.6 + dropHeight * 0.12;
+              tryPushCandidate(cur, nx, landY, nz, mlgCost, cur.openSky, 'mlg_drop', {
+                dropHeight,
+                ledgeFrom: { x: cur.x + 0.5, y: cur.y, z: cur.z + 0.5 },
+              });
+            }
+          }
+        }
+      }
     }
   }
 
   const endNode = goalNode || (bestPartial !== startNode ? bestPartial : null);
   if (!endNode) {
-    return { found: false, partial: false, reachedSky: false, waypoints: [], nodesExpanded };
+    return { found: false, partial: false, reachedSky: false, waypoints: [], nodesExpanded, timedOut };
   }
 
   const raw = [];
   let cursor = endNode;
   while (cursor && cursor.parent) {
-    raw.push({
+    const wp = {
       x: cursor.x + 0.5,
       y: cursor.y,
       z: cursor.z + 0.5,
       openSky: cursor.openSky,
-    });
+      action: cursor.action || 'walk',
+    };
+    if (cursor.placePos) wp.placePos = cursor.placePos;
+    if (cursor.digBlocks) wp.digBlocks = cursor.digBlocks;
+    if (cursor.jumpFrom) wp.jumpFrom = cursor.jumpFrom;
+    if (cursor.gapWidth) wp.gapWidth = cursor.gapWidth;
+    if (cursor.dropHeight) wp.dropHeight = cursor.dropHeight;
+    if (cursor.ledgeFrom) wp.ledgeFrom = cursor.ledgeFrom;
+    raw.push(wp);
     cursor = cursor.parent;
   }
   raw.reverse();
 
   const smoothed = smoothPath3D(bot, raw, startUnderSky && avoidCaves, probeCached, skyCached);
 
-  // Chỉ thêm độ lệch nhỏ ở chế độ đi dạo tự nhiên; các chế độ chính xác (chiến đấu/lệnh/shipper) đi chuẩn tâm!
+  // Chỉ thêm độ lệch nhỏ cho đốt đi bộ thường ở chế độ đi dạo tự nhiên
   const waypoints = humanJitter
     ? smoothed.map((pt, idx) => {
-        if (idx === smoothed.length - 1) return pt;
+        if (idx === smoothed.length - 1 || !isPlainWalkWaypoint(pt)) return pt;
         return {
+          ...pt,
           x: pt.x + (Math.random() - 0.5) * 0.2,
-          y: pt.y,
           z: pt.z + (Math.random() - 0.5) * 0.2,
-          openSky: pt.openSky,
         };
       })
     : smoothed;
@@ -851,6 +1276,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     reachedSky,
     waypoints,
     nodesExpanded,
+    timedOut,
   };
 }
 
@@ -1056,11 +1482,14 @@ module.exports = {
   isOpenToSky,
   isCaveMouthTrap,
   isSafeToDigTerrain,
+  isSafeNaturalDigBlock,
+  estimateDigCost,
   hasFluidOrHazardAdjacent,
   probeColumn3D,
   canStepBetween,
   isDirectionSafeStep,
   findPath3D,
+  smoothPath3D,
   pickSmartSurfaceWaypoint,
   findBestShoreDirection,
   rankSmartCarveDirections,
