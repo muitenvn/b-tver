@@ -18,6 +18,7 @@
 // =============================================================================
 
 const { Vec3 } = require('vec3');
+const { findPlaceableBlock } = require('./blockPlacer');
 
 const ZERO_DAMAGE_GROUND_BLOCKS = new Set([
   'water',
@@ -329,6 +330,10 @@ function createPvpSkillsController(bot, deps) {
   let lastCobwebAt = 0;
   let cobwebBusy = false;
   let cobwebBackoffUntil = 0;
+  let cobwebEscapeBusy = false;
+  let lastCobwebEscapeAt = 0;
+  let ninjaBridgeBusy = false;
+  let lastNinjaBridgeAt = 0;
   let lastCrystalAt = 0;
   let crystalBusy = false;
   let crystalFailStreak = 0;
@@ -1269,6 +1274,356 @@ function createPvpSkillsController(bot, deps) {
       return false;
     } finally {
       cobwebBusy = false;
+      if (typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Dò khối mạng nhện (cobweb) đang dính vào hitbox chân/đầu bot trong PvP.
+   */
+  function findTrappingCobweb(pos) {
+    if (!pos) return null;
+    const offsets = [
+      [0, 0],
+      [0.28, 0],
+      [-0.28, 0],
+      [0, 0.28],
+      [0, -0.28],
+    ];
+    const yLevels = [Math.floor(pos.y), Math.floor(pos.y + 1.0)];
+    for (let yi = 0; yi < yLevels.length; yi++) {
+      const by = yLevels[yi];
+      for (let oi = 0; oi < offsets.length; oi++) {
+        const bx = Math.floor(pos.x + offsets[oi][0]);
+        const bz = Math.floor(pos.z + offsets[oi][1]);
+        const blk = getBlockSafe(bot, bx, by, bz);
+        if (blk && blk.name === 'cobweb') {
+          return blk;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findSupportFaceForCell(bx, by, bz) {
+    const candidates = [
+      { x: bx, y: by - 1, z: bz, face: new Vec3(0, 1, 0) },
+      { x: bx + 1, y: by, z: bz, face: new Vec3(-1, 0, 0) },
+      { x: bx - 1, y: by, z: bz, face: new Vec3(1, 0, 0) },
+      { x: bx, y: by, z: bz + 1, face: new Vec3(0, 0, -1) },
+      { x: bx, y: by, z: bz - 1, face: new Vec3(0, 0, 1) },
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      const ref = getBlockSafe(bot, c.x, c.y, c.z);
+      if (ref && isSolidBlock(ref) && ref.name !== 'cobweb') {
+        return { refBlock: ref, face: c.face };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * KỸ NĂNG PvP CƠ BẢN 1: Thoát mạng nhện (Cobweb) bằng xô nước — tự múc lại xô ngay sau khi rửa trôi!
+   * - CHỈ áp dụng khi đang giao tranh PvP.
+   * - Ưu tiên 1: có xô nước (và không ở Nether) -> xả nước thẳng vào ô mạng nhện để cuốn bay tức thì + đặt lịch tự múc lại xô nước!
+   * - Dự phòng (không có xô nước hoặc ở Nether): đổi sang Kéo (shears) hoặc Kiếm chặt nhanh khối mạng nhện.
+   */
+  async function tryEscapeCobwebWithWaterAsync(now = Date.now()) {
+    if (cobwebEscapeBusy || clutchBusy || crystalShieldActive) return false;
+    if (now - lastCobwebEscapeAt < 650) return false;
+    const pos = bot.entity?.position;
+    if (!pos) return false;
+
+    const webBlk = findTrappingCobweb(pos);
+    if (!webBlk || !webBlk.position) return false;
+
+    const dim = String(bot.game?.dimension || '').toLowerCase();
+    const inNether = dim.includes('nether');
+    const waterBucket = !inNether ? findItemByName(bot, 'water_bucket') : null;
+
+    cobwebEscapeBusy = true;
+    lastCobwebEscapeAt = now;
+    try {
+      if (typeof setManualLookLock === 'function') setManualLookLock(true);
+
+      if (waterBucket) {
+        const wx = webBlk.position.x;
+        const wy = webBlk.position.y;
+        const wz = webBlk.position.z;
+        const support = findSupportFaceForCell(wx, wy, wz);
+
+        if (typeof bot.equip === 'function' && bot.heldItem?.name !== 'water_bucket') {
+          await bot.equip(waterBucket, 'hand');
+        }
+
+        const livePos = bot.entity?.position || pos;
+        const aimX = support ? support.refBlock.position.x + 0.5 + support.face.x * 0.5 : wx + 0.5;
+        const aimY = support ? support.refBlock.position.y + 0.5 + support.face.y * 0.5 : wy + 0.1;
+        const aimZ = support ? support.refBlock.position.z + 0.5 + support.face.z * 0.5 : wz + 0.5;
+        const dx = aimX - livePos.x;
+        const dy = aimY - (livePos.y + 1.62);
+        const dz = aimZ - livePos.z;
+        const horiz = Math.hypot(dx, dz);
+        const yaw = horiz < 0.08 && bot.entity ? bot.entity.yaw : Math.atan2(-dx, -dz);
+        const pitch = horiz < 0.08 ? -Math.PI / 2 : Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(dy, horiz)));
+
+        setLookTarget(yaw, pitch);
+        if (typeof bot.look === 'function') {
+          await bot.look(yaw, pitch, true).catch(() => {});
+        }
+        await waitOnePhysicsTick(60);
+
+        const placedViaFace = support
+          ? await placeFaceFastNoHang(support.refBlock, support.face, 140)
+          : false;
+        if ((!placedViaFace || bot.heldItem?.name === 'water_bucket') && typeof bot.activateItem === 'function') {
+          try {
+            bot.activateItem();
+          } catch {
+            // ignore
+          }
+        }
+
+        // Đặt lịch tự múc lại xô nước ngay sau khi nước rửa trôi mạng nhện!
+        pendingBucketScoop = {
+          x: wx,
+          y: wy,
+          z: wz,
+          bucketType: 'water_bucket',
+          placedAt: Date.now(),
+          attempts: 0,
+          lastAttemptAt: 0,
+        };
+        log('PVP', 'Dính mạng nhện trong PvP — xả xô nước rửa trôi ngay và tự múc lại xô!');
+        return true;
+      }
+
+      // Dự phòng không có xô nước (hoặc ở Nether): ưu tiên Kéo (shears) rồi tới Kiếm để phá mạng nhện nhanh
+      const items = typeof bot.inventory?.items === 'function' ? bot.inventory.items() : [];
+      const shears = items.find((it) => it && it.name === 'shears');
+      const sword = items.find((it) => it && it.name && it.name.endsWith('_sword'));
+      const cutter = shears || sword;
+      if (cutter && typeof bot.equip === 'function' && bot.heldItem?.name !== cutter.name) {
+        await bot.equip(cutter, 'hand').catch(() => {});
+      }
+      if (typeof bot.dig === 'function') {
+        await Promise.race([
+          bot.dig(webBlk, true).catch(() => {}),
+          new Promise((r) => setTimeout(r, 750)),
+        ]);
+        log('PVP', `Dính mạng nhện (không có xô nước) — dùng ${cutter ? cutter.name : 'tay'} phá mạng nhện thoát thân!`);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (typeof setManualLookLock === 'function') setManualLookLock(false);
+      cobwebEscapeBusy = false;
+      if (!pendingBucketScoop && typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Phát hiện cơ hội đặt block Ninja Bridge (chỉ áp dụng cho PvP với người chơi!):
+   * - Khi đang đuổi đối thủ qua khe hở / vực / hố sâu >= 2 block (hoặc rãnh nước/lava) cùng cao độ.
+   */
+  function detectPvpNinjaBridgeOpportunity(pos, target) {
+    if (!pos || !target?.position || !bot.entity?.onGround) return null;
+    const dx = target.position.x - pos.x;
+    const dz = target.position.z - pos.z;
+    const dy = target.position.y - pos.y;
+    const horizDist = Math.hypot(dx, dz);
+    if (horizDist < 3.4 || horizDist > 28) return null;
+    if (dy < -2.2 || dy > 4.5) return null;
+
+    const blockItem = findPlaceableBlock(bot, { allowGravity: false });
+    if (!blockItem) return null;
+
+    const dirX = Math.abs(dx) >= Math.abs(dz) ? Math.sign(dx) : 0;
+    const dirZ = Math.abs(dx) >= Math.abs(dz) ? 0 : Math.sign(dz);
+    if (dirX === 0 && dirZ === 0) return null;
+
+    const bx = Math.floor(pos.x);
+    const floorY = Math.floor(pos.y + 0.15) - 1;
+    const bz = Math.floor(pos.z);
+
+    const curFloor = getBlockSafe(bot, bx, floorY, bz);
+    if (!curFloor || !isSolidBlock(curFloor)) return null;
+
+    const nextX = bx + dirX;
+    const nextZ = bz + dirZ;
+    const nextFloor = getBlockSafe(bot, nextX, floorY, nextZ);
+    const nextFeet = getBlockSafe(bot, nextX, floorY + 1, nextZ);
+    const nextHead = getBlockSafe(bot, nextX, floorY + 2, nextZ);
+
+    // Phải là khoảng trống phía trước mặt sàn và thoáng đầu để bắc cầu
+    if (!isPassableBlock(nextFloor) || isSolidBlock(nextFloor)) return null;
+    if (!isPassableBlock(nextFeet) || !isPassableBlock(nextHead)) return null;
+
+    // Phải là hố/rãnh thực sự (sâu >= 2 block hoặc có nước/lava bên dưới), không phải bậc thang 1 block
+    const belowNext1 = getBlockSafe(bot, nextX, floorY - 1, nextZ);
+    const isRealGap =
+      !belowNext1 ||
+      isPassableBlock(belowNext1) ||
+      isWaterBlock(belowNext1) ||
+      belowNext1.name === 'lava' ||
+      belowNext1.name === 'flowing_lava';
+    if (!isRealGap) return null;
+
+    return {
+      dirX,
+      dirZ,
+      floorY,
+      startBx: bx,
+      startBz: bz,
+      blockItem,
+    };
+  }
+
+  /**
+   * KỸ NĂNG PvP CƠ BẢN 2: Đặt block Ninja Bridge (Speed-Bridge: ĐỨNG chạy tới mép → NGỒI đặt block → ĐỨNG dậy ngay lặp liên tục).
+   * - CHỈ áp dụng cho PvP với người chơi (không chạy khi đi đường thường / đào mỏ / đánh quái).
+   * - Tự động ngắt ngay nếu hết khoảng trống, đối thủ vào tầm cận chiến (<= 3.0 block), hoặc có End Crystal nguy hiểm!
+   */
+  async function tryPvpNinjaBridgeAsync(target, opp, now = Date.now()) {
+    if (ninjaBridgeBusy || clutchBusy || crystalBusy || anchorBusy || cobwebEscapeBusy || crystalShieldActive) {
+      return false;
+    }
+    if (!opp || !target?.position || now - lastNinjaBridgeAt < 450) return false;
+
+    ninjaBridgeBusy = true;
+    lastNinjaBridgeAt = now;
+    const { dirX, dirZ, floorY } = opp;
+    const faceVec = new Vec3(dirX, 0, dirZ);
+    // Góc quay lưng ngược hướng bắc cầu kiểu Ninja Bridge (đi lùi + liếc chéo xuống mép block)
+    const backYaw = normalizeAngle(Math.atan2(dirX, dirZ));
+    const ninjaPitch = -1.28;
+    let placedCount = 0;
+
+    try {
+      if (typeof setManualLookLock === 'function') setManualLookLock(true);
+
+      const maxSteps = 4;
+      for (let step = 0; step < maxSteps; step++) {
+        if (!isAlive() || isShuttingDown() || !bot.entity?.position || !target?.position) break;
+        const pos = bot.entity.position;
+        // Ngắt ngay nếu có nguy hiểm End Crystal, rơi xuống hoặc đối thủ đã áp sát tầm chém!
+        if (!bot.entity.onGround) break;
+        if (findDangerousCrystalThreat(pos)) break;
+        const distToTarget = Math.hypot(target.position.x - pos.x, target.position.z - pos.z);
+        if (distToTarget <= 3.05) break;
+
+        const blockItem = findPlaceableBlock(bot, { allowGravity: false });
+        if (!blockItem) break;
+        if (typeof bot.equip === 'function' && bot.heldItem?.name !== blockItem.name) {
+          await bot.equip(blockItem, 'hand');
+        }
+
+        const curBx = Math.floor(pos.x);
+        const curBz = Math.floor(pos.z);
+        const anchorBlk = getBlockSafe(bot, curBx, floorY, curBz);
+        if (!anchorBlk || !isSolidBlock(anchorBlk)) break;
+
+        const nextX = curBx + dirX;
+        const nextZ = curBz + dirZ;
+        const nextFloor = getBlockSafe(bot, nextX, floorY, nextZ);
+        const nextFeet = getBlockSafe(bot, nextX, floorY + 1, nextZ);
+        const nextHead = getBlockSafe(bot, nextX, floorY + 2, nextZ);
+        if (!isPassableBlock(nextFloor) || isSolidBlock(nextFloor) || !isPassableBlock(nextFeet) || !isPassableBlock(nextHead)) {
+          break;
+        }
+
+        // Xoay lưng về hướng bắc cầu & cúi nhìn mặt bên mép block
+        setLookTarget(backYaw, ninjaPitch);
+        if (typeof bot.look === 'function') {
+          await bot.look(backYaw, ninjaPitch, true).catch(() => {});
+        }
+
+        // PHA 1 — ĐỨNG (sneak = false): lùi nhanh tới sát mép block hiện tại
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('jump', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('sneak', false);
+        bot.setControlState('back', true);
+
+        const edgeTargetX = curBx + 0.5 + dirX * 0.42;
+        const edgeTargetZ = curBz + 0.5 + dirZ * 0.42;
+        const standStart = Date.now();
+        while (Date.now() - standStart < 240) {
+          if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
+          const p = bot.entity.position;
+          const proj = dirX !== 0 ? (edgeTargetX - p.x) * dirX : (edgeTargetZ - p.z) * dirZ;
+          if (proj <= 0.16) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+
+        // PHA 2 — NGỒI (sneak = true): khựng đúng mép block chống rơi + đồng bộ 1 physicsTick
+        bot.setControlState('sneak', true);
+        await new Promise((r) => setTimeout(r, 55));
+        bot.setControlState('back', false);
+        await waitOnePhysicsTick(60);
+
+        // Ngắm chính xác vào tâm mặt bên của khối tựa đang đứng
+        const livePos = bot.entity?.position || pos;
+        const faceX = curBx + 0.5 + dirX * 0.5;
+        const faceY = floorY + 0.5;
+        const faceZ = curBz + 0.5 + dirZ * 0.5;
+        const fdx = faceX - livePos.x;
+        const fdy = faceY - (livePos.y + 1.42);
+        const fdz = faceZ - livePos.z;
+        const fYaw = Math.atan2(-fdx, -fdz);
+        const fPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(fdy, Math.max(0.1, Math.hypot(fdx, fdz)))));
+        setLookTarget(fYaw, fPitch);
+        if (typeof bot.look === 'function') {
+          await bot.look(fYaw, fPitch, true).catch(() => {});
+        }
+
+        // Đặt block liền kề
+        const ok = await placeFaceFastNoHang(anchorBlk, faceVec, 160);
+        if (!ok) {
+          break;
+        }
+        placedCount++;
+
+        // PHA 3 — ĐỨNG DẬY NGAY LẬP TỨC (sneak = false) & bước tiếp sang block mới vừa đặt!
+        bot.setControlState('sneak', false);
+        bot.setControlState('back', true);
+        const stepStart = Date.now();
+        while (Date.now() - stepStart < 210) {
+          if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
+          const p = bot.entity.position;
+          if (Math.floor(p.x) === nextX && Math.floor(p.z) === nextZ) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        bot.setControlState('back', false);
+      }
+
+      if (placedCount > 0) {
+        log('PVP', `Ninja Bridge PvP (đứng → ngồi → đặt → đứng): vừa bắc nhanh ${placedCount} block áp sát đối thủ!`);
+      }
+      return placedCount > 0;
+    } catch {
+      return placedCount > 0;
+    } finally {
+      try {
+        bot.setControlState('sneak', false);
+        bot.setControlState('back', false);
+        bot.setControlState('forward', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+      } catch {
+        // ignore
+      }
+      if (typeof setManualLookLock === 'function') setManualLookLock(false);
+      ninjaBridgeBusy = false;
       if (typeof equipBestWeapon === 'function') {
         Promise.resolve(equipBestWeapon()).catch(() => {});
       }
@@ -2435,7 +2790,21 @@ function createPvpSkillsController(bot, deps) {
       }
     }
 
+    // 0b. KỸ NĂNG PvP: Đang thực hiện thoát mạng nhện hoặc Ninja Bridge -> giữ độc quyền di chuyển & tay cầm!
+    if (cobwebEscapeBusy || ninjaBridgeBusy) {
+      cancelBowCharge(false);
+      return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
+    }
+
     const pos = bot.entity.position;
+
+    // 0c. KỸ NĂNG PvP CƠ BẢN 1 (CHỈ PvP): Dính mạng nhện -> xả xô nước rửa trôi ngay (và tự múc lại xô)!
+    if (isPlayerTarget && !clutchBusy && !crystalShieldActive && now - lastCobwebEscapeAt >= 650 && findTrappingCobweb(pos)) {
+      cancelBowCharge(false);
+      void tryEscapeCobwebWithWaterAsync(now);
+      return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
+    }
+
     const fallDist = getCurrentFallDistance(pos);
     const maceItem = findItemByName(bot, 'mace');
 
@@ -2473,8 +2842,17 @@ function createPvpSkillsController(bot, deps) {
       }
     }
 
-    // 3. Khởi động các combo di chuyển / thiết lập Mace / Hit-Crystal / Respawn Anchor / Cung tên:
-    const anyHandTrickBusy = clutchBusy || crystalBusy || anchorBusy || cobwebBusy || windBounceBusy || riptideBusy || crystalShieldActive;
+    // 3. Khởi động các combo di chuyển / thiết lập Mace / Hit-Crystal / Respawn Anchor / Ninja Bridge / Cung tên:
+    const anyHandTrickBusy =
+      clutchBusy ||
+      crystalBusy ||
+      anchorBusy ||
+      cobwebBusy ||
+      cobwebEscapeBusy ||
+      ninjaBridgeBusy ||
+      windBounceBusy ||
+      riptideBusy ||
+      crystalShieldActive;
     const health = typeof bot.health === 'number' ? bot.health : 20;
     const openSkyHere = isOpenToSky(bot, pos.x, Math.floor(pos.y + 0.15), pos.z, 18);
 
@@ -2547,6 +2925,20 @@ function createPvpSkillsController(bot, deps) {
       ) {
         cancelBowCharge(false);
         void tryAnchorPvpAsync(target, now);
+      } else if (
+        // 3e2. Ninja Bridge PvP (CHỈ PvP với người chơi): đứng → ngồi → đặt → đứng liên tục vượt khe hở áp sát đối thủ!
+        isPlayerTarget &&
+        dist >= 3.4 &&
+        dist <= 18 &&
+        now - lastNinjaBridgeAt >= 450 &&
+        detectPvpNinjaBridgeOpportunity(pos, target)
+      ) {
+        cancelBowCharge(false);
+        const ninjaOpp = detectPvpNinjaBridgeOpportunity(pos, target);
+        if (ninjaOpp) {
+          void tryPvpNinjaBridgeAsync(target, ninjaOpp, now);
+          return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
+        }
       } else if (dist >= 6.2 && dist <= 26.0 && los && tickRangedBowCombat(target, dist, los, now)) {
         // 3f. Bắn Cung / Nỏ tầm trung-xa đón hướng & bù trọng lực (ưu tiên dùng khi chưa vào tầm chém!)
       } else if (isPlayerTarget) {
@@ -2652,6 +3044,8 @@ function createPvpSkillsController(bot, deps) {
     riptideBusy = false;
     cobwebBusy = false;
     cobwebBackoffUntil = 0;
+    cobwebEscapeBusy = false;
+    ninjaBridgeBusy = false;
     crystalBusy = false;
     crystalFailStreak = 0;
     crystalBackoffUntil = 0;
@@ -2677,6 +3071,8 @@ function createPvpSkillsController(bot, deps) {
       crystalBusy ||
       anchorBusy ||
       cobwebBusy ||
+      cobwebEscapeBusy ||
+      ninjaBridgeBusy ||
       windBounceBusy ||
       riptideBusy ||
       crystalShieldActive ||
@@ -2692,6 +3088,9 @@ function createPvpSkillsController(bot, deps) {
     tickRangedBowCombat,
     cancelBowCharge,
     evaluateAndRunPvpTricks,
+    tryEscapeCobwebWithWaterAsync,
+    detectPvpNinjaBridgeOpportunity,
+    tryPvpNinjaBridgeAsync,
     ensureTotemOffhandUrgent,
     onMeleeHitTarget,
     onAxeHitTarget,
