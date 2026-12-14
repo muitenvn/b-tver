@@ -766,6 +766,7 @@ function createSurvivalController(bot, deps) {
     isWaterBlock,
     isPassableBlock,
     triggerShortJump,
+    setManualLookLock,
     setLookTarget,
     allowedChatOwners = [],
     onPvpHuntEnded,
@@ -836,6 +837,7 @@ function createSurvivalController(bot, deps) {
     isDirectionSafeStep,
     normalizeAngle,
     triggerShortJump,
+    setManualLookLock,
     setLookTarget,
     equipBestWeapon: () => equipBestWeaponFast(),
   });

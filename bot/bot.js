@@ -789,7 +789,7 @@ function attachSmartBehaviors(bot) {
 
   function setLookTargetSafe(yaw, pitch) {
     targetYaw = normalizeAngle(yaw);
-    targetPitch = Math.max(-1.1, Math.min(1.1, pitch));
+    targetPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, pitch));
     glanceUntil = 0;
   }
 
@@ -1272,6 +1272,7 @@ function attachSmartBehaviors(bot) {
     isSolidBlock,
     isPassableBlock,
     triggerShortJump,
+    setManualLookLock: setManualLookLockSafe,
     setLookTarget: setLookTargetSafe,
     setHomePos: (newHome) => {
       homePos = newHome;

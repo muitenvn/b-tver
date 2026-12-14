@@ -298,6 +298,7 @@ function createPvpSkillsController(bot, deps) {
     isDirectionSafeStep,
     normalizeAngle,
     triggerShortJump,
+    setManualLookLock,
     setLookTarget,
     equipBestWeapon,
   } = deps;
@@ -434,51 +435,252 @@ function createPvpSkillsController(bot, deps) {
     return Math.max(0, fallPeakY - pos.y);
   }
 
+  function waitOnePhysicsTick(fallbackMs = 60) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (bot && typeof bot.removeListener === 'function') {
+          bot.removeListener('physicsTick', onTick);
+        }
+        resolve();
+      };
+      const onTick = () => {
+        setTimeout(done, 8);
+      };
+      const timer = setTimeout(done, fallbackMs);
+      if (bot && typeof bot.once === 'function') {
+        bot.once('physicsTick', onTick);
+      }
+    });
+  }
+
+  function isWaterSourceBlock(blk) {
+    if (!blk || blk.name !== 'water') return false;
+    if (typeof blk.getProperties === 'function') {
+      const props = blk.getProperties();
+      if (props && props.level !== undefined) {
+        return Number(props.level) === 0;
+      }
+    }
+    return blk.metadata === 0 || blk.metadata === undefined;
+  }
+
+  function findPlacedBucketBlock(pos, scoop) {
+    if (!pos || !scoop) return null;
+    const wantSnow = scoop.bucketType === 'powder_snow_bucket';
+    const isMatch = (blk) => {
+      if (!blk || !blk.name) return false;
+      return wantSnow ? blk.name === 'powder_snow' : isWaterSourceBlock(blk);
+    };
+
+    // Ưu tiên 1: kiểm tra chính xác tọa độ đã ghi nhận khi đặt
+    const exact = getBlockSafe(bot, scoop.x, scoop.y, scoop.z);
+    if (isMatch(exact)) return exact;
+
+    // Ưu tiên 2: quét vùng 3x3x3 quanh vị trí bot và quanh điểm đáp (phòng trường hợp trôi ngang khi rơi!)
+    const centers = [
+      { cx: Math.floor(pos.x), cy: Math.floor(pos.y), cz: Math.floor(pos.z) },
+      { cx: Math.floor(scoop.x), cy: Math.floor(scoop.y), cz: Math.floor(scoop.z) },
+    ];
+    let best = null;
+    let bestDist = Infinity;
+    const seen = new Set();
+
+    for (let c = 0; c < centers.length; c++) {
+      const { cx, cy, cz } = centers[c];
+      for (let dy = -1; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          for (let dz = -2; dz <= 2; dz++) {
+            const bx = cx + dx;
+            const by = cy + dy;
+            const bz = cz + dz;
+            const key = `${bx},${by},${bz}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const blk = getBlockSafe(bot, bx, by, bz);
+            if (!isMatch(blk)) continue;
+            const d = Math.hypot(bx + 0.5 - pos.x, by + 0.4 - pos.y, bz + 0.5 - pos.z);
+            if (d <= 4.4 && d < bestDist) {
+              bestDist = d;
+              best = blk;
+            }
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  function pickFaceTowardBot(pos, blk) {
+    if (!pos || !blk?.position) return new Vec3(0, 1, 0);
+    const eyeY = pos.y + 1.62;
+    const dx = pos.x - (blk.position.x + 0.5);
+    const dy = eyeY - (blk.position.y + 0.5);
+    const dz = pos.z - (blk.position.z + 0.5);
+    if (dy >= 0.35) return new Vec3(0, 1, 0);
+    if (Math.abs(dx) >= Math.abs(dz)) {
+      return new Vec3(dx >= 0 ? 1 : -1, 0, 0);
+    }
+    return new Vec3(0, 0, dz >= 0 ? 1 : -1);
+  }
+
+  function countItemsByName(name) {
+    if (!bot?.inventory || typeof bot.inventory.items !== 'function') return 0;
+    const items = bot.inventory.items();
+    let total = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i] && items[i].name === name) {
+        total += items[i].count || 1;
+      }
+    }
+    return total;
+  }
+
+  function clearMovementForScoop() {
+    try {
+      bot.setControlState('forward', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('sprint', false);
+      bot.setControlState('jump', false);
+      bot.setControlState('sneak', false);
+    } catch {
+      // ignore
+    }
+  }
+
   /**
    * Tự động múc lại nước / tuyết bột sau khi MLG đáp đất an toàn để giữ nguyên xô cho lần sau!
+   * - Quét đúng khối nguồn nước (level 0) hoặc khối powder_snow thực tế xung quanh bot.
+   * - Giữ yên di chuyển, đồng bộ góc nhìn qua 1 physicsTick để server nhận đúng tia ngắm.
+   * - Với xô nước: gửi activateItem() (use_item raycast chất lỏng nguồn).
+   * - Với xô tuyết bột: gửi block_place trực tiếp lên khối powder_snow (vì tuyết bột là khối, không phải chất lỏng!) kèm activateItem().
+   * - Tự kiểm chứng đã múc thành công và thử lại tối đa 5 lần nếu gói tin lag!
    */
   async function tryScoopPlacedLiquidAsync(now) {
     if (!pendingBucketScoop || clutchBusy) return;
-    if (now - pendingBucketScoop.placedAt < 260) return;
     const scoop = pendingBucketScoop;
-    if (now - scoop.placedAt > 2600) {
+    if (now - scoop.placedAt < 180) return;
+    if (now - (scoop.lastAttemptAt || 0) < 190) return;
+
+    // Hết thời gian chờ hoặc quá số lần thử -> bỏ để tránh kẹt
+    if (now - scoop.placedAt > 3000 || (scoop.attempts || 0) >= 5) {
       pendingBucketScoop = null;
+      if (typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
       return;
     }
+
     const emptyBucket = findItemByName(bot, 'bucket');
     if (!emptyBucket) {
+      // Xô rỗng không còn (có thể đã múc thành công từ nhịp trước hoặc chưa xả ra) -> kết thúc sạch!
       pendingBucketScoop = null;
+      if (typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
       return;
     }
+
     const pos = bot.entity?.position;
     if (!pos) return;
-    const dist = Math.hypot(scoop.x + 0.5 - pos.x, scoop.y - pos.y, scoop.z + 0.5 - pos.z);
-    if (dist > 4.6) {
-      pendingBucketScoop = null;
+
+    const targetBlk = findPlacedBucketBlock(pos, scoop);
+    if (!targetBlk) {
+      // Nếu vừa đặt < 500ms mà chunk chưa cập nhật khối mới -> đợi nhịp tiếp theo
+      if (now - scoop.placedAt < 550) return;
+      const distSaved = Math.hypot(scoop.x + 0.5 - pos.x, scoop.y - pos.y, scoop.z + 0.5 - pos.z);
+      if (distSaved > 4.6) {
+        pendingBucketScoop = null;
+        if (typeof equipBestWeapon === 'function') {
+          Promise.resolve(equipBestWeapon()).catch(() => {});
+        }
+      }
       return;
     }
 
     clutchBusy = true;
-    pendingBucketScoop = null;
+    scoop.attempts = (scoop.attempts || 0) + 1;
+    scoop.lastAttemptAt = now;
+    const wantSnow = scoop.bucketType === 'powder_snow_bucket';
+    const prevFullCount = countItemsByName(scoop.bucketType);
+    const prevEmptyCount = countItemsByName('bucket');
+
     try {
-      await bot.equip(emptyBucket, 'hand');
-      const dx = scoop.x + 0.5 - pos.x;
-      const dy = scoop.y + 0.25 - (pos.y + 1.62);
-      const dz = scoop.z + 0.5 - pos.z;
-      const yaw = Math.atan2(-dx, -dz);
-      const pitch = Math.atan2(dy, Math.max(0.15, Math.hypot(dx, dz)));
+      if (typeof setManualLookLock === 'function') setManualLookLock(true);
+      clearMovementForScoop();
+      if (typeof bot.equip === 'function' && bot.heldItem?.name !== 'bucket') {
+        await bot.equip(emptyBucket, 'hand');
+      }
+
+      const livePos = bot.entity?.position || pos;
+      const tx = targetBlk.position.x + 0.5;
+      const ty = targetBlk.position.y + (wantSnow ? 0.5 : 0.32);
+      const tz = targetBlk.position.z + 0.5;
+      const dx = tx - livePos.x;
+      const dy = ty - (livePos.y + 1.62);
+      const dz = tz - livePos.z;
+      const horiz = Math.hypot(dx, dz);
+      const yaw = horiz < 0.08 && bot.entity ? bot.entity.yaw : Math.atan2(-dx, -dz);
+      const pitch = horiz < 0.08 ? -Math.PI / 2 : Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(dy, horiz)));
+
+      setLookTarget(yaw, pitch);
       if (typeof bot.look === 'function') {
         await bot.look(yaw, pitch, true).catch(() => {});
       }
-      if (typeof bot.activateItem === 'function') {
-        bot.activateItem();
+      // Chờ đúng 1 physicsTick để server nhận gói góc nhìn hướng thẳng vào nước / tuyết bột trước khi bấm múc!
+      await waitOnePhysicsTick(65);
+      clearMovementForScoop();
+
+      if (wantSnow) {
+        // Tuyết bột là BLOCK (không phải chất lỏng): bắt buộc gửi block_place trực tiếp vào mặt khối powder_snow!
+        const face = pickFaceTowardBot(bot.entity?.position || livePos, targetBlk);
+        await placeFaceFastNoHang(targetBlk, face, 140);
+        if (typeof bot.activateItem === 'function') {
+          try {
+            bot.activateItem();
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        // Nước nguồn: ưu tiên activateItem (use_item raycast chất lỏng nguồn)
+        if (typeof bot.activateItem === 'function') {
+          bot.activateItem();
+        }
       }
-      log('MLG', `Đã múc lại ${scoop.bucketType === 'water_bucket' ? 'nước' : 'tuyết bột'} vào xô sau khi đáp đất an toàn.`);
+
+      // Chờ ngắn ~110ms để server phản hồi cập nhật túi đồ & khối
+      await new Promise((r) => setTimeout(r, 110));
+
+      const afterFullCount = countItemsByName(scoop.bucketType);
+      const afterEmptyCount = countItemsByName('bucket');
+      const blkAfter = getBlockSafe(bot, targetBlk.position.x, targetBlk.position.y, targetBlk.position.z);
+      const blockGone = wantSnow ? blkAfter?.name !== 'powder_snow' : !isWaterSourceBlock(blkAfter);
+      const bucketRefilled = afterFullCount > prevFullCount || afterEmptyCount < prevEmptyCount;
+
+      if (blockGone || bucketRefilled) {
+        pendingBucketScoop = null;
+        log(
+          'MLG',
+          `Đã múc lại ${wantSnow ? 'tuyết bột' : 'nước'} vào xô thành công (lần thử ${scoop.attempts}).`
+        );
+      } else if (scoop.attempts >= 5) {
+        pendingBucketScoop = null;
+      }
     } catch {
-      // ignore
+      // Cho phép thử lại ở nhịp tiếp theo nếu chưa hết lượt
+      if ((scoop.attempts || 0) >= 5) {
+        pendingBucketScoop = null;
+      }
     } finally {
+      if (typeof setManualLookLock === 'function') setManualLookLock(false);
       clutchBusy = false;
-      if (typeof equipBestWeapon === 'function') {
+      if (!pendingBucketScoop && typeof equipBestWeapon === 'function') {
         Promise.resolve(equipBestWeapon()).catch(() => {});
       }
     }
@@ -514,7 +716,7 @@ function createPvpSkillsController(bot, deps) {
         log('MLG', `Đáp đất bằng ${item.name} (cách đất ${groundInfo.heightAboveGround.toFixed(1)} block) — triệt tiêu sát thương rơi!`);
       } else if (spec.kind === 'bucket') {
         // Gửi ĐỒNG THỜI block_place vào mặt trên của khối đất bên dưới VÀ use_item (activateItem)
-        // vì Mineflayer trên MC 1.19–1.21 cần gói block_place lên mặt trên khối đất để xả nước chuẩn xác!
+        // vì Mineflayer trên MC 1.19–1.21 cần gói block_place lên mặt trên khối đất để xả nước/tuyết bột chuẩn xác!
         const placePromise = groundInfo.block
           ? placeFaceFastNoHang(groundInfo.block, new Vec3(0, 1, 0), 110)
           : Promise.resolve(false);
@@ -535,6 +737,8 @@ function createPvpSkillsController(bot, deps) {
           z: landZ,
           bucketType: item.name,
           placedAt: Date.now(),
+          attempts: 0,
+          lastAttemptAt: 0,
         };
         if (mlgBurstCount <= 1) {
           log('MLG', `MLG đáp đất 0% sát thương bằng ${item.name} (cách đất ${groundInfo.heightAboveGround.toFixed(1)} block)!`);
@@ -569,13 +773,15 @@ function createPvpSkillsController(bot, deps) {
    * - Pha 1 (Pre-Arm): ngay khi đang rơi và dự báo độ rơi >= 3.5 block (cách đất <= 13.5 block),
    *   lập tức rút sẵn xô nước / vật phẩm MLG ra tay chính và khóa đầu nhìn thẳng xuống (-PI/2).
    * - Pha 2 (Velocity-Adaptive Burst): tính cửa sổ kích hoạt theo tốc độ rơi thực tế (|vy| * 3.8 + 1.85),
-   *   bắn burst đặt nước mỗi 65ms cho đến khi chạm nước hoặc chạm đất an toàn!
+   *   bắn burst đặt nước/tuyết bột mỗi 65ms cho đến khi chạm đất an toàn, sau đó giữ chân & múc lại ngay!
    */
   function tickSafeLanding(now = Date.now()) {
     if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
     const pos = bot.entity.position;
     const feetBlk = getBlockSafe(bot, pos.x, pos.y, pos.z);
+    const headBlk = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
     const inWater = Boolean(bot.entity.isInWater || isWaterBlock(feetBlk));
+    const inPowderSnow = Boolean(feetBlk?.name === 'powder_snow' || headBlk?.name === 'powder_snow');
     const onGround = Boolean(bot.entity.onGround);
 
     if (scaffoldingSneakUntil > 0 && now >= scaffoldingSneakUntil) {
@@ -587,8 +793,13 @@ function createPvpSkillsController(bot, deps) {
       }
     }
 
-    // Nếu vừa hạ cánh an toàn -> reset đỉnh rơi, khôi phục giáp ngực (nếu vừa bay Elytra) & múc lại nước!
-    if (onGround || inWater) {
+    // Bảo vệ chống đuối nước: nếu sắp hết hơi thở thì hủy chờ múc xô để nổi lên thở ngay
+    if (pendingBucketScoop && typeof bot.oxygenLevel === 'number' && bot.oxygenLevel <= 6) {
+      pendingBucketScoop = null;
+    }
+
+    // Nếu vừa hạ cánh an toàn (trên đất, trong nước hoặc trong tuyết bột) -> reset đỉnh rơi & múc lại xô ngay!
+    if (onGround || inWater || inPowderSnow) {
       fallPeakY = null;
       mlgBurstCount = 0;
       if (maceSwapActive) {
@@ -600,9 +811,19 @@ function createPvpSkillsController(bot, deps) {
       if (elytraState && now - elytraState.startedAt > 500) {
         restoreChestplateAfterElytra('đã hạ cánh an toàn');
       }
-      if (pendingBucketScoop && now - pendingBucketScoop.placedAt >= 240) {
-        void tryScoopPlacedLiquidAsync(now);
-      } else if (mlgPreArmed && !pendingBucketScoop) {
+      if (pendingBucketScoop) {
+        if (now - pendingBucketScoop.placedAt > 3000) {
+          pendingBucketScoop = null;
+        } else {
+          // Giữ yên chân & giữ quyền ưu tiên trong 0.2–0.5s để bot KHÔNG chạy khỏi vũng nước/tuyết trước khi múc lại!
+          clearMovementForScoop();
+          if (now - pendingBucketScoop.placedAt >= 180) {
+            void tryScoopPlacedLiquidAsync(now);
+          }
+          return true;
+        }
+      }
+      if (mlgPreArmed && !pendingBucketScoop) {
         mlgPreArmed = false;
         if (typeof equipBestWeapon === 'function') {
           Promise.resolve(equipBestWeapon()).catch(() => {});
@@ -2449,8 +2670,10 @@ function createPvpSkillsController(bot, deps) {
   }
 
   function isHandUtilityBusy() {
+    const scoopActive = Boolean(pendingBucketScoop && Date.now() - pendingBucketScoop.placedAt <= 3000);
     return (
       clutchBusy ||
+      scoopActive ||
       crystalBusy ||
       anchorBusy ||
       cobwebBusy ||
