@@ -1651,10 +1651,13 @@ function createPvpSkillsController(bot, deps) {
       if (typeof bot.look === 'function') {
         await bot.look(yaw, pitch, true).catch(() => {});
       }
+      flushServerLookPacket(yaw, pitch);
       await waitOnePhysicsTick(60);
+      flushServerLookPacket(yaw, pitch);
       if (!isAlive() || isShuttingDown() || bot.heldItem?.name !== 'ender_pearl') return false;
       if (typeof bot.activateItem === 'function') {
         bot.activateItem();
+        bot.usingHeldItem = false;
       }
       if (logMsg) log('PVP', logMsg);
       await new Promise((r) => setTimeout(r, 150));
@@ -2251,7 +2254,9 @@ function createPvpSkillsController(bot, deps) {
         if (typeof bot.look === 'function') {
           await bot.look(fYaw, fPitch, true).catch(() => {});
         }
+        flushServerLookPacket(fYaw, fPitch);
         await waitOnePhysicsTick(60);
+        flushServerLookPacket(fYaw, fPitch);
 
         // Đảm bảo vẫn đang cầm đúng block trước khi gửi gói đặt (không bị bất kỳ luồng nào cướp tay)
         const freshBlock = findPlaceableBlock(bot, { allowGravity: false });
@@ -2639,6 +2644,7 @@ function createPvpSkillsController(bot, deps) {
       if (typeof bot.look === 'function') {
         bot.look(yaw, pitch, true).catch(() => {});
       }
+      flushServerLookPacket(yaw, pitch);
       steerAwayWhileFacingCrystal(pos, cPos, yaw);
       return true;
     }
@@ -2686,6 +2692,7 @@ function createPvpSkillsController(bot, deps) {
     if (typeof bot.look === 'function') {
       bot.look(yaw, pitch, true).catch(() => {});
     }
+    flushServerLookPacket(yaw, pitch);
 
     lastCrystalShieldAt = now;
     if (hasOffhandShield) {
@@ -3265,6 +3272,7 @@ function createPvpSkillsController(bot, deps) {
         if (typeof bot.look === 'function') {
           await bot.look(yaw, pitch, true).catch(() => {});
         }
+        flushServerLookPacket(yaw, pitch);
         bot.attack(existingCrystal);
         crystalFailStreak = 0;
         lastLaunchTarget = { id: target.id, at: Date.now() };
@@ -3317,7 +3325,9 @@ function createPvpSkillsController(bot, deps) {
         if (typeof bot.look === 'function') {
           await bot.look(yawA, pitchA, true).catch(() => {});
         }
+        flushServerLookPacket(yawA, pitchA);
         await waitOnePhysicsTick(55);
+        flushServerLookPacket(yawA, pitchA);
 
         await placeFaceFastNoHang(spot.supportBlk, sf, 160, { forceLook: 'ignore' });
         const obsWaitStart = Date.now();
@@ -3362,7 +3372,9 @@ function createPvpSkillsController(bot, deps) {
       if (typeof bot.look === 'function') {
         await bot.look(yaw, pitch, true).catch(() => {});
       }
+      flushServerLookPacket(yaw, pitch);
       await waitOnePhysicsTick(60);
+      flushServerLookPacket(yaw, pitch);
 
       if (!isAlive() || isShuttingDown() || bot.heldItem?.name !== 'end_crystal') return false;
       const topFace = new Vec3(0, 1, 0);
@@ -3388,6 +3400,7 @@ function createPvpSkillsController(bot, deps) {
             if (typeof bot.look === 'function') {
               await bot.look(cYaw, cPitch, true).catch(() => {});
             }
+            flushServerLookPacket(cYaw, cPitch);
             bot.attack(spawned);
             // Đập bồi nếu ping cao làm thực thể vẫn tồn tại sau 45ms
             await new Promise((r) => setTimeout(r, 45));
@@ -3479,11 +3492,13 @@ function createPvpSkillsController(bot, deps) {
     blastJumpLockUntil = now + 750;
     let detonated = false;
     try {
+      if (typeof setManualLookLock === 'function') setManualLookLock(true);
       ensureTotemOffhandUrgent(now);
 
       // Bước 1: Đặt Mỏ neo hồi sinh
       if (!spot.isExistingAnchor) {
         await bot.equip(anchorItem, 'hand');
+        await waitOnePhysicsTick(50);
         await placeFaceFastNoHang(spot.supportBlk, spot.supportFace, 140);
         await new Promise((r) => setTimeout(r, 65));
       }
@@ -3500,6 +3515,7 @@ function createPvpSkillsController(bot, deps) {
       const freshGlow = findItemByName(bot, 'glowstone');
       if (!freshGlow) return false;
       await bot.equip(freshGlow, 'hand');
+      await waitOnePhysicsTick(50);
       const faceToBot = computeFaceTowardBot(bot.entity.position, spot.x, spot.y, spot.z);
       await placeFaceFastNoHang(anchorBlk, faceToBot, 130);
 
@@ -3531,7 +3547,7 @@ function createPvpSkillsController(bot, deps) {
         }
       }
 
-      // Bước 4: ĐỔI TAY KHỎI GLOWSTONE (rút Kiếm / bất kỳ món nào khác Glowstone) -> bấm kích nổ Mỏ neo!
+      // Bước 4: ĐỔI TAY KHỎI GLOWSTONE (rút Kiếm / bất kỳ món nào khác Glowstone) + chờ 1 tick để server xác nhận slot mới -> bấm kích nổ Mỏ neo!
       if (typeof equipBestWeapon === 'function') {
         await Promise.resolve(equipBestWeapon({ force: true })).catch(() => {});
       }
@@ -3547,6 +3563,7 @@ function createPvpSkillsController(bot, deps) {
         // Không thể đổi khỏi glowstone -> bấm sẽ chỉ nạp thêm chứ không nổ
         return false;
       }
+      await waitOnePhysicsTick(55);
 
       const liveAnchor = getBlockSafe(bot, spot.x, spot.y, spot.z);
       if (!liveAnchor || liveAnchor.name !== 'respawn_anchor') {
@@ -3572,6 +3589,7 @@ function createPvpSkillsController(bot, deps) {
       anchorBackoffUntil = Date.now() + (anchorFailStreak >= 2 ? 10000 : 5000);
       return false;
     } finally {
+      if (typeof setManualLookLock === 'function') setManualLookLock(false);
       anchorBusy = false;
       if (typeof equipBestWeapon === 'function') {
         Promise.resolve(equipBestWeapon()).catch(() => {});

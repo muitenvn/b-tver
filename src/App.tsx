@@ -39,7 +39,7 @@ import { BotLogPanel } from './components/BotLogPanel';
 import { BotMap2D } from './components/BotMap2D';
 import { ToggleRow } from './components/ToggleRow';
 
-const POLL_ACTIVE_MS = 4500;
+const POLL_ACTIVE_MS = 2200;
 const POLL_IDLE_MS = 5000;
 const PLAY_MINUTE_PRESETS: Array<{ value: string; label: string }> = [
   { value: '60', label: '1h' },
@@ -47,7 +47,7 @@ const PLAY_MINUTE_PRESETS: Array<{ value: string; label: string }> = [
   { value: '1440', label: '24h' },
   { value: '21600', label: '360h' },
 ];
-const MC_VERSION_PRESETS = ['1.20.4', '1.20.1', '1.21.1', '1.19.4'];
+const MC_VERSION_PRESETS = ['1.20.4', '1.20.1', '1.21.1', '1.21.4', '1.19.4'];
 
 export default function App() {
   const [botConfig, setBotConfig] = useState<BotConfig>(() => loadBotConfig());

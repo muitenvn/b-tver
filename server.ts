@@ -399,9 +399,13 @@ async function createServer() {
 
     activeChild = child;
 
+    const MAX_STREAM_REMAINDER = 65536;
     let stdoutRemainder = '';
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutRemainder += chunk.toString('utf8');
+      if (stdoutRemainder.length > MAX_STREAM_REMAINDER && !stdoutRemainder.includes('\n')) {
+        stdoutRemainder = stdoutRemainder.slice(-4096);
+      }
       const lines = stdoutRemainder.split('\n');
       stdoutRemainder = lines.pop() ?? '';
       for (const line of lines) {
@@ -427,6 +431,9 @@ async function createServer() {
     let stderrRemainder = '';
     child.stderr.on('data', (chunk: Buffer) => {
       stderrRemainder += chunk.toString('utf8');
+      if (stderrRemainder.length > MAX_STREAM_REMAINDER && !stderrRemainder.includes('\n')) {
+        stderrRemainder = stderrRemainder.slice(-4096);
+      }
       const lines = stderrRemainder.split('\n');
       stderrRemainder = lines.pop() ?? '';
       for (const line of lines) {
@@ -512,11 +519,17 @@ async function createServer() {
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const rawCommand = typeof body.command === 'string' ? body.command : '';
-    // Loại bỏ mọi ký tự xuống dòng/điều khiển để chống chèn khung stdin
-    const cleanedCommand = rawCommand.replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
-    if (!cleanedCommand || cleanedCommand.length > 160) {
+    // Loại bỏ mọi ký tự xuống dòng/điều khiển để chống chèn khung stdin, tự thêm dấu ! nếu thiếu và cắt giới hạn 160 ký tự
+    let cleanedCommand = rawCommand.replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
+    if (cleanedCommand && !cleanedCommand.startsWith('!') && !cleanedCommand.startsWith('/')) {
+      cleanedCommand = `!${cleanedCommand}`;
+    }
+    if (cleanedCommand.length > 160) {
+      cleanedCommand = cleanedCommand.slice(0, 160).trimEnd();
+    }
+    if (!cleanedCommand) {
       res.status(400).json({
-        error: 'Lệnh không hợp lệ hoặc quá dài (tối đa 160 ký tự).',
+        error: 'Lệnh không hợp lệ hoặc đang để trống.',
       });
       return;
     }

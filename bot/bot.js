@@ -1049,12 +1049,18 @@ function attachSmartBehaviors(bot) {
     if (!alive || shuttingDown) return;
     commandEngine.onServerMessage(message);
 
-    // Fallback an toàn cho định dạng /msg tùy chỉnh (EssentialsX / CMI / Việt hóa) khi Mineflayer không kích sự kiện whisper
+    // Fallback an toàn cho định dạng /msg tùy chỉnh (EssentialsX / CMI / HuskChat / Velocity / Việt hóa) khi Mineflayer không kích sự kiện whisper
     const cleaned = String(message || '').replace(/§[0-9a-fk-or]/gi, '').trim();
     if (cleaned && !cleaned.startsWith('<') && cleaned.includes('!')) {
+      const botNameEscaped = String(bot.username || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const m =
         cleaned.match(/^\[(?:[^\]]*\s)?([A-Za-z0-9_]{3,16})\s*(?:->|→|»)\s*(?:me|you|tôi|bạn)\]\s*(![^\r\n]+)$/i) ||
-        cleaned.match(/^([A-Za-z0-9_]{3,16})\s*(?:->|→)\s*(?:me|you|tôi|bạn):\s*(![^\r\n]+)$/i);
+        cleaned.match(/^(?:\[[^\]]+\]\s*)?([A-Za-z0-9_]{3,16})\s*(?:->|→|»)\s*(?:me|you|tôi|bạn):?\s*(![^\r\n]+)$/i) ||
+        cleaned.match(/^([A-Za-z0-9_]{3,16})\s+(?:whispers to you|nhắn cho bạn|nhắn riêng cho bạn|thì thầm với bạn):\s*(![^\r\n]+)$/i) ||
+        cleaned.match(/^\[(?:Từ|From)\s+([A-Za-z0-9_]{3,16})\]\s*:?\s*(![^\r\n]+)$/i) ||
+        (botNameEscaped
+          ? cleaned.match(new RegExp(`^(?:\\[[^\\]]+\\]\\s*)?([A-Za-z0-9_]{3,16})\\s*(?:->|→|»)\\s*${botNameEscaped}\\s*[:\\]]?\\s*(![^\\r\\n]+)$`, 'i'))
+          : null);
       if (m) {
         const wSender = m[1];
         const wText = m[2].trim();
@@ -1117,6 +1123,10 @@ function attachSmartBehaviors(bot) {
     if (jumpReleaseTimeout) {
       clearTimeout(jumpReleaseTimeout);
       jumpReleaseTimeout = null;
+    }
+    if (gearEquipTimer) {
+      clearTimeout(gearEquipTimer);
+      gearEquipTimer = null;
     }
     if (strafeTimeout) {
       clearTimeout(strafeTimeout);
