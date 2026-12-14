@@ -977,11 +977,17 @@ function attachSmartBehaviors(bot) {
       gearEquipTimer = null;
       if (!alive || shuttingDown) return;
       if (survivalController && typeof survivalController.equipBestArmorAndGear === 'function') {
-        // KHÔNG bao giờ cướp mất cúp/xẻng/rìu khỏi tay chính lúc bot đang đào thoát hang, đào đường 3D hoặc đang thực hiện lệnh !dao!
-        const currentlyDigging = Boolean(
-          carvingBusy || pathExecutor.isDigging() || commandEngine.isDigging?.() || bot.targetDigBlock
+        // KHÔNG bao giờ cướp mất cúp/xẻng/rìu/crystal/block khỏi tay chính lúc bot đang đào, xây hoặc dùng kỹ năng PvP!
+        const handBusyNow = Boolean(
+          carvingBusy ||
+            pathExecutor.isDigging() ||
+            pathExecutor.isBusy() ||
+            blockPlacer.isBusy() ||
+            commandEngine.isDigging?.() ||
+            bot.targetDigBlock ||
+            survivalController.isHandUtilityBusy?.()
         );
-        survivalController.equipBestArmorAndGear({ includeWeapon: !currentlyDigging }).catch(() => {});
+        survivalController.equipBestArmorAndGear({ includeWeapon: !handBusyNow }).catch(() => {});
       }
     }, delayMs);
   }
@@ -1265,6 +1271,8 @@ function attachSmartBehaviors(bot) {
     carveEscapeStep3D,
     pathExecutor,
     blockPlacer,
+    isDiggingBusy: () =>
+      Boolean(carvingBusy || pathExecutor.isDigging() || commandEngine.isDigging?.() || bot.targetDigBlock),
     isSuppressingItemPickup: (now) => commandEngine.isSuppressingItemPickup(now),
     getBlockSafe,
     isHazardBlock,
@@ -1768,13 +1776,19 @@ function attachSmartBehaviors(bot) {
     recordVisitedZone(pos.x, pos.z);
     areaSensor.update(pos, now);
 
-    // Định kỳ kiểm tra & tự mặc giáp/vũ khí tốt nhất trong túi (KHÔNG đổi tay chính lúc đang đào!)
+    // Định kỳ kiểm tra & tự mặc giáp/vũ khí tốt nhất trong túi (KHÔNG đổi tay chính lúc đang đào/đặt block/dùng kỹ năng!)
     if (now - lastArmorAutoEquipAt >= 4500 && !survivalController.isBusy()) {
       lastArmorAutoEquipAt = now;
-      const currentlyDigging = Boolean(
-        carvingBusy || pathExecutor.isDigging() || commandEngine.isDigging?.() || bot.targetDigBlock
+      const handBusyNow = Boolean(
+        carvingBusy ||
+          pathExecutor.isDigging() ||
+          pathExecutor.isBusy() ||
+          blockPlacer.isBusy() ||
+          commandEngine.isDigging?.() ||
+          bot.targetDigBlock ||
+          survivalController.isHandUtilityBusy?.()
       );
-      survivalController.equipBestArmorAndGear({ includeWeapon: !currentlyDigging }).catch(() => {});
+      survivalController.equipBestArmorAndGear({ includeWeapon: !handBusyNow }).catch(() => {});
     }
 
     // 0. Thời gian làm quen tự nhiên sau khi vào server (đứng nhìn xung quanh 1.8 - 3.6 giây thay vì chạy ngay tick 0)

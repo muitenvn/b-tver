@@ -760,6 +760,7 @@ function createSurvivalController(bot, deps) {
     carveEscapeStep3D,
     pathExecutor,
     blockPlacer,
+    isDiggingBusy,
     isSuppressingItemPickup,
     getBlockSafe,
     isSolidBlock,
@@ -839,7 +840,7 @@ function createSurvivalController(bot, deps) {
     triggerShortJump,
     setManualLookLock,
     setLookTarget,
-    equipBestWeapon: () => equipBestWeaponFast(),
+    equipBestWeapon: (opts) => equipBestWeaponFast(opts),
   });
 
   function isAdminPlayer(name) {
@@ -967,9 +968,11 @@ function createSurvivalController(bot, deps) {
       const h = typeof bot.health === 'number' ? bot.health : lastKnownHealth;
       if (h < lastKnownHealth - 0.1) {
         lastDamagedAt = now;
-        // Đảo chiều né ngay khi trúng tên/đòn để cắt hướng ngắm của quái tầm xa
+        // Đảo chiều né ngay khi trúng tên/đòn để cắt hướng ngắm của quái tầm xa & đổi nhịp strafe PvP
         rangedZigZagDir = -rangedZigZagDir;
         rangedZigZagUntil = lastDamagedAt + randomInt(420, 740);
+        combatStrafeDir = -combatStrafeDir;
+        combatStrafeUntil = lastDamagedAt + randomInt(320, 560);
         // Nếu vừa mất máu mạnh hoặc Totem vỡ -> kiểm tra bọc Totem mới ngay!
         pvpSkills.ensureTotemOffhandUrgent(now);
 
@@ -1163,18 +1166,27 @@ function createSurvivalController(bot, deps) {
     return changed;
   }
 
-  /**
-   * Đổi sang vũ khí cận chiến mạnh nhất TỨC THÌ (0ms, không bị kẹt bởi equipBusy hay chờ mặc giáp):
-   * Chặn triệt để tình trạng bot đang cầm cục Obsidian / End Crystal / Cobweb / Táo / Block rác giữa trận PvP!
-   */
-  async function equipBestWeaponFast() {
-    if (
+  function isMainHandProtected() {
+    return Boolean(
       isEating ||
       bot.targetDigBlock ||
-      (pathExecutor && pathExecutor.isBusy()) ||
+      (typeof isDiggingBusy === 'function' && isDiggingBusy()) ||
+      (pathExecutor && (pathExecutor.isBusy() || (typeof pathExecutor.isDigging === 'function' && pathExecutor.isDigging()))) ||
       (blockPlacer && blockPlacer.isBusy()) ||
+      pvpSkills.isHandUtilityBusy()
+    );
+  }
+
+  /**
+   * Đổi sang vũ khí cận chiến mạnh nhất TỨC THÌ (0ms, không bị kẹt bởi equipBusy hay chờ mặc giáp):
+   * - TUYỆT ĐỐI KHÔNG cướp đồ trên tay chính khi đang đào block, đặt Obsidian/Crystal, Ninja Bridge, ném Pearl, múc xô hay dùng kỹ năng PvP!
+   */
+  async function equipBestWeaponFast(opts = {}) {
+    if (
+      isEating ||
       !bot.inventory ||
-      typeof bot.equip !== 'function'
+      typeof bot.equip !== 'function' ||
+      (!opts.force && isMainHandProtected())
     ) {
       return false;
     }
@@ -1192,6 +1204,7 @@ function createSurvivalController(bot, deps) {
         }
       }
       if (bestWeapon && bestWeapon.name !== bot.heldItem?.name) {
+        if (!opts.force && isMainHandProtected()) return false;
         lastFastWeaponEquipAt = Date.now();
         await bot.equip(bestWeapon, 'hand');
         return true;
@@ -1239,24 +1252,13 @@ function createSurvivalController(bot, deps) {
 
   async function equipBestGearIfAvailable(options = {}) {
     if (isEating || equipBusy || !bot.inventory || typeof bot.equip !== 'function') return;
-    // KHÔNG bao giờ cướp khối xây dựng/công cụ/khiên/cung trên tay chính khi bot đang đào, đặt khối leo hoặc dùng kỹ năng PvP!
-    const handBusy = Boolean(
-      (pathExecutor && pathExecutor.isBusy()) ||
-      (blockPlacer && blockPlacer.isBusy()) ||
-      pvpSkills.isHandUtilityBusy()
-    );
-    const includeWeapon = options.includeWeapon !== false && !bot.targetDigBlock && !handBusy;
+    // KHÔNG bao giờ cướp khối xây dựng/công cụ/khiên/cung/crystal trên tay chính khi bot đang đào, đặt khối leo hoặc dùng kỹ năng PvP!
+    const includeWeapon = options.includeWeapon !== false && !isMainHandProtected();
     equipBusy = true;
     try {
       await equipBestArmorIfAvailable();
 
-      const stillBusyAfterArmor = Boolean(
-        isEating ||
-        bot.targetDigBlock ||
-        (pathExecutor && pathExecutor.isBusy()) ||
-        (blockPlacer && blockPlacer.isBusy()) ||
-        pvpSkills.isHandUtilityBusy()
-      );
+      const stillBusyAfterArmor = isMainHandProtected();
       const items = bot.inventory.items();
       if (includeWeapon && !stillBusyAfterArmor && items && items.length > 0) {
         const heldScore = getWeaponScore(bot.heldItem);
@@ -1916,18 +1918,26 @@ function createSurvivalController(bot, deps) {
     return -1;
   }
 
-  function findEdibleFood() {
+  function isInActivePvp(now = Date.now()) {
+    return Boolean(
+      pvpHuntTargetName ||
+      (pvpRetaliationEnabled && pvpRetaliateTargetName && now < pvpRetaliateUntil)
+    );
+  }
+
+  function findEdibleFood(force = false) {
     try {
       const items = bot.inventory.items();
       if (!items || items.length === 0) return null;
       const foodLevel = typeof bot.food === 'number' ? bot.food : 20;
       const healthLevel = typeof bot.health === 'number' ? bot.health : 20;
 
-      // Ưu tiên 1: Nếu máu thấp (<= 14.5 khi đang PvP người chơi, hoặc <= 13.5 bình thường) và có Táo Vàng -> ăn NGAY kể cả khi đói đầy 20/20!
+      // Ưu tiên 1: Nếu chủ ra lệnh !an (force) hoặc máu thấp và có Táo Vàng -> ăn NGAY kể cả khi đói đầy 20/20!
       // Khi máu <= 11.5 ưu tiên Táo Vàng Enchanted trước để lấy Absorption IV + Regen II + Resistance I!
-      const inPvpFight = Boolean(pvpHuntTargetName || (pvpRetaliationEnabled && pvpRetaliateTargetName));
-      const gappleHpThreshold = inPvpFight ? 14.5 : 13.5;
-      if (healthLevel <= gappleHpThreshold) {
+      const inPvpFight = isInActivePvp(Date.now());
+      const isDefensiveStyle = pvpSkills.getPvpConfig().style === 'defensive';
+      const gappleHpThreshold = inPvpFight ? (isDefensiveStyle ? 15.5 : 14.5) : 13.5;
+      if (force || healthLevel <= gappleHpThreshold) {
         const gapple =
           healthLevel <= 11.5
             ? items.find((i) => i.name === 'enchanted_golden_apple') || items.find((i) => i.name === 'golden_apple')
@@ -1935,7 +1945,7 @@ function createSurvivalController(bot, deps) {
         if (gapple) return gapple;
       }
 
-      const needFood = foodLevel <= 17 || (healthLevel <= 15 && foodLevel < 20);
+      const needFood = force ? foodLevel < 20 : foodLevel <= 17 || (healthLevel <= 15 && foodLevel < 20);
       if (!needFood) return null;
 
       let bestGood = null;
@@ -1947,7 +1957,7 @@ function createSurvivalController(bot, deps) {
         const sc = getFoodItemScore(it);
         if (sc < 0) continue;
         // Không tiêu tốn Táo Vàng chỉ vì hơi đói nhẹ khi máu còn khỏe (> 13)
-        if (EMERGENCY_HEAL_FOODS.has(it.name) && healthLevel > 13 && foodLevel > 10) continue;
+        if (!force && EMERGENCY_HEAL_FOODS.has(it.name) && healthLevel > 13 && foodLevel > 10) continue;
         if (sc <= 10) {
           if (!lastResort) lastResort = it;
         } else if (sc > bestGoodScore) {
@@ -1957,7 +1967,7 @@ function createSurvivalController(bot, deps) {
       }
 
       if (bestGood) return bestGood;
-      if (lastResort && (foodLevel <= 15 || (healthLevel <= 14 && foodLevel < 19))) {
+      if (lastResort && (force || foodLevel <= 15 || (healthLevel <= 14 && foodLevel < 19))) {
         return lastResort;
       }
     } catch {
@@ -2071,10 +2081,10 @@ function createSurvivalController(bot, deps) {
     }
   }
 
-  async function tryAutoEat() {
-    const foodItem = findEdibleFood();
+  async function tryAutoEat(force = false) {
+    const foodItem = findEdibleFood(force);
     if (!foodItem || isEating) return false;
-    if (Date.now() < nextEatRetryAt) return false;
+    if (!force && Date.now() < nextEatRetryAt) return false;
 
     isEating = true;
     eatKiteStartedAt = 0;
@@ -2106,6 +2116,25 @@ function createSurvivalController(bot, deps) {
       equipBestWeaponFast().catch(() => {});
       equipBestGearIfAvailable().catch(() => {});
     }
+  }
+
+  function forceEatNow() {
+    if (isEating) {
+      return { ok: false, reason: 'Bot đang ăn sẵn rồi.' };
+    }
+    const item = findEdibleFood(true);
+    if (!item) {
+      const foodLevel = typeof bot.food === 'number' ? bot.food : 20;
+      return {
+        ok: false,
+        reason:
+          foodLevel >= 20
+            ? 'Không có Táo Vàng trong túi và thanh đói đã đầy (20/20).'
+            : 'Không tìm thấy thức ăn ăn được trong túi đồ.',
+      };
+    }
+    void tryAutoEat(true);
+    return { ok: true, itemName: item.name };
   }
 
   // ---------------------------------------------------------------------------
@@ -2604,6 +2633,21 @@ function createSurvivalController(bot, deps) {
       clearChasePath();
       const closestMelee = threats.meleeClose[0] || null;
       const closestRanged = threats.rangedActive[0] || null;
+      const urgentThreat = closestMelee || threats.allActiveThreats[0] || null;
+
+      // CHỈ ném Ender Pearl thoát nạn khi đang PvP người chơi thực sự và kỹ năng pearl đang BẬT!
+      if (
+        urgentThreat?.isPlayer &&
+        isInActivePvp(now) &&
+        pvpSkills.getPvpConfig().skills.pearl &&
+        urgentThreat?.entity?.position &&
+        urgentThreat.dist <= 6.5 &&
+        ((!loadout.hasTotem && health <= 8.5 && health > 4.5) || health <= 6.5)
+      ) {
+        void pvpSkills.tryPearlEscapeAsync(urgentThreat.entity.position, now, {
+          reason: `rút lui PvP khẩn cấp (${Math.round(health)}/20 HP)`,
+        });
+      }
 
       // Nếu có đồ ăn và đã đủ khoảng trống -> vừa đi vừa ăn hồi máu ngay!
       if ((!closestMelee || closestMelee.dist >= 3.8) && findEdibleFood() && now >= nextEatRetryAt) {
@@ -2938,7 +2982,7 @@ function createSurvivalController(bot, deps) {
     );
     const navActionBusy = Boolean((pathExecutor && pathExecutor.isBusy()) || (blockPlacer && blockPlacer.isBusy()));
     const handUtilityBusy = Boolean(
-      trickState.handUtilityBusy || pvpSkills.isHandUtilityBusy() || navActionBusy || isActiveBuildChain
+      trickState.handUtilityBusy || isMainHandProtected() || navActionBusy || isActiveBuildChain
     );
     if (
       !handUtilityBusy &&
@@ -3220,10 +3264,13 @@ function createSurvivalController(bot, deps) {
           if (now - ts > 10000) creeperCloseSince.delete(k);
         }
       }
+      pvpSkills.pruneCaches(now);
     }
 
-    // Ưu tiên 0 (MỌI LÚC): MLG đáp đất giảm/triệt tiêu sát thương rơi
-    if (pvpSkills.tickSafeLanding(now)) {
+    const inActivePvpNow = isInActivePvp(now);
+
+    // Ưu tiên 0 (MỌI LÚC): MLG đáp đất giảm/triệt tiêu sát thương rơi (Ngọc Ender chỉ dùng khi đang PvP!)
+    if (pvpSkills.tickSafeLanding(now, { inPvp: inActivePvpNow })) {
       return true;
     }
 
@@ -3235,6 +3282,28 @@ function createSurvivalController(bot, deps) {
     // Ưu tiên 0.6: Chống chết đuối khẩn cấp khi chìm sâu dưới nước
     if (tickWaterSurvival(now)) {
       return true;
+    }
+
+    // Ưu tiên 0.7: Thoát Lava / Vực sâu bằng Ender Pearl — CHỈ kích hoạt khi đang PvP & kỹ năng pearl BẬT!
+    if (inActivePvpNow && pvpSkills.getPvpConfig().skills.pearl && !pvpSkills.isHandUtilityBusy()) {
+      const feetBlkNow = getBlockSafe(bot, Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
+      const headBlkNow = getBlockSafe(bot, Math.floor(pos.x), Math.floor(pos.y + 1), Math.floor(pos.z));
+      const inLavaNow =
+        feetBlkNow?.name === 'lava' ||
+        feetBlkNow?.name === 'flowing_lava' ||
+        headBlkNow?.name === 'lava' ||
+        headBlkNow?.name === 'flowing_lava';
+      const dimNow = String(bot.game?.dimension || 'overworld').toLowerCase();
+      const fallingIntoVoid =
+        (dimNow.includes('end') ? pos.y < 2 : pos.y < -56) &&
+        typeof bot.entity.velocity?.y === 'number' &&
+        bot.entity.velocity.y < -0.2;
+      if (inLavaNow || fallingIntoVoid) {
+        void pvpSkills.tryPearlEscapeAsync(null, now, {
+          urgentLavaOrVoid: true,
+          reason: inLavaNow ? 'thoát hồ lava khi PvP' : 'thoát rơi vực khi PvP',
+        });
+      }
     }
 
     // Đang ăn -> LUÔN tiếp tục di chuyển né quái trong lúc nhai (không bao giờ đứng yên cho quái đấm!)
@@ -3251,7 +3320,8 @@ function createSurvivalController(bot, deps) {
       const pvpEnemy = getActivePvpEnemyEntry(pos);
       const nearbyFight = findClosestImmediateThreat(8.5, 14.5) || Boolean(pvpEnemy);
       const isGappleFood = EMERGENCY_HEAL_FOODS.has(edibleNow.name);
-      const urgentHpCut = pvpEnemy && isGappleFood ? 14.5 : 13;
+      const isDefensiveStyle = pvpSkills.getPvpConfig().style === 'defensive';
+      const urgentHpCut = pvpEnemy && isGappleFood ? (isDefensiveStyle ? 15.5 : 14.5) : 13;
       const urgentEat = hpNow <= urgentHpCut || foodNow <= 9 || !nearbyFight;
 
       if (urgentEat) {
@@ -3403,13 +3473,18 @@ function createSurvivalController(bot, deps) {
 
   return {
     tick,
-    tickSafeLanding: () => pvpSkills.tickSafeLanding(Date.now()),
+    tickSafeLanding: () => pvpSkills.tickSafeLanding(Date.now(), { inPvp: isInActivePvp(Date.now()) }),
     tickReactiveCrystalShield: () => pvpSkills.tickReactiveCrystalShield(Date.now()),
     tickWaterSurvival: () => tickWaterSurvival(Date.now()),
     resetOnSpawn,
     stop,
     setPvpMode,
     isPvpModeEnabled: () => pvpRetaliationEnabled,
+    isInActivePvp,
+    setPvpStyle: (styleName) => pvpSkills.setPvpStyle(styleName),
+    setPvpSkillFlag: (skillKey, enabled) => pvpSkills.setPvpSkillFlag(skillKey, enabled),
+    getPvpConfig: () => pvpSkills.getPvpConfig(),
+    forceEatNow,
     setPvpHuntTarget,
     clearPvpTargets,
     addAdminOwner,
@@ -3421,8 +3496,11 @@ function createSurvivalController(bot, deps) {
       pvpMode: pvpRetaliationEnabled,
       huntTarget: pvpHuntTargetName,
       retaliateTarget: pvpRetaliateTargetName,
+      pvpStyle: pvpSkills.getPvpConfig().style,
     }),
     equipBestArmorAndGear: (opts) => equipBestGearIfAvailable(opts),
+    equipBestWeaponFast,
+    isHandUtilityBusy: () => pvpSkills.isHandUtilityBusy(),
     isBusy: () =>
       isEating ||
       activeMobId !== null ||

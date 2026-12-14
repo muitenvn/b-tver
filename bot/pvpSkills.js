@@ -185,6 +185,7 @@ function selectBestClutchItem(bot, predictedFallDist, options = {}) {
   const dim = getDimensionKind(bot);
   const health = typeof bot.health === 'number' ? bot.health : 20;
   const hasAdjacentWall = Boolean(options.hasAdjacentWall);
+  const allowPearl = Boolean(options.allowPearl);
 
   const inventoryItems = typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
   const candidates = [];
@@ -196,6 +197,7 @@ function selectBestClutchItem(bot, predictedFallDist, options = {}) {
 
   for (let s = 0; s < MLG_CLUTCH_SPECS.length; s++) {
     const spec = MLG_CLUTCH_SPECS[s];
+    if (spec.name === 'ender_pearl' && !allowPearl) continue;
     if (spec.skipInNether && dim === 'nether') continue;
     if (spec.skipInEnd && dim === 'end') continue;
     if (spec.kind === 'place_wall' && !hasAdjacentWall) continue;
@@ -327,6 +329,7 @@ function createPvpSkillsController(bot, deps) {
   let lastRiptideAt = 0;
   let lastTridentThrowAt = 0;
   let lastPearlAt = 0;
+  let pearlBusy = false;
   let lastCobwebAt = 0;
   let cobwebBusy = false;
   let cobwebBackoffUntil = 0;
@@ -364,6 +367,123 @@ function createPvpSkillsController(bot, deps) {
   let bowEquipBusy = false;
   let lastBowShotAt = 0;
 
+  // Cấu hình kiểu đánh PvP & bật/tắt từng kỹ năng (dễ chỉnh từ mod TouchSMP / lệnh !kieupvp / !caidat)
+  let pvpStyle = 'full'; // 'full' | 'sword' | 'crystal' | 'bow' | 'defensive'
+  const skillConfig = {
+    crystal: true,
+    pearl: true,
+    ninja: true,
+    bow: true,
+    mace: true,
+    cobweb: true,
+  };
+
+  // Bộ đệm túi đồ 1 tick (<= 45ms) giúp giảm ~75% cấp phát mảng thừa trên CPU 0.1 vCPU
+  let invCacheAt = 0;
+  let invCacheList = [];
+  function getInvItemsCached(now = Date.now()) {
+    if (now - invCacheAt <= 45 && invCacheList) return invCacheList;
+    invCacheAt = now;
+    try {
+      invCacheList = typeof bot.inventory?.items === 'function' ? bot.inventory.items() : [];
+    } catch {
+      invCacheList = [];
+    }
+    return invCacheList;
+  }
+
+  function findItemInCachedList(items, name) {
+    if (!Array.isArray(items) || !name) return null;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i] && items[i].name === name) return items[i];
+    }
+    return null;
+  }
+
+  function setPvpStyle(styleName) {
+    const clean = String(styleName || '').toLowerCase().trim();
+    const map = {
+      full: 'full',
+      toandien: 'full',
+      all: 'full',
+      sword: 'sword',
+      kiem: 'sword',
+      melee: 'sword',
+      crystal: 'crystal',
+      cpvp: 'crystal',
+      bow: 'bow',
+      cung: 'bow',
+      ranged: 'bow',
+      defensive: 'defensive',
+      thu: 'defensive',
+      phongthu: 'defensive',
+      safe: 'defensive',
+    };
+    const resolved = map[clean];
+    if (!resolved) return null;
+    pvpStyle = resolved;
+    if (resolved === 'full') {
+      skillConfig.crystal = true;
+      skillConfig.pearl = true;
+      skillConfig.ninja = true;
+      skillConfig.bow = true;
+      skillConfig.mace = true;
+      skillConfig.cobweb = true;
+    } else if (resolved === 'sword') {
+      skillConfig.crystal = false;
+      skillConfig.pearl = false;
+      skillConfig.ninja = true;
+      skillConfig.bow = false;
+      skillConfig.mace = true;
+      skillConfig.cobweb = true;
+    } else if (resolved === 'crystal') {
+      skillConfig.crystal = true;
+      skillConfig.pearl = true;
+      skillConfig.ninja = true;
+      skillConfig.bow = false;
+      skillConfig.mace = false;
+      skillConfig.cobweb = true;
+    } else if (resolved === 'bow') {
+      skillConfig.crystal = false;
+      skillConfig.pearl = true;
+      skillConfig.ninja = false;
+      skillConfig.bow = true;
+      skillConfig.mace = false;
+      skillConfig.cobweb = true;
+    } else if (resolved === 'defensive') {
+      skillConfig.crystal = true;
+      skillConfig.pearl = true;
+      skillConfig.ninja = false;
+      skillConfig.bow = true;
+      skillConfig.mace = false;
+      skillConfig.cobweb = true;
+    }
+    return pvpStyle;
+  }
+
+  function setPvpSkillFlag(key, enabled) {
+    if (!Object.prototype.hasOwnProperty.call(skillConfig, key)) return false;
+    skillConfig[key] = Boolean(enabled);
+    return true;
+  }
+
+  function getPvpConfig() {
+    return {
+      style: pvpStyle,
+      skills: { ...skillConfig },
+    };
+  }
+
+  function pruneCaches(now = Date.now()) {
+    for (const [k, exp] of targetShieldBrokenUntil.entries()) {
+      if (now >= exp) targetShieldBrokenUntil.delete(k);
+    }
+    for (const [k, exp] of crystalShieldIgnoreUntil.entries()) {
+      if (now >= exp) crystalShieldIgnoreUntil.delete(k);
+    }
+    invCacheAt = 0;
+  }
+
   function toVec3(face) {
     if (!face) return new Vec3(0, 1, 0);
     if (typeof face.plus === 'function' && typeof face.scaled === 'function') return face;
@@ -375,13 +495,14 @@ function createPvpSkillsController(bot, deps) {
    * - Ưu tiên bot._genericPlace (gửi gói block_place trực tiếp, trả về ngay lập tức).
    * - Nếu không có _genericPlace, bọc bot.placeBlock bằng timeout cứng <= timeoutMs để không bao giờ kẹt tay cầm cục block!
    */
-  async function placeFaceFastNoHang(referenceBlock, face, timeoutMs = 200) {
+  async function placeFaceFastNoHang(referenceBlock, face, timeoutMs = 200, opts = {}) {
     if (!referenceBlock) return false;
     const faceVec = toVec3(face);
+    const forceLook = opts.forceLook !== undefined ? opts.forceLook : true;
     try {
       if (typeof bot._genericPlace === 'function') {
         await Promise.race([
-          bot._genericPlace(referenceBlock, faceVec, { forceLook: true, swingArm: 'right' }),
+          bot._genericPlace(referenceBlock, faceVec, { forceLook, swingArm: 'right' }),
           new Promise((_, reject) => setTimeout(() => reject(new Error('place_timeout')), timeoutMs)),
         ]);
         return true;
@@ -780,7 +901,7 @@ function createPvpSkillsController(bot, deps) {
    * - Pha 2 (Velocity-Adaptive Burst): tính cửa sổ kích hoạt theo tốc độ rơi thực tế (|vy| * 3.8 + 1.85),
    *   bắn burst đặt nước/tuyết bột mỗi 65ms cho đến khi chạm đất an toàn, sau đó giữ chân & múc lại ngay!
    */
-  function tickSafeLanding(now = Date.now()) {
+  function tickSafeLanding(now = Date.now(), opts = {}) {
     if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
     const pos = bot.entity.position;
     const feetBlk = getBlockSafe(bot, pos.x, pos.y, pos.z);
@@ -861,6 +982,7 @@ function createPvpSkillsController(bot, deps) {
     const wallInfo = findAdjacentWallForLadder(pos, groundInfo.groundTopY);
     const pick = selectBestClutchItem(bot, predictedFall, {
       hasAdjacentWall: Boolean(wallInfo),
+      allowPearl: Boolean(opts?.inPvp && skillConfig.pearl),
     });
     if (!pick) return false;
 
@@ -916,15 +1038,16 @@ function createPvpSkillsController(bot, deps) {
   }
 
   /**
-   * Bọc Totem bất tử vào tay phụ TỨC THÌ nếu tay phụ trống (VD: Totem vừa vỡ trong giao tranh PvP!).
+   * Bọc Totem bất tử vào tay phụ TỨC THÌ (< 90ms) nếu tay phụ vừa vỡ Totem trong giao tranh PvP!
    */
   function ensureTotemOffhandUrgent(now = Date.now()) {
-    if (now - lastTotemSwapAt < 350) return false;
+    if (now - lastTotemSwapAt < 90) return false;
     const offhand = bot.inventory?.slots?.[45];
     if (offhand && offhand.name === 'totem_of_undying') return false;
     const spareTotem = findItemByName(bot, 'totem_of_undying');
     if (!spareTotem || typeof bot.equip !== 'function') return false;
     lastTotemSwapAt = now;
+    invCacheAt = 0;
     bot.equip(spareTotem, 'off-hand')
       .then(() => {
         log('PVP', 'Totem tay phụ vừa kích hoạt/trống — đã bọc ngay Totem mới vào tay phụ!');
@@ -1202,40 +1325,271 @@ function createPvpSkillsController(bot, deps) {
   }
 
   /**
-   * Ném Ender Pearl áp sát đối thủ PvP chạy xa (12–28 block) khi còn đủ máu (> 12 HP).
+   * Mô phỏng quỹ đạo vật lý Ender Pearl chuẩn Minecraft Java (v0 = 1.5, drag = 0.99, g = 0.03/tick).
    */
-  async function tryPearlGapCloseAsync(target, dist, now) {
-    if (now - lastPearlAt < 6500 || dist < 12 || dist > 28) return false;
-    const health = typeof bot.health === 'number' ? bot.health : 20;
-    if (health <= 12) return false;
+  function simulatePearlArc(startPos, yaw, pitch, maxTicks = 55) {
+    let x = startPos.x;
+    let y = startPos.y + 1.62;
+    let z = startPos.z;
+    const cosP = Math.cos(pitch);
+    let vx = -Math.sin(yaw) * cosP * 1.5;
+    let vy = Math.sin(pitch) * 1.5;
+    let vz = -Math.cos(yaw) * cosP * 1.5;
+
+    for (let t = 1; t <= maxTicks; t++) {
+      x += vx;
+      y += vy;
+      z += vz;
+      const blk = getBlockSafe(bot, Math.floor(x), Math.floor(y), Math.floor(z));
+      if (blk && isSolidBlock(blk)) {
+        return { hit: true, hitTick: t, x, y, z, hitBlock: blk };
+      }
+      vx *= 0.99;
+      vy = vy * 0.99 - 0.03;
+      vz *= 0.99;
+    }
+    return { hit: false, hitTick: maxTicks, x, y, z, hitBlock: null };
+  }
+
+  /**
+   * Giải góc pitch ném Ender Pearl chính xác để đáp tới (targetX, targetY, targetZ) mà không vướng trần/tường trước mặt.
+   */
+  function solvePearlThrowBallistic(startPos, targetX, targetY, targetZ, opts = {}) {
+    if (!startPos) return null;
+    const dx = targetX - startPos.x;
+    const dz = targetZ - startPos.z;
+    const horiz = Math.hypot(dx, dz);
+    if (horiz < 1.2) return null;
+
+    const yaw = Math.atan2(-dx, -dz);
+    const minPitch = opts.minPitch !== undefined ? opts.minPitch : -0.25;
+    const maxPitch = opts.maxPitch !== undefined ? opts.maxPitch : 1.28;
+    const minClearTicks = opts.minClearTicks !== undefined ? opts.minClearTicks : 3;
+    const maxError = opts.maxError !== undefined ? opts.maxError : 2.6;
+
+    let best = null;
+    let bestErr = Infinity;
+
+    for (let pitch = minPitch; pitch <= maxPitch + 1e-6; pitch += 0.04) {
+      let x = startPos.x;
+      let y = startPos.y + 1.62;
+      let z = startPos.z;
+      const cosP = Math.cos(pitch);
+      let vx = -Math.sin(yaw) * cosP * 1.5;
+      let vy = Math.sin(pitch) * 1.5;
+      let vz = -Math.cos(yaw) * cosP * 1.5;
+
+      let blockedEarly = false;
+      let closestErr = Infinity;
+      let closestPos = null;
+
+      for (let t = 1; t <= 60; t++) {
+        x += vx;
+        y += vy;
+        z += vz;
+        const err = Math.hypot(x - targetX, y - targetY, z - targetZ);
+        if (err < closestErr) {
+          closestErr = err;
+          closestPos = { x, y, z };
+        }
+        const blk = getBlockSafe(bot, Math.floor(x), Math.floor(y), Math.floor(z));
+        if (blk && isSolidBlock(blk)) {
+          if (t < minClearTicks && err > 2.2) {
+            blockedEarly = true;
+          }
+          break;
+        }
+        vx *= 0.99;
+        vy = vy * 0.99 - 0.03;
+        vz *= 0.99;
+      }
+
+      if (blockedEarly || !closestPos) continue;
+      if (closestErr < bestErr) {
+        bestErr = closestErr;
+        best = { yaw, pitch, error: closestErr, landing: closestPos };
+      }
+    }
+
+    if (!best || best.error > maxError) return null;
+    return best;
+  }
+
+  /**
+   * Thực thi 1 cú ném Ender Pearl an toàn: khóa góc nhìn + giữ chặt tay cầm (pearlBusy) + đồng bộ 1 physicsTick trước khi bấm!
+   */
+  async function executePearlThrowAsync(yaw, pitch, logMsg, now = Date.now()) {
     const pearl = findItemByName(bot, 'ender_pearl');
     if (!pearl) return false;
-
+    pearlBusy = true;
     lastPearlAt = now;
     try {
-      await bot.equip(pearl, 'hand');
-      const pos = bot.entity.position;
-      const dx = target.position.x - pos.x;
-      const dy = target.position.y + 0.8 - (pos.y + 1.62);
-      const dz = target.position.z - pos.z;
-      const horiz = Math.max(1, Math.hypot(dx, dz));
-      const yaw = Math.atan2(-dx, -dz);
-      const pitch = Math.max(-0.4, Math.min(0.55, Math.atan2(dy + horiz * 0.14, horiz)));
+      if (typeof setManualLookLock === 'function') setManualLookLock(true);
+      if (typeof bot.equip === 'function' && bot.heldItem?.name !== 'ender_pearl') {
+        await bot.equip(pearl, 'hand');
+      }
+      if (!isAlive() || isShuttingDown() || bot.heldItem?.name !== 'ender_pearl') return false;
       setLookTarget(yaw, pitch);
       if (typeof bot.look === 'function') {
         await bot.look(yaw, pitch, true).catch(() => {});
       }
-      if (typeof bot.activateItem === 'function') bot.activateItem();
-      log('PVP', `Ném Ender Pearl áp sát nhanh tới ${target.username || target.name} (${dist.toFixed(1)} block)!`);
-      setTimeout(() => {
-        if (typeof equipBestWeapon === 'function') {
-          Promise.resolve(equipBestWeapon()).catch(() => {});
-        }
-      }, 160);
+      await waitOnePhysicsTick(60);
+      if (!isAlive() || isShuttingDown() || bot.heldItem?.name !== 'ender_pearl') return false;
+      if (typeof bot.activateItem === 'function') {
+        bot.activateItem();
+      }
+      if (logMsg) log('PVP', logMsg);
+      await new Promise((r) => setTimeout(r, 150));
       return true;
     } catch {
       return false;
+    } finally {
+      if (typeof setManualLookLock === 'function') setManualLookLock(false);
+      pearlBusy = false;
+      if (typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
     }
+  }
+
+  /**
+   * ENDER PEARL 1 — THOÁT NẠN KHẨN CẤP (máu rất thấp / bị dồn góc / rơi lava hoặc vực):
+   * - Quét 7 hướng ngược chiều mối nguy để tìm quỹ đạo thoáng trần, đáp xa kẻ địch và tránh lava/vực sâu!
+   */
+  async function tryPearlEscapeAsync(threatPos, now = Date.now(), opts = {}) {
+    if (pearlBusy || clutchBusy || crystalShieldActive || cobwebEscapeBusy || ninjaBridgeBusy) return false;
+    const minCd = opts.urgentLavaOrVoid ? 2200 : 4500;
+    if (now - lastPearlAt < minCd) return false;
+    const pos = bot.entity?.position;
+    if (!pos) return false;
+
+    const pearl = findItemByName(bot, 'ender_pearl');
+    if (!pearl) return false;
+
+    const health = typeof bot.health === 'number' ? bot.health : 20;
+    const hasOffhandTotem = bot.inventory?.slots?.[45]?.name === 'totem_of_undying';
+    // Nếu không phải rơi lava/vực mà máu quá thấp (<= 4.5 HP) và không có Totem -> tránh tự chết vì sát thương đáp Pearl!
+    if (!opts.urgentLavaOrVoid && !hasOffhandTotem && health <= 4.5) return false;
+
+    let baseAwayYaw = bot.entity ? bot.entity.yaw : 0;
+    if (threatPos) {
+      const awayX = pos.x - threatPos.x;
+      const awayZ = pos.z - threatPos.z;
+      if (Math.hypot(awayX, awayZ) > 0.2) {
+        baseAwayYaw = Math.atan2(-awayX, -awayZ);
+      }
+    }
+
+    const yawOffsets = [0, 0.42, -0.42, 0.88, -0.88, 1.35, -1.35];
+    const pitchCandidates = [0.42, 0.56, 0.30];
+    let bestShot = null;
+    let bestScore = -Infinity;
+
+    for (let yi = 0; yi < yawOffsets.length; yi++) {
+      const yaw = normAngleLocal(baseAwayYaw + yawOffsets[yi]);
+      for (let pi = 0; pi < pitchCandidates.length; pi++) {
+        const pitch = pitchCandidates[pi];
+        const sim = simulatePearlArc(pos, yaw, pitch, 48);
+        // Tránh ném đập thẳng vào tường/cây ngay trước mặt (< 5 tick ~ 7 block)
+        if (sim.hit && sim.hitTick < 5) continue;
+
+        // Tránh đáp thẳng vào khối lava
+        const hitName = String(sim.hitBlock?.name || '').toLowerCase();
+        if (hitName.includes('lava') || hitName === 'magma_block' || hitName === 'cactus') continue;
+        const aboveLand = getBlockSafe(bot, Math.floor(sim.x), Math.floor(sim.y) + 1, Math.floor(sim.z));
+        const aboveName = String(aboveLand?.name || '').toLowerCase();
+        if (aboveName.includes('lava')) continue;
+
+        const flightDist = Math.hypot(sim.x - pos.x, sim.z - pos.z);
+        if (flightDist < 7.5) continue;
+
+        const threatDistAfter = threatPos ? Math.hypot(sim.x - threatPos.x, sim.z - threatPos.z) : flightDist;
+        const anglePenalty = Math.abs(yawOffsets[yi]) * 3.5;
+        const score = threatDistAfter * 1.4 + Math.min(24, flightDist) * 0.6 - anglePenalty + (sim.hit ? 2.0 : 0);
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestShot = { yaw, pitch, flightDist };
+        }
+      }
+    }
+
+    if (!bestShot) return false;
+    const reasonText = opts.reason || (opts.urgentLavaOrVoid ? 'thoát lava/vực sâu' : `máu thấp (${Math.round(health)}/20)`);
+    return executePearlThrowAsync(
+      bestShot.yaw,
+      bestShot.pitch,
+      `Ném Ender Pearl thoát nạn (${reasonText}, bay xa ~${bestShot.flightDist.toFixed(0)} block)!`,
+      now
+    );
+  }
+
+  /**
+   * ENDER PEARL 2 — LEO TRÈO ĐỊA HÌNH CAO / ÁP SÁT CAO ĐIỂM:
+   * - Khi đối thủ đứng trên cao (cao hơn >= 4.8 block, tầm ngang 2.2–28 block) -> tính quỹ đạo đạn đạo chuẩn và ném Pearl leo lên ngay!
+   */
+  async function tryPearlClimbAsync(target, now = Date.now()) {
+    if (pearlBusy || clutchBusy || crystalBusy || anchorBusy || ninjaBridgeBusy || cobwebEscapeBusy || elytraState || riptideBusy || crystalShieldActive) {
+      return false;
+    }
+    if (now - lastPearlAt < 4800 || !target?.position || !bot.entity?.position) return false;
+
+    const pos = bot.entity.position;
+    const dy = target.position.y - pos.y;
+    const horiz = Math.hypot(target.position.x - pos.x, target.position.z - pos.z);
+    if (dy < 4.8 || dy > 24.0 || horiz < 2.2 || horiz > 28.0) return false;
+
+    const health = typeof bot.health === 'number' ? bot.health : 20;
+    const hasOffhandTotem = bot.inventory?.slots?.[45]?.name === 'totem_of_undying';
+    if (!hasOffhandTotem && health <= 9.5) return false;
+
+    const pearl = findItemByName(bot, 'ender_pearl');
+    if (!pearl) return false;
+
+    const solution = solvePearlThrowBallistic(pos, target.position.x, target.position.y + 0.65, target.position.z, {
+      minPitch: 0.24,
+      maxPitch: 1.32,
+      minClearTicks: 3,
+      maxError: 2.8,
+    });
+    if (!solution) return false;
+
+    return executePearlThrowAsync(
+      solution.yaw,
+      solution.pitch,
+      `Ném Ender Pearl leo cao (+${dy.toFixed(1)} block) áp sát ${target.username || target.name}!`,
+      now
+    );
+  }
+
+  /**
+   * ENDER PEARL 3 — ÁP SÁT NHANH ĐỐI THỦ CHẠY XA (11–28 block) có tính đạn đạo & né tường trước mặt.
+   */
+  async function tryPearlGapCloseAsync(target, dist, now) {
+    if (pearlBusy || clutchBusy || crystalBusy || anchorBusy || ninjaBridgeBusy || cobwebEscapeBusy || crystalShieldActive) {
+      return false;
+    }
+    if (now - lastPearlAt < 6000 || dist < 11.5 || dist > 28) return false;
+    const health = typeof bot.health === 'number' ? bot.health : 20;
+    const hasOffhandTotem = bot.inventory?.slots?.[45]?.name === 'totem_of_undying';
+    if (!hasOffhandTotem && health <= 11.5) return false;
+    if (!findItemByName(bot, 'ender_pearl') || !bot.entity?.position || !target?.position) return false;
+
+    const pos = bot.entity.position;
+    const solution = solvePearlThrowBallistic(pos, target.position.x, target.position.y + 0.5, target.position.z, {
+      minPitch: -0.25,
+      maxPitch: 0.85,
+      minClearTicks: 4,
+      maxError: 3.0,
+    });
+    if (!solution) return false;
+
+    return executePearlThrowAsync(
+      solution.yaw,
+      solution.pitch,
+      `Ném Ender Pearl áp sát nhanh tới ${target.username || target.name} (${dist.toFixed(1)} block)!`,
+      now
+    );
   }
 
   /**
@@ -1439,8 +1793,8 @@ function createPvpSkillsController(bot, deps) {
     const dz = target.position.z - pos.z;
     const dy = target.position.y - pos.y;
     const horizDist = Math.hypot(dx, dz);
-    if (horizDist < 3.4 || horizDist > 28) return null;
-    if (dy < -2.2 || dy > 4.5) return null;
+    if (horizDist < 3.2 || horizDist > 30) return null;
+    if (dy < -3.0 || dy > 4.5) return null;
 
     const blockItem = findPlaceableBlock(bot, { allowGravity: false });
     if (!blockItem) return null;
@@ -1453,11 +1807,23 @@ function createPvpSkillsController(bot, deps) {
     const floorY = Math.floor(pos.y + 0.15) - 1;
     const bz = Math.floor(pos.z);
 
-    const curFloor = getBlockSafe(bot, bx, floorY, bz);
-    if (!curFloor || !isSolidBlock(curFloor)) return null;
+    // Cho phép đứng ngay trên khối tựa HOẶC đang hơi chồm mép sang ô kế tiếp
+    let startBx = bx;
+    let startBz = bz;
+    let curFloor = getBlockSafe(bot, startBx, floorY, startBz);
+    if (!curFloor || !isSolidBlock(curFloor)) {
+      const prevFloor = getBlockSafe(bot, bx - dirX, floorY, bz - dirZ);
+      if (prevFloor && isSolidBlock(prevFloor)) {
+        startBx = bx - dirX;
+        startBz = bz - dirZ;
+        curFloor = prevFloor;
+      } else {
+        return null;
+      }
+    }
 
-    const nextX = bx + dirX;
-    const nextZ = bz + dirZ;
+    const nextX = startBx + dirX;
+    const nextZ = startBz + dirZ;
     const nextFloor = getBlockSafe(bot, nextX, floorY, nextZ);
     const nextFeet = getBlockSafe(bot, nextX, floorY + 1, nextZ);
     const nextHead = getBlockSafe(bot, nextX, floorY + 2, nextZ);
@@ -1480,19 +1846,22 @@ function createPvpSkillsController(bot, deps) {
       dirX,
       dirZ,
       floorY,
-      startBx: bx,
-      startBz: bz,
+      startBx,
+      startBz,
       blockItem,
     };
   }
 
   /**
-   * KỸ NĂNG PvP CƠ BẢN 2: Đặt block Ninja Bridge (Speed-Bridge: ĐỨNG chạy tới mép → NGỒI đặt block → ĐỨNG dậy ngay lặp liên tục).
-   * - CHỈ áp dụng cho PvP với người chơi (không chạy khi đi đường thường / đào mỏ / đánh quái).
-   * - Tự động ngắt ngay nếu hết khoảng trống, đối thủ vào tầm cận chiến (<= 3.0 block), hoặc có End Crystal nguy hiểm!
+   * KỸ NĂNG PvP CƠ BẢN 2: Đặt block Ninja Bridge THỰC CHIẾN trên server Java:
+   * - ĐỨNG lùi nhanh bên trong khối tựa → NGỒI (sneak) chồm hẳn ra mép ngoài khối tựa để mặt bên lộ hoàn toàn trước tầm nhìn
+   *   (tránh bị mặt trên khối che khuất khiến Paper/Spigot từ chối đặt!) → đồng bộ physicsTick → đặt khối
+   *   → CHỜ XÁC NHẬN khối đã đặc thật sự rồi mới ĐỨNG DẬY (không bao giờ thả Shift rơi xuống vực!) → lặp liên tục.
+   * - Theo dõi trực tiếp tọa độ khối tựa (anchorX, anchorZ) thay vì Math.floor(pos) để không bị ngắt khi người chồm qua ranh giới khối.
+   * - CHỈ áp dụng cho PvP với người chơi.
    */
   async function tryPvpNinjaBridgeAsync(target, opp, now = Date.now()) {
-    if (ninjaBridgeBusy || clutchBusy || crystalBusy || anchorBusy || cobwebEscapeBusy || crystalShieldActive) {
+    if (ninjaBridgeBusy || clutchBusy || crystalBusy || anchorBusy || cobwebEscapeBusy || crystalShieldActive || pearlBusy) {
       return false;
     }
     if (!opp || !target?.position || now - lastNinjaBridgeAt < 450) return false;
@@ -1501,19 +1870,30 @@ function createPvpSkillsController(bot, deps) {
     lastNinjaBridgeAt = now;
     const { dirX, dirZ, floorY } = opp;
     const faceVec = new Vec3(dirX, 0, dirZ);
-    // Góc quay lưng ngược hướng bắc cầu kiểu Ninja Bridge (đi lùi + liếc chéo xuống mép block)
+    // Quay lưng về hướng bắc cầu: trong Mineflayer hướng đi lùi là (+sin(yaw), +cos(yaw)) == (dirX, dirZ)
     const backYaw = normalizeAngle(Math.atan2(dirX, dirZ));
-    const ninjaPitch = -1.28;
+    const approachPitch = -1.34;
+    let anchorX = opp.startBx;
+    let anchorZ = opp.startBz;
     let placedCount = 0;
+
+    async function waitSolidConfirm(bx, by, bz, maxMs = 180) {
+      const start = Date.now();
+      while (Date.now() - start <= maxMs) {
+        const blk = getBlockSafe(bot, bx, by, bz);
+        if (blk && isSolidBlock(blk)) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    }
 
     try {
       if (typeof setManualLookLock === 'function') setManualLookLock(true);
 
-      const maxSteps = 4;
+      const maxSteps = 6;
       for (let step = 0; step < maxSteps; step++) {
         if (!isAlive() || isShuttingDown() || !bot.entity?.position || !target?.position) break;
         const pos = bot.entity.position;
-        // Ngắt ngay nếu có nguy hiểm End Crystal, rơi xuống hoặc đối thủ đã áp sát tầm chém!
         if (!bot.entity.onGround) break;
         if (findDangerousCrystalThreat(pos)) break;
         const distToTarget = Math.hypot(target.position.x - pos.x, target.position.z - pos.z);
@@ -1523,15 +1903,14 @@ function createPvpSkillsController(bot, deps) {
         if (!blockItem) break;
         if (typeof bot.equip === 'function' && bot.heldItem?.name !== blockItem.name) {
           await bot.equip(blockItem, 'hand');
+          await waitOnePhysicsTick(55);
         }
 
-        const curBx = Math.floor(pos.x);
-        const curBz = Math.floor(pos.z);
-        const anchorBlk = getBlockSafe(bot, curBx, floorY, curBz);
+        const anchorBlk = getBlockSafe(bot, anchorX, floorY, anchorZ);
         if (!anchorBlk || !isSolidBlock(anchorBlk)) break;
 
-        const nextX = curBx + dirX;
-        const nextZ = curBz + dirZ;
+        const nextX = anchorX + dirX;
+        const nextZ = anchorZ + dirZ;
         const nextFloor = getBlockSafe(bot, nextX, floorY, nextZ);
         const nextFeet = getBlockSafe(bot, nextX, floorY + 1, nextZ);
         const nextHead = getBlockSafe(bot, nextX, floorY + 2, nextZ);
@@ -1539,75 +1918,158 @@ function createPvpSkillsController(bot, deps) {
           break;
         }
 
-        // Xoay lưng về hướng bắc cầu & cúi nhìn mặt bên mép block
-        setLookTarget(backYaw, ninjaPitch);
-        if (typeof bot.look === 'function') {
-          await bot.look(backYaw, ninjaPitch, true).catch(() => {});
+        // Kiểm tra vẫn còn là khe hở (nếu phía trước là nền liền kề thì dừng bắc cầu để chạy bình thường)
+        if (step > 0) {
+          const belowNext = getBlockSafe(bot, nextX, floorY - 1, nextZ);
+          const stillGap =
+            !belowNext ||
+            isPassableBlock(belowNext) ||
+            isWaterBlock(belowNext) ||
+            belowNext.name === 'lava' ||
+            belowNext.name === 'flowing_lava';
+          if (!stillGap) break;
         }
 
-        // PHA 1 — ĐỨNG (sneak = false): lùi nhanh tới sát mép block hiện tại
+        // Xoay lưng thẳng trục bắc cầu
+        setLookTarget(backYaw, approachPitch);
+        if (typeof bot.look === 'function') {
+          await bot.look(backYaw, approachPitch, true).catch(() => {});
+        }
+
+        // Tọa độ đường mép trước của khối tựa (edgeCoord) và vị trí chồm mép khi ngồi (overhang)
+        const anchorCenter = dirX !== 0 ? anchorX + 0.5 : anchorZ + 0.5;
+        const edgeCoord = anchorCenter + (dirX !== 0 ? dirX : dirZ) * 0.5;
+        const dirSign = dirX !== 0 ? dirX : dirZ;
+
+        // Căn nhẹ trục ngang nếu lệch tâm > 0.24 block để không trượt ngang khỏi cầu 1 block
+        const lateralDelta = dirX !== 0 ? (anchorZ + 0.5 - pos.z) : (anchorX + 0.5 - pos.x);
+        if (Math.abs(lateralDelta) > 0.24) {
+          // Với backYaw, vector phải của bot là (-cos(backYaw), +sin(backYaw))
+          const rightX = -Math.cos(backYaw);
+          const rightZ = Math.sin(backYaw);
+          const projRight = (dirX !== 0 ? 0 : lateralDelta) * rightX + (dirX !== 0 ? lateralDelta : 0) * rightZ;
+          bot.setControlState('sneak', true);
+          bot.setControlState('right', projRight > 0);
+          bot.setControlState('left', projRight < 0);
+          await new Promise((r) => setTimeout(r, 70));
+          bot.setControlState('right', false);
+          bot.setControlState('left', false);
+        }
+
+        // PHA 1 — ĐỨNG (sneak = false): lùi nhanh trong vùng an toàn của khối tựa (dừng trước mép 0.22 block)
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
         bot.setControlState('jump', false);
         bot.setControlState('left', false);
         bot.setControlState('right', false);
-        bot.setControlState('sneak', false);
-        bot.setControlState('back', true);
 
-        const edgeTargetX = curBx + 0.5 + dirX * 0.42;
-        const edgeTargetZ = curBz + 0.5 + dirZ * 0.42;
-        const standStart = Date.now();
-        while (Date.now() - standStart < 240) {
-          if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
-          const p = bot.entity.position;
-          const proj = dirX !== 0 ? (edgeTargetX - p.x) * dirX : (edgeTargetZ - p.z) * dirZ;
-          if (proj <= 0.16) break;
-          await new Promise((r) => setTimeout(r, 25));
+        const curCoord1 = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
+        const distToEdge1 = (edgeCoord - curCoord1) * dirSign;
+        if (distToEdge1 > 0.24) {
+          bot.setControlState('sneak', false);
+          bot.setControlState('back', true);
+          const standStart = Date.now();
+          while (Date.now() - standStart < 260) {
+            if (!isAlive() || isShuttingDown() || !bot.entity?.position || !bot.entity.onGround) break;
+            const c = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
+            if ((edgeCoord - c) * dirSign <= 0.24) break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
         }
 
-        // PHA 2 — NGỒI (sneak = true): khựng đúng mép block chống rơi + đồng bộ 1 physicsTick
+        // PHA 2 — NGỒI (sneak = true): tiếp tục lùi trong tư thế ngồi để CHỒM HẲN RA MÉP NGOÀI (overhang >= 0.14 block)
+        // Khi tâm người vượt qua edgeCoord >= 0.14, tầm mắt lộ hoàn toàn mặt bên của khối tựa -> server chấp nhận đặt 100%!
         bot.setControlState('sneak', true);
-        await new Promise((r) => setTimeout(r, 55));
+        bot.setControlState('back', true);
+        let prevEdgeCoord = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
+        let stagnantTicks = 0;
+        const sneakStart = Date.now();
+        while (Date.now() - sneakStart < 420) {
+          if (!isAlive() || isShuttingDown() || !bot.entity?.position || !bot.entity.onGround) break;
+          await new Promise((r) => setTimeout(r, 25));
+          const c = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
+          const overhang = (c - edgeCoord) * dirSign;
+          if (overhang >= 0.16) break;
+          if (Math.abs(c - prevEdgeCoord) < 0.008 && overhang >= 0.04) {
+            stagnantTicks++;
+            if (stagnantTicks >= 2) break; // Đã chạm kịch giới hạn sneak edge của Minecraft!
+          } else {
+            stagnantTicks = 0;
+          }
+          prevEdgeCoord = c;
+        }
         bot.setControlState('back', false);
+        // GIỮ NGUYÊN sneak = true trong suốt lúc ngắm, đặt và chờ xác nhận!
         await waitOnePhysicsTick(60);
 
-        // Ngắm chính xác vào tâm mặt bên của khối tựa đang đứng
-        const livePos = bot.entity?.position || pos;
-        const faceX = curBx + 0.5 + dirX * 0.5;
+        if (!isAlive() || isShuttingDown() || !bot.entity?.position || !bot.entity.onGround) break;
+
+        // Ngắm chính xác vào tâm mặt bên của khối tựa từ chiều cao mắt khi ngồi (y + 1.27)
+        const livePos = bot.entity.position;
+        const faceX = anchorX + 0.5 + dirX * 0.5;
         const faceY = floorY + 0.5;
-        const faceZ = curBz + 0.5 + dirZ * 0.5;
+        const faceZ = anchorZ + 0.5 + dirZ * 0.5;
         const fdx = faceX - livePos.x;
-        const fdy = faceY - (livePos.y + 1.42);
+        const fdy = faceY - (livePos.y + 1.27);
         const fdz = faceZ - livePos.z;
+        const fHoriz = Math.max(0.06, Math.hypot(fdx, fdz));
         const fYaw = Math.atan2(-fdx, -fdz);
-        const fPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(fdy, Math.max(0.1, Math.hypot(fdx, fdz)))));
+        const fPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(fdy, fHoriz)));
         setLookTarget(fYaw, fPitch);
         if (typeof bot.look === 'function') {
           await bot.look(fYaw, fPitch, true).catch(() => {});
         }
+        await waitOnePhysicsTick(60);
 
-        // Đặt block liền kề
-        const ok = await placeFaceFastNoHang(anchorBlk, faceVec, 160);
-        if (!ok) {
+        // Đảm bảo vẫn đang cầm đúng block trước khi gửi gói đặt (không bị bất kỳ luồng nào cướp tay)
+        const freshBlock = findPlaceableBlock(bot, { allowGravity: false });
+        if (!freshBlock) break;
+        if (typeof bot.equip === 'function' && bot.heldItem?.name !== freshBlock.name) {
+          await bot.equip(freshBlock, 'hand');
+          await waitOnePhysicsTick(55);
+        }
+
+        // Đặt block vào mặt bên khối tựa + chờ server xác nhận thực sự đã đặc!
+        await placeFaceFastNoHang(anchorBlk, faceVec, 180, { forceLook: 'ignore' });
+        let confirmed = await waitSolidConfirm(nextX, floorY, nextZ, 120);
+        if (!confirmed && isAlive() && !isShuttingDown()) {
+          // Thử đặt bồi 1 nhịp (hữu ích khi ping cao hoặc server vừa nhận gói look)
+          await placeFaceFastNoHang(anchorBlk, faceVec, 160, { forceLook: 'ignore' });
+          confirmed = await waitSolidConfirm(nextX, floorY, nextZ, 150);
+        }
+
+        if (!confirmed) {
+          // Chưa đặt được -> KHÔNG thả Shift kẻo rơi! Lùi nhẹ về trong khối tựa rồi dừng an toàn
+          bot.setControlState('forward', true);
+          await new Promise((r) => setTimeout(r, 110));
+          bot.setControlState('forward', false);
           break;
         }
-        placedCount++;
 
-        // PHA 3 — ĐỨNG DẬY NGAY LẬP TỨC (sneak = false) & bước tiếp sang block mới vừa đặt!
+        placedCount++;
+        anchorX = nextX;
+        anchorZ = nextZ;
+
+        // PHA 3 — ĐỨNG DẬY NGAY LẬP TỨC (sneak = false) sau khi khối mới đã chắc chắn tồn tại & lùi nhanh sang khối mới!
         bot.setControlState('sneak', false);
+        setLookTarget(backYaw, approachPitch);
+        if (typeof bot.look === 'function') {
+          await bot.look(backYaw, approachPitch, true).catch(() => {});
+        }
         bot.setControlState('back', true);
+        const newCenter = dirX !== 0 ? anchorX + 0.5 : anchorZ + 0.5;
         const stepStart = Date.now();
-        while (Date.now() - stepStart < 210) {
-          if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
-          const p = bot.entity.position;
-          if (Math.floor(p.x) === nextX && Math.floor(p.z) === nextZ) break;
-          await new Promise((r) => setTimeout(r, 25));
+        while (Date.now() - stepStart < 230) {
+          if (!isAlive() || isShuttingDown() || !bot.entity?.position || !bot.entity.onGround) break;
+          const c = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
+          if ((c - newCenter) * dirSign >= -0.05) break;
+          await new Promise((r) => setTimeout(r, 20));
         }
         bot.setControlState('back', false);
       }
 
       if (placedCount > 0) {
-        log('PVP', `Ninja Bridge PvP (đứng → ngồi → đặt → đứng): vừa bắc nhanh ${placedCount} block áp sát đối thủ!`);
+        log('PVP', `Ninja Bridge PvP (đứng → ngồi chồm mép → đặt → đứng): vừa bắc chuẩn ${placedCount} block áp sát đối thủ!`);
       }
       return placedCount > 0;
     } catch {
@@ -1653,20 +2115,48 @@ function createPvpSkillsController(bot, deps) {
   }
 
   /**
+   * Kiểm tra ô đặt End Crystal (bx, by+1, bz) có bị bất kỳ thực thể nào (người chơi, quái, crystal khác...) chắn hitbox hay không.
+   * Trong Minecraft Java, server TỪ CHỐI sinh End Crystal nếu hộp 1x2 phía trên Obsidian trùng với hitbox thực thể!
+   */
+  function isCrystalSpaceClearOfEntities(bx, by, bz) {
+    if (!bot.entities) return true;
+    const minX = bx;
+    const maxX = bx + 1;
+    const minY = by + 1;
+    const maxY = by + 3;
+    const minZ = bz;
+    const maxZ = bz + 1;
+
+    for (const id in bot.entities) {
+      const e = bot.entities[id];
+      if (!e || !e.position) continue;
+      const hw = e.type === 'player' ? 0.34 : 0.32;
+      const eh = e.type === 'player' ? 1.82 : 1.6;
+      const ex = e.position.x;
+      const ey = e.position.y;
+      const ez = e.position.z;
+      if (ex + hw > minX && ex - hw < maxX && ez + hw > minZ && ez - hw < maxZ && ey + eh > minY && ey < maxY) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * Kiểm tra CHÂN ĐỐI THỦ có thực sự LỘ RA trước vụ nổ End Crystal hay không (Hit-Crystal / Low-ground Crystal):
    * - Đối thủ lĩnh trọn sát thương (phá Totem cực nhanh!) khi:
-   *   1. Chân đối thủ nằm NGANG HOẶC CAO HƠN mặt trên khối Obsidian (target.y >= crystalY - 0.25) — đang nhảy, đứng cao hơn, hoặc Obsidian nằm âm trong sàn!
-   *   2. Đối thủ vừa bị bot chém/nổ hất tung trong cửa sổ Hit-Crystal (<= 700ms) ở cùng độ cao trở lên (target.y >= obsY - 0.1) — đánh kiếm xong đặt nổ ngay!
-   *   3. Đối thủ đang bật lên (vy > 0.08 && target.y >= obsY + 0.15).
+   *   1. Chân đối thủ nằm NGANG HOẶC CAO HƠN mặt trên khối Obsidian (target.y >= crystalY - 0.32) — đang nhảy, đứng cao hơn, hoặc Obsidian nằm âm trong sàn!
+   *   2. Đối thủ vừa bị bot chém/nổ hất tung trong cửa sổ Hit-Crystal (<= 950ms) ở cùng độ cao trở lên (target.y >= obsY - 0.15) — đánh kiếm xong đặt nổ ngay!
+   *   3. Đối thủ đang bật lên / rời mặt đất (vy > 0.05 || onGround === false) ở độ cao >= obsY + 0.05.
    */
   function isTargetExposedToCrystal(target, obsY, crystalY, now = Date.now()) {
     if (!target?.position) return false;
     const targetFeetY = target.position.y;
-    if (targetFeetY >= crystalY - 0.25) return true;
+    if (targetFeetY >= crystalY - 0.32) return true;
     const targetVy = typeof target.velocity?.y === 'number' ? target.velocity.y : 0;
-    const recentlyLaunched = Boolean(lastLaunchTarget && lastLaunchTarget.id === target.id && now - lastLaunchTarget.at <= 700);
-    if (recentlyLaunched && targetFeetY >= obsY - 0.1) return true;
-    if (targetVy > 0.08 && targetFeetY >= obsY + 0.15) return true;
+    const recentlyLaunched = Boolean(lastLaunchTarget && lastLaunchTarget.id === target.id && now - lastLaunchTarget.at <= 950);
+    if (recentlyLaunched && targetFeetY >= obsY - 0.15) return true;
+    if ((targetVy > 0.05 || target.onGround === false) && targetFeetY >= obsY + 0.05) return true;
     return false;
   }
 
@@ -2216,11 +2706,15 @@ function createPvpSkillsController(bot, deps) {
 
           const aboveBlk = getBlockSafe(bot, bx, by + 1, bz);
           if (aboveBlk && !isPassableBlock(aboveBlk)) continue;
+          const above2Blk = getBlockSafe(bot, bx, by + 2, bz);
+          if (above2Blk && !isPassableBlock(above2Blk)) continue;
+
+          if (!isCrystalSpaceClearOfEntities(bx, by, bz)) continue;
 
           const horizTarget = Math.hypot(cx - target.position.x, cz - target.position.z);
-          if (horizTarget < 0.85 && Math.abs(crystalY - target.position.y) < 1.8) continue;
+          if (horizTarget < 0.8 && Math.abs(crystalY - target.position.y) < 1.8) continue;
           const horizBot = Math.hypot(cx - pos.x, cz - pos.z);
-          if (horizBot < 1.0 && Math.abs(crystalY - pos.y) < 1.8) continue;
+          if (horizBot < 0.95 && Math.abs(crystalY - pos.y) < 1.8) continue;
 
           const baseBlk = getBlockSafe(bot, bx, by, bz);
           if (!baseBlk) continue;
@@ -2481,14 +2975,36 @@ function createPvpSkillsController(bot, deps) {
     return bestSpot;
   }
 
+  function findSpawnedCrystalNearSpot(pos, spotX, spotY, spotZ, hasTotem) {
+    if (!bot.entities || !pos) return null;
+    const cx = spotX + 0.5;
+    const cy = spotY + 1.0;
+    const cz = spotZ + 0.5;
+    const ids = Object.keys(bot.entities);
+    for (let i = 0; i < ids.length; i++) {
+      const e = bot.entities[ids[i]];
+      if (!e || !e.position) continue;
+      const n = String(e.name || '').toLowerCase();
+      if (n !== 'end_crystal' && n !== 'ender_crystal') continue;
+      const dSpot = Math.hypot(e.position.x - cx, e.position.y - cy, e.position.z - cz);
+      if (dSpot > 1.55) continue;
+      if (!isCrystalBlastSafeForBot(pos, e.position.x, e.position.y, e.position.z, hasTotem)) continue;
+      return e;
+    }
+    return null;
+  }
+
   /**
-   * Thực thi combo Hit-Crystal chuẩn cao thủ (< 180ms, KHÔNG BAO GIỜ tự vỡ Totem hay treo 5 giây!):
-   * - Khóa không nhảy (blastJumpLockUntil) trong suốt lúc đặt và nổ để chân bot luôn dán sát mặt đất được che kín.
-   * - Chỉ nổ khi chân đối thủ lộ ra (đang nhảy / vừa bị chém hất tung / đứng cao hơn khối đặt).
+   * Thực thi combo Auto-Crystal / Hit-Crystal chuẩn thực chiến trên server Java:
+   * - Khóa góc nhìn (manualLookLock) + khóa tay cầm (crystalBusy) + khóa nhảy (blastJumpLockUntil) trong suốt chuỗi đặt -> sinh -> nổ.
+   * - Xác nhận Obsidian đã tồn tại thật, kiểm tra ô phía trên sạch thực thể, đồng bộ physicsTick rồi đặt End Crystal lên mặt trên (0, 1, 0),
+   *   kèm fallback activateBlock/placeEntity nếu server chưa nhận và đập nổ ngay khi thực thể Crystal xuất hiện!
    */
   async function tryCrystalPvpAsync(target, now) {
-    if (crystalBusy || anchorBusy || cobwebBusy || clutchBusy || elytraState || riptideBusy || windBounceBusy || crystalShieldActive) return false;
-    if (now - lastCrystalAt < 320) return false;
+    if (crystalBusy || anchorBusy || cobwebBusy || clutchBusy || elytraState || riptideBusy || windBounceBusy || crystalShieldActive || ninjaBridgeBusy || pearlBusy) {
+      return false;
+    }
+    if (now - lastCrystalAt < 260) return false;
 
     const pos = bot.entity?.position;
     if (!pos || !target?.position) return false;
@@ -2500,7 +3016,7 @@ function createPvpSkillsController(bot, deps) {
 
     if (!hasTotem && health < 13) return false;
 
-    // 1. Có End Crystal sẵn đang lơ lửng gây sát thương thật lên đối thủ & an toàn cho bot -> đập nổ TỨC THÌ (không đổi tay!)
+    // 1. Có End Crystal sẵn đang lơ lửng gây sát thương thật lên đối thủ & an toàn cho bot -> đập nổ TỨC THÌ!
     const existingCrystal = findDetonatableCrystal(pos, target, hasTotem, now);
     if (existingCrystal) {
       lastCrystalAt = now;
@@ -2510,7 +3026,7 @@ function createPvpSkillsController(bot, deps) {
         const dy = existingCrystal.position.y + 0.5 - (pos.y + 1.62);
         const dz = existingCrystal.position.z - pos.z;
         const yaw = Math.atan2(-dx, -dz);
-        const pitch = Math.max(-1.2, Math.min(1.2, Math.atan2(dy, Math.max(0.25, Math.hypot(dx, dz)))));
+        const pitch = Math.max(-1.35, Math.min(1.35, Math.atan2(dy, Math.max(0.25, Math.hypot(dx, dz)))));
         setLookTarget(yaw, pitch);
         if (typeof bot.look === 'function') {
           await bot.look(yaw, pitch, true).catch(() => {});
@@ -2539,90 +3055,150 @@ function createPvpSkillsController(bot, deps) {
 
     crystalBusy = true;
     lastCrystalAt = now;
-    blastJumpLockUntil = now + 680;
+    blastJumpLockUntil = now + 760;
     let detonated = false;
     try {
+      if (typeof setManualLookLock === 'function') setManualLookLock(true);
       ensureTotemOffhandUrgent(now);
 
-      // Bước A: Đặt Obsidian cực nhanh không treo
+      // Bước A: Đặt Obsidian (nếu chưa có sẵn) + chờ server xác nhận Obsidian đã đặc (tối đa 220ms chịu ping cao!)
       if (!spot.isExistingObs) {
         if (!obsidianItem || !spot.supportBlk) {
           return false;
         }
-        await bot.equip(obsidianItem, 'hand');
-        await placeFaceFastNoHang(spot.supportBlk, spot.supportFace, 130);
-        await new Promise((r) => setTimeout(r, 60));
+        if (typeof bot.equip === 'function' && bot.heldItem?.name !== 'obsidian') {
+          await bot.equip(obsidianItem, 'hand');
+        }
+        if (!isAlive() || isShuttingDown() || bot.heldItem?.name !== 'obsidian') return false;
+
+        const supPos = spot.supportBlk.position;
+        const sf = toVec3(spot.supportFace);
+        const livePosA = bot.entity.position;
+        const aimAx = supPos.x + 0.5 + sf.x * 0.5 - livePosA.x;
+        const aimAy = supPos.y + 0.5 + sf.y * 0.5 - (livePosA.y + 1.62);
+        const aimAz = supPos.z + 0.5 + sf.z * 0.5 - livePosA.z;
+        const yawA = Math.atan2(-aimAx, -aimAz);
+        const pitchA = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(aimAy, Math.max(0.12, Math.hypot(aimAx, aimAz)))));
+        setLookTarget(yawA, pitchA);
+        if (typeof bot.look === 'function') {
+          await bot.look(yawA, pitchA, true).catch(() => {});
+        }
+        await waitOnePhysicsTick(55);
+
+        await placeFaceFastNoHang(spot.supportBlk, sf, 160, { forceLook: 'ignore' });
+        const obsWaitStart = Date.now();
+        while (Date.now() - obsWaitStart < 220) {
+          const chk = getBlockSafe(bot, spot.x, spot.y, spot.z);
+          if (chk && (chk.name === 'obsidian' || chk.name === 'bedrock')) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
       }
 
-      if (!isAlive() || isShuttingDown()) return false;
+      if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
       const obsBlock = getBlockSafe(bot, spot.x, spot.y, spot.z);
       if (!obsBlock || (obsBlock.name !== 'obsidian' && obsBlock.name !== 'bedrock')) {
         crystalFailStreak += 1;
-        crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 4500 : 1800);
+        crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 3200 : 1200);
         return false;
       }
 
-      // Kiểm tra lại an toàn chân bot ngay trước khi đặt & nổ (phòng trường hợp bot bị đánh hất bay lên giữa chừng!)
+      // Kiểm tra lại khoảng trống phía trên Obsidian và an toàn chân bot ngay trước khi đặt Crystal!
+      if (!isCrystalSpaceClearOfEntities(spot.x, spot.y, spot.z)) {
+        return false;
+      }
       if (!isCrystalBlastSafeForBot(bot.entity.position, spot.x + 0.5, spot.crystalY, spot.z + 0.5, hasTotem)) {
         return false;
       }
 
-      // Bước B: Đặt End Crystal lên Obsidian/Bedrock
+      // Bước B: Cầm End Crystal -> ngắm thẳng tâm mặt trên Obsidian (0, 1, 0) -> đồng bộ 1 physicsTick -> sinh Crystal!
       const freshCrystal = findItemByName(bot, 'end_crystal');
       if (!freshCrystal) return false;
-      await bot.equip(freshCrystal, 'hand');
+      if (typeof bot.equip === 'function' && bot.heldItem?.name !== 'end_crystal') {
+        await bot.equip(freshCrystal, 'hand');
+      }
+      if (!isAlive() || isShuttingDown() || bot.heldItem?.name !== 'end_crystal') return false;
 
       const curPos = bot.entity.position;
       const dx = spot.x + 0.5 - curPos.x;
       const dy = spot.y + 1.0 - (curPos.y + 1.62);
       const dz = spot.z + 0.5 - curPos.z;
       const yaw = Math.atan2(-dx, -dz);
-      const pitch = Math.max(-1.45, Math.min(1.45, Math.atan2(dy, Math.max(0.25, Math.hypot(dx, dz)))));
+      const pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(dy, Math.max(0.15, Math.hypot(dx, dz)))));
       setLookTarget(yaw, pitch);
       if (typeof bot.look === 'function') {
         await bot.look(yaw, pitch, true).catch(() => {});
       }
+      await waitOnePhysicsTick(60);
 
-      const placedOk = await placeFaceFastNoHang(obsBlock, new Vec3(0, 1, 0), 130);
-      if (!placedOk && typeof bot.activateBlock === 'function') {
-        await Promise.race([
-          bot.activateBlock(obsBlock, new Vec3(0, 1, 0)),
-          new Promise((r) => setTimeout(r, 90)),
-        ]).catch(() => {});
-      }
+      if (!isAlive() || isShuttingDown() || bot.heldItem?.name !== 'end_crystal') return false;
+      const topFace = new Vec3(0, 1, 0);
+      await placeFaceFastNoHang(obsBlock, topFace, 150, { forceLook: 'ignore' });
 
-      // Bước C: Chờ tối đa 110ms và ĐẬP KÍCH NỔ NGAY để phá Totem đối thủ!
-      for (let waitStep = 0; waitStep < 3; waitStep++) {
-        await new Promise((r) => setTimeout(r, 35));
+      // Bước C: Chờ thực thể End Crystal sinh ra (tối đa ~240ms, có gọi fallback activateBlock nếu server chưa sinh ở nhịp 2) -> ĐẬP KÍCH NỔ NGAY!
+      let triedFallbackSpawn = false;
+      for (let waitStep = 0; waitStep < 8; waitStep++) {
+        await new Promise((r) => setTimeout(r, 30));
         if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
-        const spawned = findDetonatableCrystal(bot.entity.position, target, hasTotem, Date.now());
+        const spawned =
+          findSpawnedCrystalNearSpot(bot.entity.position, spot.x, spot.y, spot.z, hasTotem) ||
+          findDetonatableCrystal(bot.entity.position, target, hasTotem, Date.now());
         if (spawned) {
           try {
+            const pNow = bot.entity.position;
+            const cdx = spawned.position.x - pNow.x;
+            const cdy = spawned.position.y + 0.5 - (pNow.y + 1.62);
+            const cdz = spawned.position.z - pNow.z;
+            const cYaw = Math.atan2(-cdx, -cdz);
+            const cPitch = Math.max(-1.45, Math.min(1.45, Math.atan2(cdy, Math.max(0.2, Math.hypot(cdx, cdz)))));
+            setLookTarget(cYaw, cPitch);
+            if (typeof bot.look === 'function') {
+              await bot.look(cYaw, cPitch, true).catch(() => {});
+            }
             bot.attack(spawned);
+            // Đập bồi nếu ping cao làm thực thể vẫn tồn tại sau 45ms
+            await new Promise((r) => setTimeout(r, 45));
+            if (bot.entities && bot.entities[spawned.id] && isAlive() && !isShuttingDown()) {
+              bot.attack(spawned);
+            }
             detonated = true;
             crystalFailStreak = 0;
             lastLaunchTarget = { id: target.id, at: Date.now() };
             log(
               'PVP',
-              `Hit-Crystal: đặt & kích nổ End Crystal tại (${spot.x}, ${spot.y + 1}, ${spot.z}) phá Totem ${target.username || target.name}!`
+              `Auto-Crystal: đặt & kích nổ End Crystal tại (${spot.x}, ${spot.y + 1}, ${spot.z}) vào ${target.username || target.name}!`
             );
           } catch {
             // ignore
           }
           break;
         }
+        if (waitStep === 2 && !triedFallbackSpawn && bot.heldItem?.name === 'end_crystal') {
+          triedFallbackSpawn = true;
+          if (typeof bot.activateBlock === 'function') {
+            await Promise.race([
+              bot.activateBlock(obsBlock, topFace),
+              new Promise((r) => setTimeout(r, 80)),
+            ]).catch(() => {});
+          } else if (typeof bot.placeEntity === 'function') {
+            await Promise.race([
+              bot.placeEntity(obsBlock, topFace),
+              new Promise((r) => setTimeout(r, 80)),
+            ]).catch(() => {});
+          }
+        }
       }
 
       if (!detonated) {
         crystalFailStreak += 1;
-        crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 4500 : 1800);
+        crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 3200 : 1200);
       }
       return detonated;
     } catch {
       crystalFailStreak += 1;
-      crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 4500 : 1800);
+      crystalBackoffUntil = Date.now() + (crystalFailStreak >= 2 ? 3200 : 1200);
       return false;
     } finally {
+      if (typeof setManualLookLock === 'function') setManualLookLock(false);
       crystalBusy = false;
       if (typeof equipBestWeapon === 'function') {
         Promise.resolve(equipBestWeapon()).catch(() => {});
@@ -2721,7 +3297,7 @@ function createPvpSkillsController(bot, deps) {
 
       // Bước 4: ĐỔI TAY KHỎI GLOWSTONE (rút Kiếm / bất kỳ món nào khác Glowstone) -> bấm kích nổ Mỏ neo!
       if (typeof equipBestWeapon === 'function') {
-        await Promise.resolve(equipBestWeapon()).catch(() => {});
+        await Promise.resolve(equipBestWeapon({ force: true })).catch(() => {});
       }
       if (bot.heldItem?.name === 'glowstone') {
         const nonGlow = (typeof bot.inventory?.items === 'function' ? bot.inventory.items() : []).find(
@@ -2790,23 +3366,52 @@ function createPvpSkillsController(bot, deps) {
       }
     }
 
-    // 0b. KỸ NĂNG PvP: Đang thực hiện thoát mạng nhện hoặc Ninja Bridge -> giữ độc quyền di chuyển & tay cầm!
-    if (cobwebEscapeBusy || ninjaBridgeBusy) {
+    // 0b. KỸ NĂNG PvP: Đang thực hiện thoát mạng nhện, Ninja Bridge hoặc ném Pearl -> giữ độc quyền di chuyển & tay cầm!
+    if (cobwebEscapeBusy || ninjaBridgeBusy || pearlBusy) {
       cancelBowCharge(false);
-      return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
+      return { handledMovement: cobwebEscapeBusy || ninjaBridgeBusy, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
     }
 
     const pos = bot.entity.position;
+    const health = typeof bot.health === 'number' ? bot.health : 20;
+    const hasOffhandTotem = bot.inventory?.slots?.[45]?.name === 'totem_of_undying';
+    const invItems = getInvItemsCached(now);
+    const hasPearl = Boolean(findItemInCachedList(invItems, 'ender_pearl'));
 
     // 0c. KỸ NĂNG PvP CƠ BẢN 1 (CHỈ PvP): Dính mạng nhện -> xả xô nước rửa trôi ngay (và tự múc lại xô)!
-    if (isPlayerTarget && !clutchBusy && !crystalShieldActive && now - lastCobwebEscapeAt >= 650 && findTrappingCobweb(pos)) {
+    if (
+      isPlayerTarget &&
+      skillConfig.cobweb &&
+      !clutchBusy &&
+      !crystalShieldActive &&
+      now - lastCobwebEscapeAt >= 650 &&
+      findTrappingCobweb(pos)
+    ) {
       cancelBowCharge(false);
       void tryEscapeCobwebWithWaterAsync(now);
       return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
     }
 
+    // 0d. ENDER PEARL THOÁT NẠN KHẨN CẤP (CHỈ KHI PvP!): máu nguy hiểm / bị ép sát -> ném Pearl thoát khỏi vùng chết ngay!
+    const escapeHpNoTotem = pvpStyle === 'defensive' ? 10.5 : 8.5;
+    const escapeHpWithTotem = pvpStyle === 'defensive' ? 8.0 : 6.5;
+    if (
+      isPlayerTarget &&
+      skillConfig.pearl &&
+      hasPearl &&
+      !clutchBusy &&
+      !crystalShieldActive &&
+      now - lastPearlAt >= 4500 &&
+      ((!hasOffhandTotem && health <= escapeHpNoTotem && health > 4.5 && dist <= 7.8) ||
+        (health <= escapeHpWithTotem && dist <= 6.2))
+    ) {
+      cancelBowCharge(false);
+      void tryPearlEscapeAsync(target.position, now, { reason: `máu nguy hiểm (${Math.round(health)}/20)` });
+      return { handledMovement: false, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
+    }
+
     const fallDist = getCurrentFallDistance(pos);
-    const maceItem = findItemByName(bot, 'mace');
+    const maceItem = skillConfig.mace ? findItemInCachedList(invItems, 'mace') : null;
 
     // 1. MACE SMASH: CHỈ rút Mace khi đang rơi từ trên xuống mục tiêu nằm DƯỚI CHÂN mình trong tầm đập!
     const readyForMaceSmash =
@@ -2842,7 +3447,7 @@ function createPvpSkillsController(bot, deps) {
       }
     }
 
-    // 3. Khởi động các combo di chuyển / thiết lập Mace / Hit-Crystal / Respawn Anchor / Ninja Bridge / Cung tên:
+    // 3. Khởi động các combo di chuyển / thiết lập Mace / Hit-Crystal / Respawn Anchor / Ninja Bridge / Pearl leo cao / Cung tên:
     const anyHandTrickBusy =
       clutchBusy ||
       crystalBusy ||
@@ -2850,21 +3455,24 @@ function createPvpSkillsController(bot, deps) {
       cobwebBusy ||
       cobwebEscapeBusy ||
       ninjaBridgeBusy ||
+      pearlBusy ||
       windBounceBusy ||
       riptideBusy ||
       crystalShieldActive;
-    const health = typeof bot.health === 'number' ? bot.health : 20;
     const openSkyHere = isOpenToSky(bot, pos.x, Math.floor(pos.y + 0.15), pos.z, 18);
 
-    const hasEndCrystal = Boolean(findItemByName(bot, 'end_crystal'));
-    const hasObsidian = Boolean(findItemByName(bot, 'obsidian'));
+    const hasEndCrystal = skillConfig.crystal && Boolean(findItemInCachedList(invItems, 'end_crystal'));
+    const hasObsidian = skillConfig.crystal && Boolean(findItemInCachedList(invItems, 'obsidian'));
     const hasAnchorAndGlow =
+      skillConfig.crystal &&
       isAnchorExplosiveDimension() &&
-      Boolean(findItemByName(bot, 'respawn_anchor')) &&
-      Boolean(findItemByName(bot, 'glowstone'));
+      Boolean(findItemInCachedList(invItems, 'respawn_anchor')) &&
+      Boolean(findItemInCachedList(invItems, 'glowstone'));
+    const crystalMinCd = pvpStyle === 'crystal' ? 210 : 260;
+    const targetDy = target.position.y - pos.y;
 
     if (!anyHandTrickBusy) {
-      // 3a. Bay cánh Elytra + Pháo hoa đập Mace (chỉ khi đủ Elytra + Firework + Mace, trời thoáng, đủ máu/Totem)
+      // 3a. Bay cánh Elytra + Pháo hoa đập Mace (chỉ khi bật mace, đủ Elytra + Firework + Mace, trời thoáng, đủ máu/Totem)
       if (
         !isPackFight &&
         maceItem &&
@@ -2872,10 +3480,10 @@ function createPvpSkillsController(bot, deps) {
         dist <= 26 &&
         openSkyHere &&
         bot.entity.onGround &&
-        (health > 11 || bot.inventory?.slots?.[45]?.name === 'totem_of_undying') &&
+        (health > 11 || hasOffhandTotem) &&
         now - lastElytraDiveAt >= 9000 &&
-        findItemByName(bot, 'elytra') &&
-        findItemByName(bot, 'firework_rocket')
+        findItemInCachedList(invItems, 'elytra') &&
+        findItemInCachedList(invItems, 'firework_rocket')
       ) {
         cancelBowCharge(false);
         void startElytraMaceDiveAsync(target, now);
@@ -2895,16 +3503,17 @@ function createPvpSkillsController(bot, deps) {
         dist <= 6.5 &&
         bot.entity.onGround &&
         now - lastWindBounceAt >= 4200 &&
-        findItemByName(bot, 'wind_charge')
+        findItemInCachedList(invItems, 'wind_charge')
       ) {
         cancelBowCharge(false);
         void tryWindChargeMaceBounceAsync(target, now);
       } else if (
-        // 3d. Hit-Crystal chuẩn cao thủ phá Totem (nhạy gấp đôi sau khi đánh kiếm + double-tap 320ms!):
+        // 3d. Auto-Crystal / Hit-Crystal phá Totem (nhạy gấp đôi sau khi đánh kiếm + double-tap nhanh!):
+        skillConfig.crystal &&
         (isPlayerTarget || isPackFight) &&
         dist >= 1.8 &&
         dist <= 5.2 &&
-        now - lastCrystalAt >= 320 &&
+        now - lastCrystalAt >= crystalMinCd &&
         (findDetonatableCrystal(pos, target, true, now) ||
           (dist >= 1.85 &&
             now >= crystalBackoffUntil &&
@@ -2916,6 +3525,7 @@ function createPvpSkillsController(bot, deps) {
       } else if (
         // 3e. Respawn Anchor + Glowstone + Self-Shield Block
         isPlayerTarget &&
+        skillConfig.crystal &&
         dist >= 2.2 &&
         dist <= 4.3 &&
         bot.entity.onGround &&
@@ -2925,34 +3535,53 @@ function createPvpSkillsController(bot, deps) {
       ) {
         cancelBowCharge(false);
         void tryAnchorPvpAsync(target, now);
-      } else if (
-        // 3e2. Ninja Bridge PvP (CHỈ PvP với người chơi): đứng → ngồi → đặt → đứng liên tục vượt khe hở áp sát đối thủ!
-        isPlayerTarget &&
-        dist >= 3.4 &&
-        dist <= 18 &&
-        now - lastNinjaBridgeAt >= 450 &&
-        detectPvpNinjaBridgeOpportunity(pos, target)
-      ) {
-        cancelBowCharge(false);
-        const ninjaOpp = detectPvpNinjaBridgeOpportunity(pos, target);
+      } else {
+        // 3e2. Ninja Bridge PvP (CHỈ PvP với người chơi — tính 1 lần duy nhất mỗi tick!)
+        const ninjaOpp =
+          isPlayerTarget && skillConfig.ninja && dist >= 3.2 && dist <= 24 && now - lastNinjaBridgeAt >= 450
+            ? detectPvpNinjaBridgeOpportunity(pos, target)
+            : null;
         if (ninjaOpp) {
+          cancelBowCharge(false);
           void tryPvpNinjaBridgeAsync(target, ninjaOpp, now);
           return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
         }
-      } else if (dist >= 6.2 && dist <= 26.0 && los && tickRangedBowCombat(target, dist, los, now)) {
-        // 3f. Bắn Cung / Nỏ tầm trung-xa đón hướng & bù trọng lực (ưu tiên dùng khi chưa vào tầm chém!)
-      } else if (isPlayerTarget) {
-        if (bowChargeState) cancelBowCharge(true);
-        // 3g. Thủ thuật khác cho PvP với Người chơi: Pearl áp sát, Đinh ba Loyalty tầm xa, Cobweb khóa chân tầm trung
-        if (dist >= 12 && dist <= 28 && now - lastPearlAt >= 6500) {
-          void tryPearlGapCloseAsync(target, dist, now);
-        } else if (dist >= 7.5 && dist <= 18 && now - lastTridentThrowAt >= 3800) {
-          void tryLoyaltyTridentThrowAsync(target, now);
-        } else if (dist >= 2.8 && dist <= 4.0 && now >= cobwebBackoffUntil && now - lastCobwebAt >= 7500) {
-          void tryCobwebTrapAsync(target, dist, now);
+
+        // 3e3. ENDER PEARL LEO CAO (CHỈ KHI PvP!): đối thủ đứng trên cao >= 4.8 block -> ném Pearl leo thẳng lên áp sát!
+        if (
+          isPlayerTarget &&
+          skillConfig.pearl &&
+          hasPearl &&
+          targetDy >= 4.8 &&
+          targetDy <= 24.0 &&
+          dist >= 2.2 &&
+          dist <= 28.0 &&
+          now - lastPearlAt >= 4800 &&
+          (health > 9.5 || hasOffhandTotem)
+        ) {
+          cancelBowCharge(false);
+          void tryPearlClimbAsync(target, now);
+        } else if (
+          skillConfig.bow &&
+          dist >= (pvpStyle === 'bow' ? 4.8 : 6.2) &&
+          dist <= 26.0 &&
+          los &&
+          tickRangedBowCombat(target, dist, los, now)
+        ) {
+          // 3f. Bắn Cung / Nỏ tầm trung-xa đón hướng & bù trọng lực
+        } else if (isPlayerTarget) {
+          if (bowChargeState) cancelBowCharge(true);
+          // 3g. Thủ thuật khác cho PvP với Người chơi: Pearl áp sát, Đinh ba Loyalty tầm xa, Cobweb khóa chân tầm trung
+          if (skillConfig.pearl && hasPearl && dist >= 11.5 && dist <= 28 && now - lastPearlAt >= 6000) {
+            void tryPearlGapCloseAsync(target, dist, now);
+          } else if (dist >= 7.5 && dist <= 18 && now - lastTridentThrowAt >= 3800) {
+            void tryLoyaltyTridentThrowAsync(target, now);
+          } else if (skillConfig.cobweb && dist >= 2.8 && dist <= 4.0 && now >= cobwebBackoffUntil && now - lastCobwebAt >= 7500) {
+            void tryCobwebTrapAsync(target, dist, now);
+          }
+        } else if (bowChargeState) {
+          cancelBowCharge(true);
         }
-      } else if (bowChargeState) {
-        cancelBowCharge(true);
       }
     } else if (bowChargeState) {
       cancelBowCharge(false);
@@ -2969,6 +3598,7 @@ function createPvpSkillsController(bot, deps) {
     const wantCritJump = Boolean(
       isPlayerTarget &&
       !isPackFight &&
+      pvpStyle !== 'crystal' &&
       !inBlastWindow &&
       !bowChargeState &&
       dist >= 1.9 &&
@@ -2984,8 +3614,7 @@ function createPvpSkillsController(bot, deps) {
       wantMaceSmash: false,
       wantAxeBreak: false,
       wantCritJump,
-      handUtilityBusy:
-        clutchBusy || crystalBusy || anchorBusy || cobwebBusy || windBounceBusy || riptideBusy || crystalShieldActive || Boolean(bowChargeState),
+      handUtilityBusy: isHandUtilityBusy(),
     };
   }
 
@@ -2997,9 +3626,19 @@ function createPvpSkillsController(bot, deps) {
     if (!target) return;
     lastLaunchTarget = { id: target.id, at: now };
 
-    if (target.type === 'player' && !crystalBusy && !anchorBusy && !clutchBusy && !crystalShieldActive) {
+    if (
+      skillConfig.crystal &&
+      target.type === 'player' &&
+      !crystalBusy &&
+      !anchorBusy &&
+      !clutchBusy &&
+      !crystalShieldActive &&
+      !ninjaBridgeBusy &&
+      !pearlBusy
+    ) {
       const hasCrystal = Boolean(findItemByName(bot, 'end_crystal'));
-      if (hasCrystal && now >= crystalBackoffUntil && now - lastCrystalAt >= 320) {
+      const minCd = pvpStyle === 'crystal' ? 210 : 260;
+      if (hasCrystal && now >= crystalBackoffUntil && now - lastCrystalAt >= minCd) {
         setTimeout(() => {
           if (!isAlive() || isShuttingDown() || !bot.entity?.position || !target?.position) return;
           void tryCrystalPvpAsync(target, Date.now());
@@ -3021,7 +3660,7 @@ function createPvpSkillsController(bot, deps) {
       log('PVP', `Đã dùng Rìu chặt phá khiên của ${target.username || target.name} — chuyển ngay về vũ khí chính dồn sát thương!`);
       if (typeof equipBestWeapon === 'function') {
         setTimeout(() => {
-          if (isAlive() && !isShuttingDown()) {
+          if (isAlive() && !isShuttingDown() && !isHandUtilityBusy()) {
             Promise.resolve(equipBestWeapon()).catch(() => {});
           }
         }, 70);
@@ -3042,6 +3681,7 @@ function createPvpSkillsController(bot, deps) {
     windBounceBusy = false;
     elytraState = null;
     riptideBusy = false;
+    pearlBusy = false;
     cobwebBusy = false;
     cobwebBackoffUntil = 0;
     cobwebEscapeBusy = false;
@@ -3061,6 +3701,7 @@ function createPvpSkillsController(bot, deps) {
     releaseCrystalShield();
     cancelBowCharge(false);
     targetShieldBrokenUntil.clear();
+    invCacheAt = 0;
   }
 
   function isHandUtilityBusy() {
@@ -3073,6 +3714,7 @@ function createPvpSkillsController(bot, deps) {
       cobwebBusy ||
       cobwebEscapeBusy ||
       ninjaBridgeBusy ||
+      pearlBusy ||
       windBounceBusy ||
       riptideBusy ||
       crystalShieldActive ||
@@ -3091,6 +3733,10 @@ function createPvpSkillsController(bot, deps) {
     tryEscapeCobwebWithWaterAsync,
     detectPvpNinjaBridgeOpportunity,
     tryPvpNinjaBridgeAsync,
+    tryPearlEscapeAsync,
+    tryPearlClimbAsync,
+    tryPearlGapCloseAsync,
+    solvePearlThrowBallistic,
     ensureTotemOffhandUrgent,
     onMeleeHitTarget,
     onAxeHitTarget,
@@ -3099,12 +3745,17 @@ function createPvpSkillsController(bot, deps) {
     findDangerousCrystalThreat,
     findRangedWeaponAndAmmo,
     computeBallisticAim,
+    isCrystalSpaceClearOfEntities,
     findBestCrystalSpot,
     isCrystalBlastSafeForBot,
     isTargetExposedToCrystal,
     tryCrystalPvpAsync,
     findBestAnchorSpot,
     tryAnchorPvpAsync,
+    setPvpStyle,
+    setPvpSkillFlag,
+    getPvpConfig,
+    pruneCaches,
     isHandUtilityBusy,
     isBusy: () => isHandUtilityBusy(),
     reset,

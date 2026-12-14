@@ -122,6 +122,21 @@ const KNOWN_COMMAND_VERBS = new Set([
   'quit',
   'tatbot',
   'disconnect',
+  'kieupvp',
+  'pvpstyle',
+  'style',
+  'tui',
+  'inv',
+  'do',
+  'an',
+  'eat',
+  'hoimau',
+  'macdo',
+  'equip',
+  'ngoi',
+  'crouch',
+  'nhay',
+  'jump',
 ]);
 
 // Danh mục lệnh nguồn duy nhất (Single Source of Truth) cho !help / !hap — luôn tự đồng bộ mọi lệnh của bot!
@@ -134,17 +149,17 @@ const COMMAND_HELP_CATALOG = [
   {
     key: 'items',
     adminOnly: false,
-    line: '[Lệnh 2/4] Đào & Vứt đồ: !dao <block> [số] | !ve [tên] (giao đồ đào) | !vutdo [tên] (vứt đồ không dùng vào bạn)',
+    line: '[Lệnh 2/4] Túi & Đào: !tui (xem đồ) | !an (ăn táo/hồi máu) | !macdo (mặc giáp/vũ khí) | !dao <block> [số] | !ve | !vutdo',
   },
   {
     key: 'core',
     adminOnly: false,
-    line: '[Lệnh 3/4] Điều khiển: !stop / !dung (đứng yên) | !tiep (đi lại) | !trangthai (HP/Totem/PvP) | !help',
+    line: '[Lệnh 3/4] Điều khiển: !stop (đứng yên) | !tiep (đi lại) | !ngoi | !nhay | !trangthai (HP/Totem/PvP) | !help',
   },
   {
     key: 'pvp',
     adminOnly: true,
-    line: '[Lệnh 4/4] Quản trị & PvP: !pvp [on|off] | !danh <tên> | !caidat <langthang|danhquai|ruongspawn> <on|off> | !themchu/!xoachu | !thoat',
+    line: '[Lệnh 4/4] PvP & Cài đặt: !pvp [on|off] | !danh <tên> | !kieupvp <full|kiem|crystal|cung|thu> | !caidat <mục> <on|off> | !thoat',
   },
 ];
 
@@ -473,7 +488,7 @@ function parseCommandText(rawInput, context = {}) {
     return { ok: false, error: 'Cú pháp: !hove (bật/tắt), !hove on [tên] hoặc !hove off.' };
   }
 
-  // 2a3. Cài đặt từ xa (thay trang web — chỉ chủ bot): !caidat <langthang|danhquai|ruongspawn> <on|off>
+  // 2a3. Cài đặt từ xa (thay trang web — chỉ chủ bot): !caidat <langthang|danhquai|ruongspawn|crystal|pearl|ninja|cung|mace|cobweb> <on|off>
   if (verb === 'caidat' || verb === 'config' || verb === 'setting' || verb === 'settings') {
     if (tokens.length === 1) {
       return { ok: true, action: 'setting_status' };
@@ -491,11 +506,30 @@ function parseCommandText(rawInput, context = {}) {
       spawnchest: 'enableSpawnChest',
       ruong: 'enableSpawnChest',
     };
-    const settingKey = keyMap[keyNorm];
+    const pvpSkillMap = {
+      crystal: 'crystal',
+      endcrystal: 'crystal',
+      phao: 'crystal',
+      pearl: 'pearl',
+      ngoc: 'pearl',
+      enderpearl: 'pearl',
+      ninja: 'ninja',
+      ninjabridge: 'ninja',
+      cau: 'ninja',
+      cung: 'bow',
+      bow: 'bow',
+      mace: 'mace',
+      chuy: 'mace',
+      cobweb: 'cobweb',
+      mangnhen: 'cobweb',
+      tonhen: 'cobweb',
+    };
+    const settingKey = keyMap[keyNorm] || pvpSkillMap[keyNorm];
+    const isPvpSkill = Boolean(!keyMap[keyNorm] && pvpSkillMap[keyNorm]);
     if (!settingKey) {
       return {
         ok: false,
-        error: 'Mục cài đặt không hợp lệ. Dùng: !caidat <langthang|danhquai|ruongspawn> <on|off>',
+        error: 'Mục cài đặt hợp lệ: langthang, danhquai, ruongspawn, crystal, pearl, ninja, cung, mace, cobweb.',
       };
     }
     if (tokens.length < 3) {
@@ -506,10 +540,10 @@ function parseCommandText(rawInput, context = {}) {
     }
     const valNorm = stripDiacriticsLower(tokens[2]);
     if (valNorm === 'on' || valNorm === 'bat' || valNorm === 'mo' || valNorm === 'true' || valNorm === '1') {
-      return { ok: true, action: 'setting', settingKey, settingLabel: keyNorm, enabled: true };
+      return { ok: true, action: 'setting', settingKey, settingLabel: keyNorm, isPvpSkill, enabled: true };
     }
     if (valNorm === 'off' || valNorm === 'tat' || valNorm === 'false' || valNorm === '0') {
-      return { ok: true, action: 'setting', settingKey, settingLabel: keyNorm, enabled: false };
+      return { ok: true, action: 'setting', settingKey, settingLabel: keyNorm, isPvpSkill, enabled: false };
     }
     return {
       ok: false,
@@ -662,6 +696,27 @@ function parseCommandText(rawInput, context = {}) {
       return { ok: false, error: 'Tên mục tiêu không hợp lệ (3–16 ký tự chữ, số hoặc _).' };
     }
     return { ok: true, action: 'pvp_attack', targetPlayer };
+  }
+
+  // 4d. Chọn kiểu đánh PvP (!kieupvp <full|kiem|crystal|cung|thu>) & lệnh tiện ích Mod TouchSMP (!tui, !an, !macdo, !ngoi, !nhay)
+  if (verb === 'kieupvp' || verb === 'pvpstyle' || verb === 'style') {
+    const styleArg = tokens[1] ? stripDiacriticsLower(tokens[1]) : null;
+    return { ok: true, action: 'pvp_style', styleName: styleArg };
+  }
+  if (verb === 'tui' || verb === 'inv' || verb === 'do') {
+    return { ok: true, action: 'inventory_summary' };
+  }
+  if (verb === 'an' || verb === 'eat' || verb === 'hoimau') {
+    return { ok: true, action: 'force_eat' };
+  }
+  if (verb === 'macdo' || verb === 'equip') {
+    return { ok: true, action: 'force_equip' };
+  }
+  if (verb === 'ngoi' || verb === 'crouch') {
+    return { ok: true, action: 'toggle_sneak' };
+  }
+  if (verb === 'nhay' || verb === 'jump') {
+    return { ok: true, action: 'quick_jump' };
   }
 
   // 5. Đi tới tọa độ (!goto x z | !goto x y z | !toado x [y] z)
@@ -1051,20 +1106,79 @@ function createCommandEngine(bot, deps) {
     }
   }
 
+  let manualSneakActive = false;
+  let lastKnownPlayersPruneAt = 0;
+
   function updateKnownPlayers() {
     if (!bot.players) return;
-    for (const [name, p] of Object.entries(bot.players)) {
+    const now = Date.now();
+    for (const name in bot.players) {
       if (!name || name === bot.username) continue;
+      const p = bot.players[name];
       if (p && p.entity && p.entity.position) {
         lastKnownPlayerPositions.set(name.toLowerCase(), {
           name,
           x: p.entity.position.x,
           y: p.entity.position.y,
           z: p.entity.position.z,
-          seenAt: Date.now(),
+          seenAt: now,
         });
       }
     }
+    // Giới hạn kích thước bản đồ vị trí người chơi để không phình RAM trên Render 512MB
+    if (lastKnownPlayerPositions.size > 40 && now - lastKnownPlayersPruneAt >= 30000) {
+      lastKnownPlayersPruneAt = now;
+      for (const [key, entry] of lastKnownPlayerPositions.entries()) {
+        if (now - (entry.seenAt || 0) > 300000) {
+          lastKnownPlayerPositions.delete(key);
+        }
+      }
+      while (lastKnownPlayerPositions.size > 40) {
+        const oldestKey = lastKnownPlayerPositions.keys().next().value;
+        if (!oldestKey) break;
+        lastKnownPlayerPositions.delete(oldestKey);
+      }
+    }
+  }
+
+  function summarizeInventoryForMod() {
+    const hpVal = typeof bot.health === 'number' ? Math.round(bot.health) : 20;
+    let totem = 0;
+    let gapple = 0;
+    let pearl = 0;
+    let crystal = 0;
+    let obs = 0;
+    let blocks = 0;
+    try {
+      const items = bot.inventory && typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it || !it.name) continue;
+        const c = Number(it.count || 0);
+        if (it.name === 'totem_of_undying') totem += c;
+        else if (it.name === 'golden_apple' || it.name === 'enchanted_golden_apple') gapple += c;
+        else if (it.name === 'ender_pearl') pearl += c;
+        else if (it.name === 'end_crystal') crystal += c;
+        else if (it.name === 'obsidian') obs += c;
+        else if (
+          it.name === 'cobblestone' ||
+          it.name === 'cobbled_deepslate' ||
+          it.name === 'stone' ||
+          it.name === 'dirt' ||
+          it.name === 'netherrack' ||
+          it.name.endsWith('_planks')
+        ) {
+          blocks += c;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const emptySlots =
+      bot.inventory && typeof bot.inventory.emptySlotCount === 'function'
+        ? bot.inventory.emptySlotCount()
+        : 0;
+    return `HP: ${hpVal} | Totem: ${totem} | Táo: ${gapple} | Ngọc: ${pearl} | Crys: ${crystal} | Obs: ${obs} | Block: ${blocks} | Trống: ${emptySlots}`;
   }
 
   function findOnlinePlayerEntry(nameHint) {
@@ -1534,12 +1648,39 @@ function createCommandEngine(bot, deps) {
 
       if (parsed.action === 'setting_status') {
         const cfg = typeof getRuntimeConfig === 'function' ? getRuntimeConfig() : {};
-        const msg = `Cài đặt: langthang=${cfg.enableWander ? 'ON' : 'OFF'} | danhquai=${cfg.enableMobCombat ? 'ON' : 'OFF'} | ruongspawn=${cfg.enableSpawnChest ? 'ON' : 'OFF'}`;
+        const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+        const pvpCfg = surv?.getPvpConfig?.();
+        const sk = pvpCfg?.skills || {};
+        const pvpSummary = pvpCfg
+          ? ` | PvP(${pvpCfg.style}): crys=${sk.crystal ? 'ON' : 'OFF'} pearl=${sk.pearl ? 'ON' : 'OFF'} ninja=${sk.ninja ? 'ON' : 'OFF'} cung=${sk.bow ? 'ON' : 'OFF'} mace=${sk.mace ? 'ON' : 'OFF'}`
+          : '';
+        const msg = `langthang=${cfg.enableWander ? 'ON' : 'OFF'} danhquai=${cfg.enableMobCombat ? 'ON' : 'OFF'} ruong=${cfg.enableSpawnChest ? 'ON' : 'OFF'}${pvpSummary}`;
         log('CMD', msg);
         return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
       }
 
       if (parsed.action === 'setting') {
+        if (parsed.isPvpSkill) {
+          const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+          if (!surv || typeof surv.setPvpSkillFlag !== 'function') {
+            return { ok: false, error: 'Bộ kỹ năng PvP chưa sẵn sàng.' };
+          }
+          const okSet = surv.setPvpSkillFlag(parsed.settingKey, parsed.enabled);
+          if (!okSet) {
+            return { ok: false, error: `Không tìm thấy kỹ năng PvP "${parsed.settingLabel}".` };
+          }
+          const skillLabels = {
+            crystal: 'Đặt/nổ Crystal & Anchor',
+            pearl: 'Ném Ngọc Ender (chỉ khi PvP)',
+            ninja: 'Đặt block Ninja Bridge',
+            bow: 'Bắn Cung/Nỏ tầm xa',
+            mace: 'Đập Chùy Mace',
+            cobweb: 'Đặt mạng nhện/bẫy PvP',
+          };
+          const msg = `PvP: Đã ${parsed.enabled ? 'BẬT' : 'TẮT'} ${skillLabels[parsed.settingKey] || parsed.settingKey}.`;
+          log('CONFIG', `${msg} (từ ${sender || 'Web Console'}).`);
+          return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+        }
         if (typeof setRuntimeSetting === 'function') {
           setRuntimeSetting(parsed.settingKey, parsed.enabled);
         }
@@ -1694,7 +1835,12 @@ function createCommandEngine(bot, deps) {
     }
 
     // Lệnh PvP: CHỈ QUẢN TRỊ VIÊN (Web Console hoặc COMMAND_OWNERS)
-    if (parsed.action === 'pvp_toggle' || parsed.action === 'pvp_mode' || parsed.action === 'pvp_attack') {
+    if (
+      parsed.action === 'pvp_toggle' ||
+      parsed.action === 'pvp_mode' ||
+      parsed.action === 'pvp_attack' ||
+      parsed.action === 'pvp_style'
+    ) {
       const auth = isAdminAuthorizedForPvp(fromChat, sender);
       if (!auth.ok) {
         log('PVP', `Từ chối lệnh PvP từ ${sender || 'không rõ'}: ${auth.error}`);
@@ -1704,6 +1850,35 @@ function createCommandEngine(bot, deps) {
       const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
       if (!surv) {
         return { ok: false, error: 'Bộ chiến đấu PvP chưa sẵn sàng.' };
+      }
+
+      if (parsed.action === 'pvp_style') {
+        if (!parsed.styleName) {
+          const cur = surv.getPvpConfig?.();
+          return {
+            ok: true,
+            rawWhisper: true,
+            bypassWhisperThrottle: true,
+            message: `Kiểu PvP hiện tại: ${cur?.style || 'full'} (chọn: full | kiem | crystal | cung | thu)`,
+          };
+        }
+        const applied = surv.setPvpStyle?.(parsed.styleName);
+        if (!applied) {
+          return {
+            ok: false,
+            bypassWhisperThrottle: true,
+            error: `Kiểu "${parsed.styleName}" không hợp lệ. Chọn: full, kiem, crystal, cung hoặc thu.`,
+          };
+        }
+        const styleDesc = {
+          full: 'Full kỹ năng (Kiếm + Crystal + Ngọc + Cung + Mace + Ninja)',
+          sword: 'Thuần Kiếm/Rìu (tắt Crystal & Ngọc)',
+          crystal: 'Ưu tiên Crystal/Anchor (tăng tốc đặt nổ, đứng chắc chân)',
+          bow: 'Ưu tiên Cung/Nỏ tầm xa + giữ khoảng cách',
+          defensive: 'Phòng thủ chắc (ăn Táo & thoát sớm, giữ Totem)',
+        };
+        const msg = `Kiểu PvP: ${applied} — ${styleDesc[applied] || applied}.`;
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
       }
 
       if (parsed.action === 'pvp_toggle' || parsed.action === 'pvp_mode') {
@@ -1764,6 +1939,80 @@ function createCommandEngine(bot, deps) {
           message: `Đã khóa mục tiêu PvP toàn lực vào ${found.name}! Gõ !stop để dừng.`,
         };
       }
+    }
+
+    // Các lệnh tiện ích nhanh hỗ trợ Mod TouchSMP (!tui, !an, !macdo, !ngoi, !nhay)
+    if (parsed.action === 'inventory_summary') {
+      const msg = summarizeInventoryForMod();
+      log('CMD', msg);
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+    }
+
+    if (parsed.action === 'force_eat') {
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      if (!surv || typeof surv.forceEatNow !== 'function') {
+        return { ok: false, error: 'Bộ sinh tồn chưa sẵn sàng để ăn.' };
+      }
+      const res = surv.forceEatNow();
+      if (!res.ok) {
+        return { ok: false, bypassWhisperThrottle: true, error: res.reason };
+      }
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: `Đang ăn ${res.itemName} để hồi máu/đói ngay!`,
+      };
+    }
+
+    if (parsed.action === 'force_equip') {
+      const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+      if (!surv || typeof surv.equipBestArmorAndGear !== 'function') {
+        return { ok: false, error: 'Bộ trang bị chưa sẵn sàng.' };
+      }
+      void surv.equipBestArmorAndGear({ includeWeapon: true });
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: 'Đã tự động mặc giáp, vũ khí và Totem/Khiên mạnh nhất trong túi!',
+      };
+    }
+
+    if (parsed.action === 'toggle_sneak') {
+      manualSneakActive = !manualSneakActive;
+      try {
+        bot.setControlState('sneak', manualSneakActive);
+      } catch {
+        // ignore
+      }
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: manualSneakActive ? 'Đã BẬT ngồi (Shift).' : 'Đã TẮT ngồi (đứng thẳng).',
+      };
+    }
+
+    if (parsed.action === 'quick_jump') {
+      try {
+        bot.setControlState('jump', true);
+        setTimeout(() => {
+          try {
+            bot.setControlState('jump', false);
+          } catch {
+            // ignore
+          }
+        }, 240);
+      } catch {
+        // ignore
+      }
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: 'Đã nhảy lên 1 nhịp!',
+      };
     }
 
     if (parsed.action === 'tpa') {
@@ -1898,7 +2147,9 @@ function createCommandEngine(bot, deps) {
       const hpVal = typeof bot.health === 'number' ? Math.round(bot.health) : 20;
       const totemVal = countTotemsInInventory();
       const pvpOn = Boolean(surv?.isPvpModeEnabled?.());
-      const hudPrefix = `HP: ${hpVal} | Totem: ${totemVal} | PvP: ${pvpOn ? 'ON' : 'OFF'}`;
+      const pvpStyle = surv?.getPvpConfig?.()?.style || 'full';
+      const styleTag = pvpOn ? ` | Kiểu: ${pvpStyle}` : '';
+      const hudPrefix = `HP: ${hpVal} | Totem: ${totemVal} | PvP: ${pvpOn ? 'ON' : 'OFF'}${styleTag}`;
       if (!activeTask) {
         const msg = `${hudPrefix} | Tự do (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)})`;
         log('CMD', msg);
@@ -3737,7 +3988,7 @@ function createCommandEngine(bot, deps) {
     return Boolean(
       digBusy ||
       (pathExecutor && pathExecutor.isDigging()) ||
-      (activeTask && activeTask.type === 'mine' && activeTask.state === 'searching')
+      (activeTask && activeTask.type === 'mine' && activeTask.state !== 'delivering')
     );
   }
 
