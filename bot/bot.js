@@ -14,6 +14,7 @@ const {
 const { createPathExecutor } = require('./pathExecutor');
 const { createGoalEngine, isPoiBlockName, FRIENDLY_ANIMALS } = require('./goalEngine');
 const { createAreaSensor } = require('./areaSensor');
+const { digBlockReliably } = require('./digHelper');
 const {
   normalizeAngle,
   getBlockSafe,
@@ -590,7 +591,7 @@ function getPreferredToolCategoryForBlock(block) {
   ) {
     return 'hoe';
   }
-  if (n.includes('wool') || n === 'cobweb') {
+  if (n.includes('wool')) {
     return 'shears';
   }
   return null;
@@ -614,7 +615,7 @@ async function equipBestToolForBlock(bot, block) {
   let bestTool = null;
   let bestScore = -1;
 
-  // 1. Ưu tiên công cụ khớp đúng loại vật liệu (pickaxe/shovel/axe/hoe/shears) + điểm Efficiency
+  // 1. Ưu tiên công cụ khớp đúng loại vật liệu (pickaxe/shovel/axe/hoe/shears/sword) + điểm Efficiency
   if (category === 'shears') {
     const shears = items.find((it) => it && it.name === 'shears');
     if (shears) {
@@ -643,6 +644,14 @@ async function equipBestToolForBlock(bot, block) {
           bestScore = sc;
           bestTool = it;
         }
+      }
+    }
+    // Với mạng nhện (cobweb): ưu tiên Kiếm trước, nếu không có Kiếm mới dùng Kéo (shears) dự phòng!
+    if (!bestTool && block.name === 'cobweb') {
+      const shears = items.find((it) => it && it.name === 'shears');
+      if (shears) {
+        bestTool = shears;
+        bestScore = 40;
       }
     }
   }
@@ -1219,7 +1228,20 @@ function attachSmartBehaviors(bot) {
             if (toolInfo.toolName && bot.heldItem?.name !== toolInfo.toolName) {
               await equipBestToolForBlock(bot, b);
             }
-            await bot.dig(b, true);
+            const digRes = await digBlockReliably(bot, b, {
+              isAlive: () => alive,
+              isShuttingDown: () => shuttingDown,
+              getBlockSafe,
+              isPassableBlock,
+              setManualLookLock: (v) => { manualLookLock = Boolean(v); },
+              shouldAbort: () => !alive || shuttingDown,
+              hardMaxMs: 28000,
+              maxAttempts: 2,
+            });
+            if (!digRes.broken) {
+              digFailed = true;
+              break;
+            }
             await sleep(randomInt(110, 200));
           } catch {
             digFailed = true;

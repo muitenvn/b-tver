@@ -13,6 +13,7 @@ const {
 } = require('./navigation3d');
 const { hasPlaceableBlock } = require('./blockPlacer');
 const { selectBestClutchItem, hasZeroDamageMlgItem } = require('./pvpSkills');
+const { digBlockReliably } = require('./digHelper');
 
 // =============================================================================
 // Bộ thực thi lộ trình 3D hợp nhất (Unified 3D Path Executor):
@@ -333,33 +334,25 @@ function createPathExecutor(bot, deps) {
         }
         if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
 
-        const center = new Vec3(bc.x + 0.5, bc.y + 0.5, bc.z + 0.5);
-        await bot.lookAt(center, true).catch(() => {});
-
-        // Giới hạn cứng 5.5s mỗi khối để không bao giờ treo vĩnh viễn nếu server có vùng bảo vệ
-        let digOk = false;
-        try {
-          await Promise.race([
-            bot.dig(blk, true),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('dig_timeout')), 5500)),
-          ]);
-          digOk = true;
-        } catch {
-          if (typeof bot.stopDigging === 'function') {
-            try {
-              bot.stopDigging();
-            } catch {
-              // ignore
-            }
-          }
-          digOk = false;
-        }
+        // Đào liên tục đúng thời gian thực của công cụ + biên độ TPS server (không cắt ngang nửa chừng!)
+        const digRes = await digBlockReliably(bot, blk, {
+          isAlive,
+          isShuttingDown,
+          getBlockSafe,
+          isPassableBlock,
+          setManualLookLock,
+          shouldAbort: () => myToken !== actionToken || !isAlive() || isShuttingDown(),
+          hardMaxMs: 28000,
+          maxAttempts: 2,
+        });
 
         if (myToken !== actionToken) return;
 
         const afterBlk = getBlockSafe(bot, bc.x, bc.y, bc.z);
-        if (!digOk && afterBlk && !isPassableBlock(afterBlk)) {
-          markDigBlocked(bc.x, bc.y, bc.z, 15000);
+        if (!digRes.broken && afterBlk && !isPassableBlock(afterBlk)) {
+          if (!digRes.aborted) {
+            markDigBlocked(bc.x, bc.y, bc.z, 15000);
+          }
           lastActionResult = { ok: false, at: Date.now(), action: wp.action };
           onComplete?.(false);
           return;

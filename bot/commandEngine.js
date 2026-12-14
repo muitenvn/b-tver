@@ -21,6 +21,7 @@
  *     - !trangthai / !status: báo cáo tiến độ lệnh đang chạy
  */
 
+const { digBlockReliably } = require('./digHelper');
 const {
   normalizeAngle,
   getBlockSafe,
@@ -311,6 +312,17 @@ function collectUnusedItemsToDump(bot) {
     } else if ((it.name === 'slime_block' || it.name === 'scaffolding' || it.name === 'twisting_vines' || it.name === 'ladder') && !keptTier1Mlg) {
       keepSet.add(it);
       keptTier1Mlg = true;
+    }
+  }
+
+  if (!keptWater && !keptSnow) {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name || keepSet.has(it)) continue;
+      if (it.name === 'bucket') {
+        keepSet.add(it);
+        break;
+      }
     }
   }
 
@@ -2985,7 +2997,6 @@ function createCommandEngine(bot, deps) {
       const toolInfo = await equipBestToolForBlock(bot, fresh);
       const center = bp.offset(0.5, 0.5, 0.5);
       await bot.lookAt(center, false);
-      await new Promise((r) => setTimeout(r, 90 + Math.floor(Math.random() * 110)));
 
       if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) return;
 
@@ -2997,7 +3008,24 @@ function createCommandEngine(bot, deps) {
         await equipBestToolForBlock(bot, checkAgain);
       }
 
-      await bot.dig(checkAgain, true);
+      const digRes = await digBlockReliably(bot, checkAgain, {
+        isAlive,
+        isShuttingDown,
+        getBlockSafe,
+        isPassableBlock,
+        setManualLookLock,
+        shouldAbort: () => !isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId,
+        hardMaxMs: 30000,
+        maxAttempts: 2,
+      });
+
+      if (!digRes.broken) {
+        if (!digRes.aborted) {
+          unreachableBlocks.set(key, Date.now() + 25000);
+          log('CMD', `Không đào được ${activeTask?.blockName || 'block'} tại (${bp.x}, ${bp.y}, ${bp.z}) (${digRes.reason || 'bị cản'}). Đang tìm khối khác...`);
+        }
+        return;
+      }
 
       if (activeTask && activeTask.id === taskId) {
         activeTask.brokenCount = (activeTask.brokenCount || 0) + 1;

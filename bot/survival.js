@@ -86,6 +86,21 @@ const TOXIC_OR_LETHAL_MOBS = new Set([
   'vex',
 ]);
 
+// Quái TRUNG LẬP (Enderman, Piglin, Iron Golem, Sói...): KHÔNG tự ý chọc khi hiền hòa,
+// nhưng nếu chúng nổi giận tấn công bot thì kích hoạt đánh trả tự vệ ngay!
+const NEUTRAL_RETALIATE_MOBS = new Set([
+  'enderman',
+  'zombified_piglin',
+  'piglin',
+  'iron_golem',
+  'wolf',
+  'polar_bear',
+  'bee',
+  'goat',
+  'panda',
+  'llama',
+]);
+
 const IMMEDIATE_DANGER_MOBS = new Set([
   ...EXTREME_AVOID_MOBS,
   ...RANGED_HOSTILES,
@@ -870,8 +885,44 @@ function createSurvivalController(bot, deps) {
     return bodyguardOwnerName;
   }
 
+  // Ghi nhớ quái trung lập (Enderman, Zombified Piglin, Iron Golem...) vừa tấn công bot để đánh trả tự vệ
+  const aggroNeutralMobUntil = new Map();
+
+  function isAggroNeutralMob(entity, now = Date.now()) {
+    if (!entity || !entity.name || !NEUTRAL_RETALIATE_MOBS.has(entity.name)) return false;
+    const exp = aggroNeutralMobUntil.get(entity.id) || 0;
+    return exp > now;
+  }
+
+  function markClosestNeutralMobAttacker(pos, now = Date.now()) {
+    if (!pos || !bot.entities) return null;
+    let closest = null;
+    let bestDist = 5.6;
+    for (const id in bot.entities) {
+      const e = bot.entities[id];
+      if (!e || e === bot.entity || !e.position || !e.name) continue;
+      if (!NEUTRAL_RETALIATE_MOBS.has(e.name)) continue;
+      const d = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
+      const dy = Math.abs(e.position.y - pos.y);
+      const reachLimit = e.name === 'enderman' ? 5.6 : 4.8;
+      if (d <= reachLimit && dy <= 3.8 && d < bestDist) {
+        bestDist = d;
+        closest = e;
+      }
+    }
+    if (closest) {
+      const wasActive = (aggroNeutralMobUntil.get(closest.id) || 0) > now;
+      aggroNeutralMobUntil.set(closest.id, now + 22000);
+      if (!wasActive) {
+        log('COMBAT', `Bị ${closest.name} tấn công (cách ${bestDist.toFixed(1)} block) — kích hoạt đánh trả tự vệ!`);
+      }
+    }
+    return closest;
+  }
+
   function clearActiveMobTarget() {
     activeMobId = null;
+    aggroNeutralMobUntil.clear();
     clearChasePath();
   }
 
@@ -987,6 +1038,11 @@ function createSurvivalController(bot, deps) {
             releaseShield();
             log('COMBAT', 'Khiên bị đối thủ cầm rìu phá (vô hiệu hóa 5 giây) — không đỡ nữa, chuyển né di chuyển!');
           }
+        }
+
+        // Nếu vừa bị quái trung lập (Enderman, Zombified Piglin, Iron Golem...) đập trúng -> đánh trả tự vệ ngay!
+        if (bot.entity?.position) {
+          markClosestNeutralMobAttacker(bot.entity.position, now);
         }
 
         // Chế độ PvP phản công (!pvp): ai đụng bot là quật lại — trừ quản trị viên đang Sáng tạo và trừ chủ đang Hộ vệ!
@@ -1682,7 +1738,8 @@ function createSurvivalController(bot, deps) {
 
     const distToGoal = Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z);
     const dyToGoal = Math.abs((targetPos.y ?? pos.y) - pos.y);
-    const isCloseMeleeLos = keepAimAtTarget && distToGoal <= 5.5 && dyToGoal <= 1.2;
+    const isDiggingPath = Boolean(pathExecutor && typeof pathExecutor.isDigging === 'function' && pathExecutor.isDigging());
+    const isCloseMeleeLos = keepAimAtTarget && distToGoal <= (isDiggingPath ? 3.5 : 5.5) && dyToGoal <= 1.2;
 
     if (isCloseMeleeLos && pathExecutor && pathExecutor.isBusy()) {
       pathExecutor.abortCurrentAction();
@@ -2007,22 +2064,25 @@ function createSurvivalController(bot, deps) {
   function findClosestImmediateThreat(maxMeleeDist = 8.5, maxRangedDist = 16.5) {
     if (!bot.entity || !bot.entity.position) return null;
     const pos = bot.entity.position;
+    const now = Date.now();
     let closest = null;
     let bestEffectiveDist = Infinity;
-    for (const id of Object.keys(bot.entities)) {
+    for (const id in bot.entities) {
       const e = bot.entities[id];
       if (!e || e === bot.entity || !e.position || !e.name) continue;
       const isCreeper = e.name === 'creeper';
       const isExtreme = EXTREME_AVOID_MOBS.has(e.name);
       const isHazardEnt = HAZARD_ENTITIES.has(e.name);
       const isRanged = RANGED_HOSTILES.has(e.name);
-      const isMelee = MELEE_HOSTILES.has(e.name);
+      const isAggroNeutral = isAggroNeutralMob(e, now);
+      const isMelee = MELEE_HOSTILES.has(e.name) || isAggroNeutral;
       if (!isCreeper && !isExtreme && !isHazardEnt && !isRanged && !isMelee) continue;
 
       const d = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
       const dy = Math.abs(e.position.y - pos.y);
-      const limit = isExtreme ? 16.5 : isHazardEnt ? 5.2 : isRanged ? maxRangedDist : maxMeleeDist;
-      const maxDy = isRanged || isExtreme ? 6.5 : 3.5;
+      const meleeLimit = isAggroNeutral && e.name === 'enderman' ? Math.max(maxMeleeDist, 14.0) : maxMeleeDist;
+      const limit = isExtreme ? 16.5 : isHazardEnt ? 5.2 : isRanged ? maxRangedDist : meleeLimit;
+      const maxDy = isRanged || isExtreme || (isAggroNeutral && e.name === 'enderman') ? 6.5 : 3.5;
       if (d > limit || dy > maxDy) continue;
       if (isRanged && d > 11.5 && !hasLineOfSightToEntity(pos, e)) continue;
 
@@ -2257,15 +2317,22 @@ function createSurvivalController(bot, deps) {
         continue;
       }
 
-      if (MELEE_HOSTILES.has(e.name)) {
+      const isAggroNeutral = isAggroNeutralMob(e, now);
+      if (MELEE_HOSTILES.has(e.name) || isAggroNeutral) {
         const isBaby = Boolean(e.isBaby || (typeof e.height === 'number' && e.height < 1.2));
         const isDangerousMelee =
-          e.name === 'vindicator' || e.name === 'wither_skeleton' || e.name === 'cave_spider' || e.name === 'vex';
-        // Quái tốc độ cao bám chân (Zombie con, Nhện, Nhện hang, Vex) cần xử lý trước trong trận đánh đông!
+          e.name === 'vindicator' ||
+          e.name === 'wither_skeleton' ||
+          e.name === 'cave_spider' ||
+          e.name === 'vex' ||
+          e.name === 'enderman' ||
+          e.name === 'iron_golem';
+        // Quái tốc độ cao bám chân (Zombie con, Nhện, Nhện hang, Vex, Enderman dịch chuyển) cần xử lý trước!
         const isFastDisruptor =
-          isBaby || e.name === 'spider' || e.name === 'cave_spider' || e.name === 'vex';
-        const detectRadius = isDangerousMelee ? 9.5 : 8.0;
-        if (dist <= detectRadius && dyAbs <= 3.8) {
+          isBaby || e.name === 'spider' || e.name === 'cave_spider' || e.name === 'vex' || e.name === 'enderman';
+        const detectRadius = isAggroNeutral && e.name === 'enderman' ? 14.0 : isDangerousMelee ? 9.5 : 8.0;
+        const detectDy = isAggroNeutral && e.name === 'enderman' ? 6.0 : 3.8;
+        if (dist <= detectRadius && dyAbs <= detectDy) {
           const los = dist <= 7.0 ? hasLineOfSightToEntity(pos, e) : true;
           const entry = {
             entity: e,
@@ -2275,6 +2342,7 @@ function createSurvivalController(bot, deps) {
             isFastDisruptor,
             isRanged: false,
             isDangerousMelee,
+            isAggroNeutral,
             los,
             unreachable: unreachableTargets.has(e.id),
             score:
@@ -2283,6 +2351,7 @@ function createSurvivalController(bot, deps) {
               (dist <= 3.4 ? 22 : 0) +
               (isFastDisruptor ? (dist <= 5.0 ? 13 : 7) : 0) +
               (isDangerousMelee ? 10 : 0) +
+              (isAggroNeutral ? 14 : 0) +
               (los ? 4 : -14),
           };
           meleeClose.push(entry);
@@ -3227,6 +3296,8 @@ function createSurvivalController(bot, deps) {
 
       if (isPlayerTarget && pvpRetaliateTargetName && targetDisplayName.toLowerCase() === pvpRetaliateTargetName.toLowerCase()) {
         pvpRetaliateUntil = now + 30000;
+      } else if (aggroNeutralMobUntil.has(target.id)) {
+        aggroNeutralMobUntil.set(target.id, now + 22000);
       }
 
       if (isCreeperTarget) {
@@ -3262,6 +3333,11 @@ function createSurvivalController(bot, deps) {
       if (creeperCloseSince.size > 16) {
         for (const [k, ts] of creeperCloseSince.entries()) {
           if (now - ts > 10000) creeperCloseSince.delete(k);
+        }
+      }
+      if (aggroNeutralMobUntil.size > 0) {
+        for (const [k, exp] of aggroNeutralMobUntil.entries()) {
+          if (now >= exp) aggroNeutralMobUntil.delete(k);
         }
       }
       pvpSkills.pruneCaches(now);
@@ -3367,7 +3443,7 @@ function createSurvivalController(bot, deps) {
       pvpRetaliateUntil = 0;
       lastPlayerSwingAt.clear();
       releaseShield();
-      pvpSkills.reset();
+      pvpSkills.reset({ preserveBucketScoop: true });
       clearChasePath();
     }
     log(
@@ -3397,7 +3473,7 @@ function createSurvivalController(bot, deps) {
     activeMobId = null;
     lastPlayerSwingAt.clear();
     releaseShield();
-    pvpSkills.reset();
+    pvpSkills.reset({ preserveBucketScoop: true });
     clearChasePath();
     if (had && reason) {
       log('PVP', reason);
@@ -3422,6 +3498,7 @@ function createSurvivalController(bot, deps) {
     corneredFightUntil = 0;
     creeperRetreatUntil = 0;
     creeperCloseSince.clear();
+    aggroNeutralMobUntil.clear();
     wTapUntil = 0;
     postHitBackUntil = 0;
     lastKnownHealth = typeof bot.health === 'number' ? bot.health : 20;
@@ -3448,6 +3525,7 @@ function createSurvivalController(bot, deps) {
     corneredFightUntil = 0;
     creeperRetreatUntil = 0;
     creeperCloseSince.clear();
+    aggroNeutralMobUntil.clear();
     wTapUntil = 0;
     postHitBackUntil = 0;
     clearChasePath();
