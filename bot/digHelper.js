@@ -246,10 +246,34 @@ async function digBlockReliably(bot, block, options = {}) {
         return { ok: false, broken: false, aborted: true };
       }
       const timeoutMs = Math.min(hardMaxMs, Math.max(2500, timing.holdMs + 1500));
-      await Promise.race([
-        bot.dig(block, true),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('dig_timeout')), timeoutMs)),
-      ]);
+      let fallbackAbortTimer = null;
+      let fallbackAborted = false;
+      try {
+        await Promise.race([
+          bot.dig(block, true),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('dig_timeout')), timeoutMs)),
+          new Promise((_, reject) => {
+            fallbackAbortTimer = setInterval(() => {
+              if (!isAlive() || isShuttingDown() || shouldAbort()) {
+                fallbackAborted = true;
+                if (typeof bot.stopDigging === 'function') {
+                  try {
+                    bot.stopDigging();
+                  } catch {
+                    // ignore
+                  }
+                }
+                reject(new Error('dig_aborted'));
+              }
+            }, 45);
+          }),
+        ]);
+      } finally {
+        if (fallbackAbortTimer) clearInterval(fallbackAbortTimer);
+      }
+      if (fallbackAborted) {
+        return { ok: false, broken: false, aborted: true, reason: 'aborted' };
+      }
       const stillThere = isBlockStillPresent(bot, pos, originalType, getBlockSafe, isPassableBlock);
       return { ok: !stillThere, broken: !stillThere, reason: stillThere ? 'not_broken' : 'broken' };
     } catch (err) {
@@ -259,6 +283,9 @@ async function digBlockReliably(bot, block, options = {}) {
         } catch {
           // ignore
         }
+      }
+      if (err?.message === 'dig_aborted') {
+        return { ok: false, broken: false, aborted: true, reason: 'aborted' };
       }
       return { ok: false, broken: false, reason: err?.message || 'dig_error' };
     } finally {
@@ -455,7 +482,7 @@ async function digBlockReliably(bot, block, options = {}) {
           if (curEye && curEye.distanceTo(new Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)) > 5.35) {
             cancelOnServer('moved_out_of_reach');
           }
-        }, 60);
+        }, 45);
 
         const sendFinish = () => {
           if (settled) return;

@@ -634,22 +634,24 @@ function getWeaponBaseCooldownMs(heldItemName) {
  */
 function computeOptimalHitboxAim(pos, target, isBaby) {
   const eyeX = pos.x;
-  const eyeY = pos.y + 1.62;
+  const eyeY = pos.y + (typeof pos.eyeHeight === 'number' ? pos.eyeHeight : 1.62);
   const eyeZ = pos.z;
 
   const vx = Math.max(-0.22, Math.min(0.22, target.velocity?.x || 0));
+  const rawVy = typeof target.velocity?.y === 'number' ? target.velocity.y : 0;
+  const vy = target.onGround === true || Math.abs(rawVy) < 0.04 ? 0 : Math.max(-0.35, Math.min(0.35, rawVy));
   const vz = Math.max(-0.22, Math.min(0.22, target.velocity?.z || 0));
-  // Dự đoán nhẹ vị trí sau ~1.5 tick (75ms) để bù trễ mạng hợp lệ
+  // Dự đoán nhẹ vị trí 3D sau ~1.5 tick (kể cả trục Y khi đối thủ nhảy/rơi!) để bù trễ mạng hợp lệ
   const predX = target.position.x + vx * 1.5;
-  const predY = target.position.y;
+  const predY = target.position.y + vy * 1.35;
   const predZ = target.position.z + vz * 1.5;
 
   const halfW = 0.27;
   const height = isBaby ? 0.92 : (typeof target.height === 'number' && target.height > 0.5 ? target.height : 1.9);
 
-  // Kẹp tia mắt vào bề mặt gần nhất trên hộp AABB của quái
+  // Kẹp tia mắt vào bề mặt gần nhất trên hộp AABB của mục tiêu (hỗ trợ đầy đủ góc nhìn thẳng lên/xuống ±87° theo trục Y!)
   const aimX = Math.max(predX - halfW, Math.min(predX + halfW, eyeX));
-  const aimY = Math.max(predY + 0.22, Math.min(predY + height - 0.14, eyeY));
+  const aimY = Math.max(predY + 0.18, Math.min(predY + height - 0.12, eyeY));
   const aimZ = Math.max(predZ - halfW, Math.min(predZ + halfW, eyeZ));
 
   const dx = aimX - eyeX;
@@ -659,10 +661,11 @@ function computeOptimalHitboxAim(pos, target, isBaby) {
   const surfaceDist3D = Math.hypot(dx, dy, dz);
 
   return {
-    aimYaw: Math.atan2(-dx, -dz),
-    aimPitch: Math.max(-1.05, Math.min(1.05, Math.atan2(dy, Math.max(0.25, horizDist)))),
+    aimYaw: horizDist < 0.04 ? 0 : Math.atan2(-dx, -dz),
+    aimPitch: Math.max(-1.52, Math.min(1.52, Math.atan2(dy, Math.max(0.08, horizDist)))),
     surfaceDist3D,
     centerHorizDist: Math.hypot(predX - pos.x, predZ - pos.z),
+    dySigned: target.position.y - pos.y,
   };
 }
 
@@ -818,6 +821,8 @@ function createSurvivalController(bot, deps) {
   let creeperRetreatUntil = 0;
   const creeperCloseSince = new Map();
   let wTapUntil = 0;
+  let sprintResetUntil = 0;
+  let critJumpAirStartAt = 0;
   let postHitBackUntil = 0;
   let shieldBlockingUntil = 0;
   let shieldCooldownUntil = 0;
@@ -2161,7 +2166,8 @@ function createSurvivalController(bot, deps) {
         new Promise((_, reject) => setTimeout(() => reject(new Error('eat_timeout')), 3200)),
       ]);
       log('FOOD', `Đã ăn xong ${foodItem.name} (độ no: ${bot.food}/20, máu: ${Math.round(bot.health ?? 20)}/20).`);
-      nextEatRetryAt = Date.now() + 1800;
+      const hpAfterEat = typeof bot.health === 'number' ? bot.health : 20;
+      nextEatRetryAt = Date.now() + (isInActivePvp() && hpAfterEat <= 12 ? 650 : 1800);
       return true;
     } catch {
       try {
@@ -2169,7 +2175,8 @@ function createSurvivalController(bot, deps) {
       } catch {
         // ignore
       }
-      nextEatRetryAt = Date.now() + 2600;
+      const hpOnFail = typeof bot.health === 'number' ? bot.health : 20;
+      nextEatRetryAt = Date.now() + (isInActivePvp() && hpOnFail <= 12 ? 1100 : 2600);
       return false;
     } finally {
       isEating = false;
@@ -3018,10 +3025,10 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // 6. Ngắm chính xác vào bề mặt AABB mục tiêu kèm dự đoán vận tốc 1.5 tick
+    // 6. Ngắm chính xác vào bề mặt AABB mục tiêu kèm dự đoán vận tốc 3D (X, Y, Z) & đầy đủ góc ngẩng/cúi ±87°
     const aim = computeOptimalHitboxAim(pos, target, isBaby);
     const aimYaw = normalizeAngle(aim.aimYaw + randomBetween(-0.015, 0.015));
-    const aimPitch = Math.max(-1.05, Math.min(1.05, aim.aimPitch + randomBetween(-0.012, 0.012)));
+    const aimPitch = Math.max(-1.52, Math.min(1.52, aim.aimPitch + randomBetween(-0.012, 0.012)));
     const targetDyAbsPre = Math.abs(target.position.y - pos.y);
     const los = dist <= 1.35 && targetDyAbsPre <= 0.9 ? true : hasLineOfSightToEntity(pos, target);
 
@@ -3094,6 +3101,11 @@ function createSurvivalController(bot, deps) {
     // 7. Điều khiển chân chuẩn PvP (chỉ chạy thẳng Sprint-Strafe/đấu cận chiến khi cùng cao độ; mục tiêu còn đứng cao hơn -> giữ lộ trình leo 3D để không lách rơi khỏi cầu thang!)
     const targetAboveDy = target.position.y - pos.y;
     const needVerticalClimb = targetAboveDy > 1.15 || (!bot.entity.onGround && targetAboveDy > 0.75);
+    const botVy = typeof bot.entity?.velocity?.y === 'number' ? bot.entity.velocity.y : 0;
+    const inFluid = Boolean(bot.entity?.isInWater || bot.entity?.isInLava);
+    if (bot.entity.onGround || inFluid) {
+      critJumpAirStartAt = 0;
+    }
     if (!los || aim.surfaceDist3D > 3.05 || needVerticalClimb) {
       clearShieldIfAttackReady(now);
       if ((isRangedTarget || isPlayerTarget) && los && targetDyAbs <= 1.35 && !needVerticalClimb) {
@@ -3165,7 +3177,7 @@ function createSurvivalController(bot, deps) {
       }
     } else if (isPlayerTarget) {
       // CHÂN PvP NGƯỜI CHƠI CHỦ ĐỘNG 100% — KHÔNG BAO GIỜ ĐỨNG YÊN 1 TICK NÀO!
-      // Liên tục strafe vòng cung quanh đối thủ + áp sát chủ động + W-tap sprint-reset + Crit Jump chuẩn đấu kiếm 1.9+!
+      // Liên tục strafe vòng cung quanh đối thủ + W-tap sprint-reset chuẩn (nhả sprint ~75ms sau đòn) + Crit Jump chuẩn 1.9+!
       clearChasePath();
       const leftYaw = normalizeAngle(bot.entity.yaw + Math.PI / 2);
       const rightYaw = normalizeAngle(bot.entity.yaw - Math.PI / 2);
@@ -3179,8 +3191,27 @@ function createSurvivalController(bot, deps) {
       const goLeft = combatStrafeDir < 0 && leftSafe;
       const goRight = combatStrafeDir > 0 && rightSafe;
 
-      const wTapping = now < wTapUntil;
-      if (dist < 1.95) {
+      const inSprintReset = now < sprintResetUntil;
+      const wTapping = !inSprintReset && now < wTapUntil;
+      const preparingCritDescent =
+        !bot.entity.onGround &&
+        !inFluid &&
+        botVy < -0.05 &&
+        now - lastAttackAt >= nextAttackCooldownMs * 0.8;
+      const steepElevationFight = Math.abs(targetAboveDy) >= 1.25;
+
+      if (steepElevationFight) {
+        // Đánh lệch trục Y (đối thủ đứng cao hơn hoặc thấp hơn >= 1.25 block):
+        // TUYỆT ĐỐI không lùi theo khoảng cách ngang 2D < 1.95 (sẽ tụt khỏi mép/mất tầm với dọc)!
+        bot.setControlState('back', false);
+        bot.setControlState('forward', dist > 1.25 && isDirectionSafeStep(bot, pos, bot.entity.yaw, 0.9, false).safe);
+        bot.setControlState('sprint', false);
+      } else if (inSprintReset) {
+        // W-tap sprint-reset chuẩn Java: nhả sprint ~1.5 tick sau cú chém để cú chém tiếp theo tiếp tục đẩy lùi tối đa!
+        bot.setControlState('sprint', false);
+        bot.setControlState('forward', dist > 2.55);
+        bot.setControlState('back', now < postHitBackUntil && dist < 2.05);
+      } else if (dist < 1.95) {
         // Quá sát dính người -> lùi nhẹ + lách vòng để giữ góc chém và tránh đối thủ xuyên qua sau lưng
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
@@ -3189,17 +3220,21 @@ function createSurvivalController(bot, deps) {
         // Hơi giãn cự ly -> LUÔN tiến áp sát + sprint-strafe, không bao giờ đứng đực chờ wTap!
         bot.setControlState('back', false);
         bot.setControlState('forward', true);
-        bot.setControlState('sprint', !shieldActive);
+        bot.setControlState('sprint', !shieldActive && !preparingCritDescent);
       } else {
         // Vùng combo vàng 1.95–2.45 block: W-tap nhịp nhàng + tiến nhẹ nếu không lách ngang được
-        bot.setControlState('back', now < postHitBackUntil && dist < 2.25);
-        bot.setControlState('forward', wTapping || (!goLeft && !goRight));
-        bot.setControlState('sprint', wTapping && !shieldActive);
+        bot.setControlState('back', now < postHitBackUntil && dist < 2.2);
+        bot.setControlState('forward', wTapping || (!goLeft && !goRight) || dist > 2.25);
+        bot.setControlState('sprint', !shieldActive && !preparingCritDescent && (wTapping || dist > 2.28));
       }
-      bot.setControlState('left', goLeft);
-      bot.setControlState('right', goRight);
+      bot.setControlState('left', !steepElevationFight && goLeft);
+      bot.setControlState('right', !steepElevationFight && goRight);
 
-      if (trickState.wantCritJump && now - lastAttackAt >= nextAttackCooldownMs * 0.68) {
+      if (trickState.wantCritJump && !steepElevationFight && now - lastAttackAt >= nextAttackCooldownMs * 0.65) {
+        critJumpAirStartAt = now;
+        triggerShortJump(210);
+      } else if (targetAboveDy > 1.2 && aim.surfaceDist3D > 2.55 && aim.surfaceDist3D <= 3.3 && bot.entity.onGround) {
+        // Nhảy chém với lên đối thủ đứng trên bậc cao!
         triggerShortJump(210);
       }
     } else if (dist < minSafeDist || now < postHitBackUntil) {
@@ -3226,23 +3261,52 @@ function createSurvivalController(bot, deps) {
       bot.setControlState('right', finalStrafe === 1);
     }
 
-    // 8. Tung đòn chuẩn xác tuyệt đối (Mace Smash khi rơi xuống mục tiêu dưới chân, Rìu phá khiên, Sweeping Cleave, W-tap!)
+    // 8. Tung đòn chuẩn xác tuyệt đối (Mace Smash, Rìu phá khiên không bị race, Crit 1.5x đúng pha rơi, Sweeping Cleave, W-tap!)
     const yawErr = Math.abs(normalizeAngle(aimYaw - bot.entity.yaw));
     const pitchErr = Math.abs(aimPitch - bot.entity.pitch);
     const macePriorityStrike = Boolean(trickState.wantMaceSmash);
+    const axeBreakStrike = Boolean(trickState.wantAxeBreak);
+    const holdingAxe = Boolean(bot.heldItem?.name && bot.heldItem.name.endsWith('_axe'));
+    const waitingForAxeEquip = axeBreakStrike && !holdingAxe;
+
+    const effectiveCooldownMs = Math.min(nextAttackCooldownMs, getWeaponBaseCooldownMs(bot.heldItem?.name) + 28);
     const cooldownReady = macePriorityStrike
       ? now - lastAttackAt >= 320
-      : now - lastAttackAt >= nextAttackCooldownMs && now >= targetFirstSwingAt;
-    const maxYawAllowed = macePriorityStrike ? 0.82 : isPlayerTarget ? 0.75 : 0.62;
-    const maxPitchAllowed = macePriorityStrike ? 0.9 : isPlayerTarget ? 0.85 : 0.68;
+      : axeBreakStrike
+        ? now - lastAttackAt >= 280
+        : now - lastAttackAt >= effectiveCooldownMs && now >= targetFirstSwingAt;
+    const steepPitchFight = Math.abs(targetAboveDy) >= 1.25;
+    const maxYawAllowed = macePriorityStrike ? 0.82 : isPlayerTarget ? (steepPitchFight ? 1.1 : 0.75) : 0.62;
+    const maxPitchAllowed = macePriorityStrike ? 0.95 : isPlayerTarget ? (steepPitchFight ? 1.05 : 0.85) : 0.68;
     const legalReach = macePriorityStrike ? 3.15 : isPlayerTarget ? 3.02 : maxLegalSurfaceReach;
+
+    // Đang nhảy Crit Jump mà vẫn đang bay LÊN (vy >= -0.05) -> nén lại ~2-4 tick đợi rơi xuống để kích hoạt Crit 1.5x thật!
+    const isDescendingForCrit = Boolean(
+      isPlayerTarget &&
+      !bot.entity.onGround &&
+      !inFluid &&
+      botVy < -0.05 &&
+      !macePriorityStrike &&
+      !axeBreakStrike
+    );
+    const holdForCritApex = Boolean(
+      isPlayerTarget &&
+      !macePriorityStrike &&
+      !axeBreakStrike &&
+      !bot.entity.onGround &&
+      !inFluid &&
+      critJumpAirStartAt > 0 &&
+      now - critJumpAirStartAt < 340 &&
+      botVy >= -0.05 &&
+      aim.surfaceDist3D <= 2.88
+    );
 
     // CHỐT CHẶN AN TOÀN VŨ KHÍ:
     // Tuyệt đối không vung cục Obsidian / End Crystal / Cobweb / Block / Táo đánh người khi trong túi đang có Kiếm/Rìu!
     const heldWeaponScore = getWeaponScore(bot.heldItem);
     const holdingWrongItemWithBetterWeapon =
       !macePriorityStrike &&
-      !trickState.wantAxeBreak &&
+      !axeBreakStrike &&
       heldWeaponScore === 0 &&
       hasBetterWeaponThanHeld();
 
@@ -3252,6 +3316,8 @@ function createSurvivalController(bot, deps) {
 
     if (
       !handUtilityBusy &&
+      !waitingForAxeEquip &&
+      !holdForCritApex &&
       !holdingWrongItemWithBetterWeapon &&
       los &&
       aim.surfaceDist3D <= legalReach &&
@@ -3263,16 +3329,26 @@ function createSurvivalController(bot, deps) {
       lastAttackAt = now;
       nextAttackCooldownMs = computeNextCooldownMs();
 
-      // Trong đánh bầy khi cầm KIẾM: tắt sprint ngay nhịp chém trên mặt đất để Minecraft Java kích hoạt CHÉM QUÉT (Sweeping Attack) hất cả cụm!
-      // Trong 1v1 hoặc cầm rìu: W-tap bật sprint đúng nhịp đánh để tối đa lực đẩy lùi!
+      // - Đánh bầy cầm KIẾM: tắt sprint để kích hoạt Sweeping Attack
+      // - Đang rơi Crit Hit trong PvP: BẮT BUỘC tắt sprint trước khi đánh để Minecraft Java tính Critical Hit 1.5x!
+      // - Đánh mặt đất 1v1: bật sprint lúc chạm để kích hoạt Sprint-Knockback, rồi nhả sprint 75ms ngay sau đòn (W-tap thật)!
+      let triggerGroundSprintReset = false;
       if (isPackFight && loadout.isSword) {
         try {
           bot.setControlState('sprint', false);
         } catch {
           // ignore
         }
-      } else if (!macePriorityStrike && dist >= (isRangedTarget ? 1.6 : 1.95)) {
-        wTapUntil = now + 115;
+      } else if (isDescendingForCrit) {
+        critJumpAirStartAt = 0;
+        try {
+          bot.setControlState('sprint', false);
+        } catch {
+          // ignore
+        }
+      } else if (!macePriorityStrike && !axeBreakStrike && dist >= (isRangedTarget ? 1.6 : 1.95)) {
+        wTapUntil = now + 185;
+        triggerGroundSprintReset = isPlayerTarget && Boolean(bot.entity.onGround);
         try {
           bot.setControlState('back', false);
           bot.setControlState('forward', true);
@@ -3284,10 +3360,14 @@ function createSurvivalController(bot, deps) {
 
       try {
         bot.attack(target);
+        if (triggerGroundSprintReset) {
+          sprintResetUntil = now + 75;
+          bot.setControlState('sprint', false);
+        }
         pvpSkills.onMeleeHitTarget(target, now);
         if (macePriorityStrike) {
           log('PVP', `Tung đòn đập Chùy MACE SMASH vào ${targetDisplayName} từ trên không!`);
-        } else if (trickState.wantAxeBreak) {
+        } else if (axeBreakStrike) {
           pvpSkills.onAxeHitTarget(target, now);
         }
       } catch {
@@ -3500,6 +3580,8 @@ function createSurvivalController(bot, deps) {
     creeperCloseSince.clear();
     aggroNeutralMobUntil.clear();
     wTapUntil = 0;
+    sprintResetUntil = 0;
+    critJumpAirStartAt = 0;
     postHitBackUntil = 0;
     lastKnownHealth = typeof bot.health === 'number' ? bot.health : 20;
     lastDamagedAt = 0;
@@ -3527,6 +3609,8 @@ function createSurvivalController(bot, deps) {
     creeperCloseSince.clear();
     aggroNeutralMobUntil.clear();
     wTapUntil = 0;
+    sprintResetUntil = 0;
+    critJumpAirStartAt = 0;
     postHitBackUntil = 0;
     clearChasePath();
   }
