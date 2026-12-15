@@ -42,6 +42,14 @@ const REALISTIC_VIEW_DISTANCES = [
   { value: 12, weight: 15 },
 ];
 
+// Trên máy chủ giới hạn tài nguyên (như Render Free 0.1 vCPU / 512MB RAM):
+// hạ tầm nhìn xuống 4-6 chunk để tránh bão chunk làm đơ vòng lặp và rớt keep_alive (ECONNRESET)
+const LOW_RESOURCE_VIEW_DISTANCES = [
+  { value: 4, weight: 40 },
+  { value: 5, weight: 40 },
+  { value: 6, weight: 20 },
+];
+
 const TEXTURE_PACK_RESULTS = {
   SUCCESSFULLY_LOADED: 0,
   DECLINED: 1,
@@ -121,9 +129,10 @@ function createVanillaSessionProfile(overrides = {}) {
     ? overrides.locale.trim().toLowerCase()
     : pickWeighted(REALISTIC_LOCALES);
 
-  const viewDistance = Number.isInteger(overrides.viewDistance) && overrides.viewDistance >= 4 && overrides.viewDistance <= 32
+  const lowResource = Boolean(overrides.lowResource);
+  const viewDistance = Number.isInteger(overrides.viewDistance) && overrides.viewDistance >= 2 && overrides.viewDistance <= 32
     ? overrides.viewDistance
-    : pickWeighted(REALISTIC_VIEW_DISTANCES);
+    : pickWeighted(lowResource ? LOW_RESOURCE_VIEW_DISTANCES : REALISTIC_VIEW_DISTANCES);
 
   // Người chơi thật chỉnh thanh chuột theo từng nấc 1% (0.38 -> 0.62 tương đương 76% -> 124%)
   const mouseSensitivity = typeof overrides.mouseSensitivity === 'number' && Number.isFinite(overrides.mouseSensitivity)
@@ -160,6 +169,7 @@ function createVanillaSessionProfile(overrides = {}) {
     brand,
     locale,
     viewDistance,
+    lowResource,
     chat: 'enabled',
     chatFlags: 0,
     colorsEnabled: true,
@@ -679,9 +689,11 @@ function attachProtocolStealth(bot, profile, deps = {}) {
     }
 
     // 8. Kẹp an toàn `chunk_batch_received.chunksPerTick` trong biên chuẩn Vanilla `[0.01, 64.0]`
+    // Trên Render Free (lowResource): giới hạn tối đa 4 chunk/tick để server không dồn bão chunk làm nghẽn CPU 0.1 vCPU!
     if (name === 'chunk_batch_received' && params) {
       const rawRate = Number(params.chunksPerTick);
-      const safeRate = Number.isFinite(rawRate) ? Math.max(0.01, Math.min(64.0, rawRate)) : 2.0;
+      const maxRate = profile.lowResource ? 4.0 : 64.0;
+      const safeRate = Number.isFinite(rawRate) ? Math.max(0.01, Math.min(maxRate, rawRate)) : 2.0;
       if (safeRate !== rawRate) {
         stats.chunkBatchClamped += 1;
       }

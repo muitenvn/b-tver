@@ -738,7 +738,8 @@ async function createServer() {
       state: latestModState,
     });
 
-    const child = spawn(process.execPath, ['--max-old-space-size=256', botScriptPath], {
+    const botHeapMb = process.env.RENDER === 'true' ? 200 : 256;
+    const child = spawn(process.execPath, [`--max-old-space-size=${botHeapMb}`, botScriptPath], {
       cwd: path.resolve(__dirname, 'bot'),
       shell: false,
       env: {

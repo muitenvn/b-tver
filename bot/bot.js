@@ -1,5 +1,14 @@
 'use strict';
 
+const dns = require('node:dns');
+try {
+  if (typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder('ipv4first');
+  }
+} catch {
+  // ignore
+}
+
 const mineflayer = require('mineflayer');
 const mc = require('minecraft-protocol');
 const { createSurvivalController } = require('./survival');
@@ -32,6 +41,8 @@ const {
   isDirectionSafeStep,
   findPath3D,
   pickSmartSurfaceWaypoint,
+  inspectUnderwaterCeiling,
+  findUnderwaterAirEscape,
   findBestShoreDirection,
   rankSmartCarveDirections,
 } = require('./navigation3d');
@@ -74,6 +85,8 @@ const CONFIG = {
   enableChatCommands: parseBool(process.env.ENABLE_CHAT_COMMANDS, true),
   commandOwners: parseOwnerList(process.env.COMMAND_OWNERS || ''),
   enableSpawnChest: parseBool(process.env.ENABLE_SPAWN_CHEST, true),
+  lowResourceMode:
+    parseBool(process.env.RENDER, false) || parseBool(process.env.LOW_CPU_MODE, false),
 };
 
 if (CONFIG.maxAttackSec < CONFIG.minAttackSec) {
@@ -1337,10 +1350,14 @@ function attachSmartBehaviors(bot) {
     normalizeAngle,
     probeColumn3D,
     isOpenToSky,
+    inspectUnderwaterCeiling,
+    findUnderwaterAirEscape,
     findBestShoreDirection,
     isDirectionSafeStep,
     findPath3D,
     carveEscapeStep3D,
+    equipBestToolForBlock,
+    digBlockReliably,
     pathExecutor,
     blockPlacer,
     isDiggingBusy: () =>
@@ -1889,27 +1906,48 @@ function attachSmartBehaviors(bot) {
       return;
     }
 
-    // 1. Tự bơi và tìm bờ thoáng trời gần nhất (kể cả khi chìm sâu hoặc kẹt dưới mái che ngầm)
+    // 1. Tự bơi và tìm bờ thoáng trời gần nhất (kể cả khi chìm sâu hoặc có vật cản trên đầu)
+    // Nếu phản xạ thoát ngạt / đập trần dưới nước của survivalController đang xử lý -> nhường quyền tuyệt đối, không ghi đè!
+    if (survivalController.isUnderwaterEscaping?.()) {
+      clearActivePath();
+      return;
+    }
+
     const feetBlock = getBlockSafe(bot, pos.x, pos.y, pos.z);
     const headBlock = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
-    const aboveHeadBlock = getBlockSafe(bot, pos.x, pos.y + 2, pos.z);
     const headSubmerged = isWaterBlock(headBlock);
     const inWater = Boolean(bot.entity.isInWater || isWaterBlock(feetBlock) || headSubmerged);
 
     if (inWater) {
-      const ceilingBlocked = Boolean(
-        aboveHeadBlock && !isPassableBlock(aboveHeadBlock) && !isWaterBlock(aboveHeadBlock)
-      );
+      const ceilInfo = inspectUnderwaterCeiling(bot, pos);
+      const escapePlan = ceilInfo.overheadCeiling
+        ? findUnderwaterAirEscape(bot, pos, bot.entity.yaw)
+        : null;
+      const needDive = Boolean(escapePlan && escapePlan.found && escapePlan.needDive);
+      const needRise = Boolean(escapePlan && escapePlan.found && escapePlan.needRise && !ceilInfo.immediateCeiling);
+      const shouldJump = needDive ? false : ceilInfo.overheadCeiling ? needRise : true;
+
       clearActivePath();
       bot.setControlState('sneak', false);
       bot.setControlState('sprint', false);
       bot.setControlState('back', false);
       bot.setControlState('left', false);
       bot.setControlState('right', false);
-      bot.setControlState('jump', !ceilingBlocked);
+      bot.setControlState('jump', shouldJump);
       bot.setControlState('forward', true);
-      targetYaw = findBestShoreDirection(bot, pos, bot.entity.yaw);
-      targetPitch = headSubmerged && !ceilingBlocked ? 0.34 : 0.06;
+      targetYaw =
+        escapePlan && escapePlan.found
+          ? escapePlan.targetYaw
+          : findBestShoreDirection(bot, pos, bot.entity.yaw);
+      targetPitch = needDive
+        ? -0.38
+        : ceilInfo.overheadCeiling
+          ? needRise
+            ? 0.28
+            : 0.0
+          : headSubmerged
+            ? 0.34
+            : 0.06;
       return;
     }
 
@@ -2622,22 +2660,28 @@ function attachSmartBehaviors(bot) {
     cachedGridZ = null;
 
     phase = 'walk';
-    // Đồng bộ chính xác 20 TPS (50ms) cho xoay nhìn & phản xạ chiến đấu, 100ms cho dò đường/di chuyển
-    wanderInterval = setInterval(tickWanderSensor, 100);
-    lookInterval = setInterval(tickSmoothLook, 50);
-    combatFastInterval = setInterval(tickCombatFast, 50);
+    // Trên Render Free (0.1 vCPU): giãn nhẹ nhịp phụ để vòng lặp luôn rảnh trả lời gói keep_alive kịp thời, tránh ECONNRESET!
+    const wanderMs = CONFIG.lowResourceMode ? 145 : 100;
+    const lookMs = CONFIG.lowResourceMode ? 65 : 50;
+    const combatMs = CONFIG.lowResourceMode ? 60 : 50;
+    const mapMs = CONFIG.lowResourceMode ? 8000 : 5000;
+    const modTelemetryMs = CONFIG.lowResourceMode ? 1500 : 1000;
+
+    wanderInterval = setInterval(tickWanderSensor, wanderMs);
+    lookInterval = setInterval(tickSmoothLook, lookMs);
+    combatFastInterval = setInterval(tickCombatFast, combatMs);
 
     if (CONFIG.enableAttack) {
       scheduleNextAttack();
     }
 
-    // Phát bản đồ 2D siêu nhẹ ở mức 0.2 lần/giây (mỗi 5 giây 1 lần) để tiết kiệm CPU tối đa
+    // Phát bản đồ 2D siêu nhẹ để tiết kiệm CPU tối đa
     emitMapSnapshot2D();
-    mapTelemetryInterval = setInterval(emitMapSnapshot2D, 5000);
+    mapTelemetryInterval = setInterval(emitMapSnapshot2D, mapMs);
 
-    // Phát trạng thái Mod Bridge siêu nhẹ (diff-throttled mỗi 1 giây) để Mod cập nhật HUD thời gian thực
+    // Phát trạng thái Mod Bridge siêu nhẹ (diff-throttled) để Mod cập nhật HUD thời gian thực
     emitModStateTelemetry(true);
-    modTelemetryInterval = setInterval(() => emitModStateTelemetry(false), 1000);
+    modTelemetryInterval = setInterval(() => emitModStateTelemetry(false), modTelemetryMs);
 
     // Tự đồng bộ báo lại cho chủ Mod TouchSMP đang online sau khi vào game / hồi sinh
     if (modSpawnSyncTimer) clearTimeout(modSpawnSyncTimer);
@@ -2706,9 +2750,19 @@ function attachSmartBehaviors(bot) {
 // =============================================================================
 function runBotSession(username) {
   return new Promise((resolve) => {
-    log('CONNECT', `Đang kết nối tới ${CONFIG.host}:${CONFIG.port} (v${CONFIG.version}) với tên "${username}"...`);
+    log(
+      'CONNECT',
+      `Đang kết nối tới ${CONFIG.host}:${CONFIG.port} (v${CONFIG.version}) với tên "${username}"${CONFIG.lowResourceMode ? ' [Chế độ nhẹ Render]' : ''}...`
+    );
 
-    const sessionProfile = createVanillaSessionProfile();
+    const sessionProfile = createVanillaSessionProfile({
+      lowResource: CONFIG.lowResourceMode,
+    });
+    const sessionStartedAt = Date.now();
+    let spawnedOnce = false;
+    let lastKeepAliveAt = 0;
+    let lastSocketErrorCode = null;
+
     const bot = mineflayer.createBot({
       host: CONFIG.host,
       port: CONFIG.port,
@@ -2717,19 +2771,21 @@ function runBotSession(username) {
       auth: 'offline',
       ...sessionProfile.toCreateBotOptions(),
       respawn: false,
-      checkTimeoutInterval: 30000,
+      // Nới ngưỡng timeout trên Render Free (0.1 vCPU) để không tự ngắt khi gặp đợt tải chunk nặng
+      checkTimeoutInterval: CONFIG.lowResourceMode ? 60000 : 45000,
     });
 
     // Gắn lớp chuẩn hóa gói tin Vanilla ngay trước bắt tay Configuration/Play để không lọt gói tin đặc trưng của Mineflayer
     const protocolStealth = attachProtocolStealth(bot, sessionProfile, { log });
     bot._protocolStealth = protocolStealth;
 
-    // Tối ưu hóa TCP độ trễ thấp: tắt thuật toán Nagle (TCP_NODELAY) & bật KeepAlive để đẩy gói tin tức thì
+    // Tối ưu hóa TCP độ trễ thấp & giữ kết nối NAT trên Render không bị cắt khi yên lặng
+    const keepAliveDelayMs = CONFIG.lowResourceMode ? 10000 : 15000;
     const tuneSocketLowLatency = (sock) => {
       if (!sock) return;
       try {
         if (typeof sock.setNoDelay === 'function') sock.setNoDelay(true);
-        if (typeof sock.setKeepAlive === 'function') sock.setKeepAlive(true, 15000);
+        if (typeof sock.setKeepAlive === 'function') sock.setKeepAlive(true, keepAliveDelayMs);
       } catch {
         // ignore
       }
@@ -2739,7 +2795,13 @@ function runBotSession(username) {
       bot._client.on('connect', () => {
         tuneSocketLowLatency(bot._client?.socket);
       });
+      bot._client.on('keep_alive', () => {
+        lastKeepAliveAt = Date.now();
+      });
     }
+    bot.once('spawn', () => {
+      spawnedOnce = true;
+    });
 
     activeBot = bot;
     const cleanupBehaviors = attachSmartBehaviors(bot);
@@ -2752,7 +2814,14 @@ function runBotSession(username) {
       cleanupBehaviors();
       protocolStealth.cleanup();
       if (activeBot === bot) activeBot = null;
-      resolve(reason);
+      const durationMs = Math.max(0, Date.now() - sessionStartedAt);
+      resolve({
+        reason,
+        durationMs,
+        spawnedOnce,
+        lastSocketErrorCode,
+        lastKeepAliveAgoMs: lastKeepAliveAt > 0 ? Math.max(0, Date.now() - lastKeepAliveAt) : null,
+      });
     }
 
     function handleKickReason(source, rawReason) {
@@ -2789,7 +2858,13 @@ function runBotSession(username) {
     }
 
     bot.on('error', (err) => {
-      log('WARN', `Lỗi socket/bot: ${err?.message || err}`);
+      if (err && typeof err.code === 'string') {
+        lastSocketErrorCode = err.code;
+      }
+      const aliveSec = ((Date.now() - sessionStartedAt) / 1000).toFixed(1);
+      const kaHint =
+        lastKeepAliveAt > 0 ? ` | keep_alive cuối cách ${Math.round((Date.now() - lastKeepAliveAt) / 1000)}s` : '';
+      log('WARN', `Lỗi socket/bot (${aliveSec}s${spawnedOnce ? ', đã vào game' : ', chưa kịp vào game'}${kaHint}): ${err?.message || err}`);
     });
 
     bot.on('end', (reason) => {
@@ -2807,11 +2882,17 @@ async function main() {
     ? generateRealisticUsername()
     : sanitizeUsername(CONFIG.customUsername);
 
-  log('CONFIG', `Host: ${CONFIG.host}:${CONFIG.port} | Version: ${CONFIG.version} | Thời gian: ${CONFIG.playMinutes} phút`);
+  log(
+    'CONFIG',
+    `Host: ${CONFIG.host}:${CONFIG.port} | Version: ${CONFIG.version} | Thời gian: ${CONFIG.playMinutes} phút${CONFIG.lowResourceMode ? ' | Chế độ nhẹ Render: BẬT' : ''}`
+  );
   log(
     'CONFIG',
     `Username: ${sessionUsername} (${CONFIG.randomUsername ? 'ngẫu nhiên' : 'tùy chỉnh'}) | Attack: ${CONFIG.enableAttack} (${CONFIG.minAttackSec}s-${CONFIG.maxAttackSec}s) | Wander3D+Escape: ${CONFIG.enableWander} | Zombie20x4x20: ${CONFIG.enableMobCombat} | Respawn: ${CONFIG.enableRespawn}`
   );
+
+  let lastServerConfirmedOnlineAt = 0;
+  let consecutiveQuickDrops = 0;
 
   while (!shuttingDown && !fatalExit) {
     if (getRemainingSessionMs() <= 5000) {
@@ -2819,37 +2900,54 @@ async function main() {
       break;
     }
 
-    // Bước 1: Dò server bằng mc.ping mỗi 30–60 giây
-    let serverReady = false;
-    while (!serverReady && !shuttingDown && !fatalExit) {
-      try {
-        log('PING', `Đang kiểm tra trạng thái máy chủ ${CONFIG.host}:${CONFIG.port}...`);
-        const pingRes = await pingServerOnce(CONFIG.host, CONFIG.port, CONFIG.version);
-        const status = evaluateServerPing(pingRes);
+    // Bước 1: Dò server bằng mc.ping (bỏ qua ping lặp nếu vừa xác nhận server online trong 3 phút gần đây
+    // và không bị ngắt liên tiếp >= 2 lần, tránh làm tường lửa server cắt kết nối vì mở 2 kết nối liền kề từ IP Render!)
+    const skipRedundantPing =
+      lastServerConfirmedOnlineAt > 0 &&
+      Date.now() - lastServerConfirmedOnlineAt < 180000 &&
+      consecutiveQuickDrops < 2;
 
-        if (status.ready) {
-          log('PING', `Máy chủ đã trực tuyến (${status.players}) — MOTD: "${status.motd || 'OK'}". Chuẩn bị vào game!`);
-          serverReady = true;
-          break;
-        } else {
-          log('PING', status.reason);
+    if (!skipRedundantPing) {
+      let serverReady = false;
+      while (!serverReady && !shuttingDown && !fatalExit) {
+        try {
+          log('PING', `Đang kiểm tra trạng thái máy chủ ${CONFIG.host}:${CONFIG.port}...`);
+          const pingRes = await pingServerOnce(CONFIG.host, CONFIG.port, CONFIG.version);
+          const status = evaluateServerPing(pingRes);
+
+          if (status.ready) {
+            lastServerConfirmedOnlineAt = Date.now();
+            log('PING', `Máy chủ đã trực tuyến (${status.players}) — MOTD: "${status.motd || 'OK'}".`);
+            serverReady = true;
+            break;
+          } else {
+            log('PING', status.reason);
+          }
+        } catch (err) {
+          log('PING', `Chưa kết nối được tới máy chủ (${err?.message || 'offline'}).`);
         }
-      } catch (err) {
-        log('PING', `Chưa kết nối được tới máy chủ (${err?.message || 'offline'}).`);
+
+        if (shuttingDown || fatalExit) break;
+        if (getRemainingSessionMs() <= 5000) break;
+
+        const waitSec = randomInt(30, 60);
+        log('PING', `Chờ ${waitSec} giây rồi kiểm tra lại...`);
+        await sleep(waitSec * 1000);
       }
 
-      if (shuttingDown || fatalExit) break;
-      if (getRemainingSessionMs() <= 5000) break;
+      if (shuttingDown || fatalExit || getRemainingSessionMs() <= 5000) break;
 
-      const waitSec = randomInt(30, 60);
-      log('PING', `Chờ ${waitSec} giây rồi kiểm tra lại...`);
-      await sleep(waitSec * 1000);
+      // QUAN TRỌNG: Nghỉ 4.5–6.5 giây sau khi mc.ping để vượt ngưỡng connection-throttle (mặc định 4000ms của Spigot/Paper/Velocity)
+      // — nguyên nhân phổ biến gây lỗi read ECONNRESET ngay khi vừa nối từ IP dùng chung của Render!
+      const postPingDelayMs = randomInt(4500, 6500);
+      log('CONNECT', `Chờ ${(postPingDelayMs / 1000).toFixed(1)}s sau bước dò máy chủ để tránh bị giới hạn kết nối...`);
+      await sleep(postPingDelayMs);
     }
 
     if (shuttingDown || fatalExit || getRemainingSessionMs() <= 5000) break;
 
     // Bước 2: Kết nối vào game
-    await runBotSession(sessionUsername);
+    const outcome = await runBotSession(sessionUsername);
 
     if (shuttingDown || fatalExit) break;
 
@@ -2858,8 +2956,31 @@ async function main() {
       break;
     }
 
-    const reconnectSec = randomInt(15, 30);
-    log('RECONNECT', `Mất kết nối ngoài ý muốn. Sẽ kiểm tra lại server sau ${reconnectSec} giây...`);
+    if (outcome && outcome.spawnedOnce && outcome.durationMs >= 20000) {
+      lastServerConfirmedOnlineAt = Date.now();
+      consecutiveQuickDrops = 0;
+    } else if (outcome && outcome.durationMs < 15000) {
+      consecutiveQuickDrops += 1;
+    } else {
+      consecutiveQuickDrops = 0;
+    }
+
+    let reconnectSec = randomInt(16, 28);
+    if (consecutiveQuickDrops >= 3) {
+      reconnectSec = randomInt(50, 75);
+      log(
+        'RECONNECT',
+        `Bị cắt kết nối nhanh ${consecutiveQuickDrops} lần liên tiếp (${outcome?.lastSocketErrorCode || outcome?.reason || 'socketClosed'}). Giãn nhịp chờ ${reconnectSec} giây để tránh bị tường lửa giới hạn IP...`
+      );
+    } else if (consecutiveQuickDrops === 2) {
+      reconnectSec = randomInt(30, 45);
+      log(
+        'RECONNECT',
+        `Mất kết nối sớm (${outcome?.lastSocketErrorCode || outcome?.reason || 'socketClosed'}). Sẽ kết nối lại sau ${reconnectSec} giây...`
+      );
+    } else {
+      log('RECONNECT', `Mất kết nối ngoài ý muốn. Sẽ kiểm tra lại server sau ${reconnectSec} giây...`);
+    }
     await sleep(reconnectSec * 1000);
   }
 

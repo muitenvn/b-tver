@@ -772,15 +772,20 @@ function createSurvivalController(bot, deps) {
     normalizeAngle,
     probeColumn3D,
     isOpenToSky,
+    inspectUnderwaterCeiling,
+    findUnderwaterAirEscape,
     findBestShoreDirection,
     isDirectionSafeStep,
     findPath3D,
     carveEscapeStep3D,
+    equipBestToolForBlock,
+    digBlockReliably,
     pathExecutor,
     blockPlacer,
     isDiggingBusy,
     isSuppressingItemPickup,
     getBlockSafe,
+    isHazardBlock,
     isSolidBlock,
     isWaterBlock,
     isPassableBlock,
@@ -1547,10 +1552,64 @@ function createSurvivalController(bot, deps) {
   }
 
   let lastWaterWarnAt = 0;
+  let waterDiggingBusy = false;
+  let lastWaterDigAt = 0;
+  let waterEscapeTrackAt = 0;
+  let waterEscapeOriginX = 0;
+  let waterEscapeOriginZ = 0;
+  let lastWaterBucketAirAt = 0;
+
+  const WATER_UNBREAKABLE_KEYWORDS = [
+    'bedrock',
+    'barrier',
+    'command_block',
+    'end_portal',
+    'nether_portal',
+    'reinforced_deepslate',
+    'spawner',
+    'structure_block',
+    'jigsaw',
+  ];
+
+  const WATER_SOFT_CEILING_KEYWORDS = [
+    'lily_pad',
+    'ice',
+    'frosted_ice',
+    'packed_ice',
+    'leaves',
+    'dirt',
+    'grass_block',
+    'sand',
+    'gravel',
+    'clay',
+    'mud',
+    'snow',
+    'moss',
+    'wool',
+    'glass',
+    'planks',
+    'slab',
+    'trapdoor',
+    'log',
+    'stone',
+    'cobblestone',
+    'deepslate',
+  ];
 
   function getWaterStatus(pos) {
     if (!pos) {
-      return { inWater: false, headSubmerged: false, deepWater: false, ceilingBlocked: false, oxygen: 20 };
+      return {
+        inWater: false,
+        headSubmerged: false,
+        deepWater: false,
+        immediateCeiling: false,
+        immediateCeilingBlock: null,
+        ceilingBlocked: false,
+        overheadCeilingY: null,
+        overheadCeilingBlock: null,
+        surfaceAirY: null,
+        oxygen: 20,
+      };
     }
     const feetBlk = getBlockSafe(bot, pos.x, pos.y, pos.z);
     const headBlk = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
@@ -1558,22 +1617,280 @@ function createSurvivalController(bot, deps) {
     const headSubmerged = Boolean(isWaterBlock(headBlk));
     const inWater = Boolean(bot.entity?.isInWater || isWaterBlock(feetBlk) || headSubmerged);
     const deepWater = Boolean(headSubmerged && isWaterBlock(aboveBlk));
-    const ceilingBlocked = Boolean(
-      inWater && aboveBlk && !isPassableBlock(aboveBlk) && !isWaterBlock(aboveBlk)
-    );
+
+    let ceilInfo = null;
+    if (inWater && typeof inspectUnderwaterCeiling === 'function') {
+      ceilInfo = inspectUnderwaterCeiling(bot, pos);
+    }
+    const immediateCeiling = ceilInfo
+      ? ceilInfo.immediateCeiling
+      : Boolean(inWater && aboveBlk && !isPassableBlock(aboveBlk) && !isWaterBlock(aboveBlk));
+    const ceilingBlocked = ceilInfo
+      ? ceilInfo.overheadCeiling
+      : immediateCeiling;
+
     const oxygen = typeof bot.oxygenLevel === 'number' ? bot.oxygenLevel : 20;
-    return { inWater, headSubmerged, deepWater, ceilingBlocked, oxygen };
+    return {
+      inWater,
+      headSubmerged,
+      deepWater,
+      immediateCeiling,
+      immediateCeilingBlock: ceilInfo?.immediateCeilingBlock || (immediateCeiling ? aboveBlk : null),
+      ceilingBlocked,
+      overheadCeilingY: ceilInfo?.overheadCeilingY ?? null,
+      overheadCeilingBlock: ceilInfo?.overheadCeilingBlock || (immediateCeiling ? aboveBlk : null),
+      surfaceAirY: ceilInfo?.surfaceAirY ?? null,
+      oxygen,
+    };
   }
 
-  function swimTowardYaw(pos, desiredYaw, allowSprint = false, overrideLook = true) {
+  function isBreakableWaterObstacle(block, allowPlayerBlocks = false) {
+    if (!block || !block.position || !block.name) return false;
+    if (isPassableBlock(block) || isWaterBlock(block)) return false;
+    if (typeof isHazardBlock === 'function' && isHazardBlock(block)) return false;
+    const name = String(block.name).toLowerCase();
+    for (let i = 0; i < WATER_UNBREAKABLE_KEYWORDS.length; i++) {
+      if (name.includes(WATER_UNBREAKABLE_KEYWORDS[i])) return false;
+    }
+    if (name.includes('obsidian') || name.includes('ancient_debris')) {
+      const items = bot.inventory && typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+      const hasStrongPick = items.some((it) => it?.name === 'diamond_pickaxe' || it?.name === 'netherite_pickaxe');
+      if (!hasStrongPick) return false;
+    }
+    // Không bao giờ đập khối trần nếu ngay phía trên nó là dung nham!
+    const above = getBlockSafe(bot, block.position.x, block.position.y + 1, block.position.z);
+    if (above && (above.name === 'lava' || above.name === 'flowing_lava')) {
+      return false;
+    }
+    if (!allowPlayerBlocks) {
+      if (
+        name.includes('chest') ||
+        name.includes('shulker') ||
+        name.includes('furnace') ||
+        name.includes('anvil') ||
+        name.includes('beacon') ||
+        name.includes('bed')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function scoreWaterBreakBlock(block, pos, isDirectOverhead) {
+    const name = String(block.name || '').toLowerCase();
+    const centerX = block.position.x + 0.5;
+    const centerY = block.position.y + 0.5;
+    const centerZ = block.position.z + 0.5;
+    const eyeY = pos.y + 1.62;
+    const dist = Math.hypot(centerX - pos.x, centerY - eyeY, centerZ - pos.z);
+    if (dist > 4.25) return -9999;
+
+    let score = isDirectOverhead ? 90 : 40;
+    score -= dist * 16;
+
+    // Ưu tiên cực mạnh khối trần mà ngay trên nó đã là không khí thoáng!
+    const above = getBlockSafe(bot, block.position.x, block.position.y + 1, block.position.z);
+    if (above && !isWaterBlock(above) && isPassableBlock(above) && !(typeof isHazardBlock === 'function' && isHazardBlock(above))) {
+      score += 85;
+    }
+
+    const softIdx = WATER_SOFT_CEILING_KEYWORDS.findIndex((kw) => name.includes(kw));
+    if (softIdx !== -1) {
+      score += Math.max(8, 52 - softIdx * 2);
+    }
+    if (typeof block.hardness === 'number' && Number.isFinite(block.hardness)) {
+      score -= Math.min(45, block.hardness * 5);
+    }
+    return score;
+  }
+
+  function pickUnderwaterBreakCandidate(pos, ws, allowPlayerBlocks = false) {
+    const bx = Math.floor(pos.x);
+    const by = Math.floor(pos.y);
+    const bz = Math.floor(pos.z);
+
+    const seen = new Set();
+    const candidates = [];
+    const addCandidate = (blk, isDirectOverhead) => {
+      if (!blk || !blk.position) return;
+      const key = `${blk.position.x},${blk.position.y},${blk.position.z}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (!isBreakableWaterObstacle(blk, allowPlayerBlocks)) return;
+      const score = scoreWaterBreakBlock(blk, pos, isDirectOverhead);
+      if (score > -500) {
+        candidates.push({ block: blk, score, isDirectOverhead });
+      }
+    };
+
+    // 1. Ưu tiên tuyệt đối khối chắn trực tiếp ngay đỉnh đầu / góc hitbox / cột nước phía trên
+    addCandidate(ws.immediateCeilingBlock, true);
+    addCandidate(ws.overheadCeilingBlock, true);
+    addCandidate(getBlockSafe(bot, bx, by + 2, bz), true);
+    addCandidate(getBlockSafe(bot, bx, by + 3, bz), true);
+
+    // 2. Các khối trần kế bên ở độ cao y+2 (trường hợp trần trực tiếp không đập được hoặc có chỗ mỏng hơn sát bên)
+    const sideOffsets = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    for (let i = 0; i < sideOffsets.length; i++) {
+      const [dx, dz] = sideOffsets[i];
+      addCandidate(getBlockSafe(bot, bx + dx, by + 2, bz + dz), true);
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => b.score - a.score);
+      return candidates[0].block;
+    }
+
+    // 3. Dự phòng khi trần trên đầu là bedrock/không thể đập: đập vách ngang ở tầm đầu để khoét lối thoát bên hông!
+    for (let i = 0; i < sideOffsets.length; i++) {
+      const [dx, dz] = sideOffsets[i];
+      addCandidate(getBlockSafe(bot, bx + dx, by + 1, bz + dz), false);
+      addCandidate(getBlockSafe(bot, bx + dx, by, bz + dz), false);
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => b.score - a.score);
+      return candidates[0].block;
+    }
+    return null;
+  }
+
+  async function tryEmergencyBucketAir(pos) {
+    const now = Date.now();
+    if (now - lastWaterBucketAirAt < 2400) return false;
+    if (!bot.inventory || typeof bot.inventory.items !== 'function') return false;
+    const emptyBucket = bot.inventory.items().find((it) => it && it.name === 'bucket');
+    if (!emptyBucket) return false;
+
+    const headBlk = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
+    if (!headBlk || headBlk.name !== 'water') return false;
+
+    lastWaterBucketAirAt = now;
+    try {
+      await bot.equip(emptyBucket, 'hand');
+      await bot.look(bot.entity.yaw, 0.25, true).catch(() => {});
+      bot.activateItem();
+      setTimeout(() => {
+        try {
+          bot.deactivateItem();
+        } catch {
+          // ignore
+        }
+      }, 120);
+      log('SURVIVAL', 'Hơi thở dưới nước nguy cấp — vừa múc nhanh túi khí bằng xô rỗng để hồi hơi thở!');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function tryBreakUnderwaterCeiling(pos, ws, allowPlayerBlocks = false) {
+    if (waterDiggingBusy || !isAlive() || isShuttingDown()) return false;
+    if (typeof digBlockReliably !== 'function') return false;
+    const now = Date.now();
+    if (now - lastWaterDigAt < 650) return false;
+
+    const targetBlock = pickUnderwaterBreakCandidate(pos, ws, allowPlayerBlocks);
+    if (!targetBlock) return false;
+
+    waterDiggingBusy = true;
+    lastWaterDigAt = now;
+    setManualLookLock(true);
+
+    try {
+      if (typeof bot.stopDigging === 'function' && bot.targetDigBlock) {
+        try {
+          bot.stopDigging();
+        } catch {
+          // ignore
+        }
+      }
+
+      if (typeof equipBestToolForBlock === 'function') {
+        await equipBestToolForBlock(bot, targetBlock).catch(() => {});
+      }
+
+      // Giữ thân ổn định gần khối trần để không trôi khỏi tầm đập trong lúc khoan lên mặt thoáng
+      try {
+        bot.setControlState('forward', false);
+        bot.setControlState('back', false);
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('sprint', false);
+        bot.setControlState('sneak', false);
+        bot.setControlState('jump', false);
+      } catch {
+        // ignore
+      }
+
+      log(
+        'SURVIVAL',
+        `Bị vật cản "${targetBlock.name}" chặn trên đầu dưới nước (hơi thở ${ws.oxygen}/20) — đang đập phá mở lối lên thở!`
+      );
+
+      const digRes = await digBlockReliably(bot, targetBlock, {
+        log,
+        equipBestTool: equipBestToolForBlock,
+        isAlive,
+        isShuttingDown,
+        maxWaitMs: 3600,
+      });
+
+      if (digRes?.ok) {
+        // Sau khi phá thủng trần -> lập tức đẩy nhịp nổi lên để hít không khí!
+        waterEscapeTrackAt = 0;
+        try {
+          bot.setControlState('jump', true);
+        } catch {
+          // ignore
+        }
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      setManualLookLock(false);
+      waterDiggingBusy = false;
+      lastWaterDigAt = Date.now();
+    }
+  }
+
+  function swimTowardYaw(pos, desiredYaw, allowSprint = false, overrideLook = true, escapePlan = null) {
     const ws = getWaterStatus(pos);
-    const swimYaw =
-      ws.ceilingBlocked && typeof findBestShoreDirection === 'function'
-        ? findBestShoreDirection(bot, pos, desiredYaw)
-        : desiredYaw;
+    let plan = escapePlan;
+    if (ws.ceilingBlocked && !plan && typeof findUnderwaterAirEscape === 'function') {
+      plan = findUnderwaterAirEscape(bot, pos, desiredYaw);
+    }
+
+    let swimYaw = desiredYaw;
+    if (ws.ceilingBlocked) {
+      if (plan && plan.found) {
+        swimYaw = plan.targetYaw;
+      } else if (typeof findBestShoreDirection === 'function') {
+        swimYaw = findBestShoreDirection(bot, pos, desiredYaw);
+      }
+    }
+
+    const needDive = Boolean(plan && plan.found && plan.needDive);
+    const needRise = Boolean(plan && plan.found && plan.needRise && !ws.immediateCeiling);
+    // Chỉ giữ phím nhảy để nổi lên khi KHÔNG bị trần đè ngay trên đầu và KHÔNG cần lặn luồn dưới mái thấp!
+    const shouldJump = needDive ? false : ws.ceilingBlocked ? needRise : true;
 
     if (overrideLook) {
-      const pitch = ws.headSubmerged && !ws.ceilingBlocked ? 0.34 : 0.06;
+      let pitch = 0.06;
+      if (needDive) {
+        pitch = -0.38;
+      } else if (ws.ceilingBlocked) {
+        pitch = needRise ? 0.28 : 0.0;
+      } else if (ws.headSubmerged) {
+        pitch = 0.34;
+      }
       setLookTarget(swimYaw, pitch);
     }
 
@@ -1583,10 +1900,9 @@ function createSurvivalController(bot, deps) {
       bot.setControlState('left', false);
       bot.setControlState('right', false);
       bot.setControlState('forward', true);
-      // Không bật sprint khi đang chìm dưới nước (tránh tư thế bơi lặn chúi xuống đáy)
-      bot.setControlState('sprint', Boolean(allowSprint && !ws.headSubmerged));
-      // Luôn giữ phím nhảy để nổi lên mặt nước / trèo lên bờ, trừ khi ngay trên đầu là trần đá cứng
-      bot.setControlState('jump', !ws.ceilingBlocked);
+      // Không bật sprint khi đang chìm dưới nước (tránh tư thế bơi lặn chúi xuống đáy ngoài ý muốn)
+      bot.setControlState('sprint', Boolean(allowSprint && !ws.headSubmerged && !ws.ceilingBlocked));
+      bot.setControlState('jump', shouldJump);
     } catch {
       // ignore
     }
@@ -1595,39 +1911,128 @@ function createSurvivalController(bot, deps) {
 
   /**
    * Phản xạ sinh tồn CHỐNG CHẾT ĐUỐI (ưu tiên ngay sau MLG & Khiên Crystal, chạy ở 20 TPS kể cả lúc PvP/ăn/lệnh):
-   * - Chìm sâu dưới nước (>= 2 lớp nước trên đầu), hơi thở giảm <= 14/20, hoặc bị trần đá đè dưới nước -> nổi gấp lên mặt thoáng & bơi vào bờ!
+   * - Nếu có vật cản trên đầu khi ngập nước: dùng BFS 3D tìm lối lách/lặn luồn ra mặt thoáng;
+   *   nếu bị bít kín hoặc kẹt > 1.2s hoặc hơi thở thấp <= 10 -> tự động đập vỡ khối trần trên đầu mở lối lên thở!
    */
   function tickWaterSurvival(now = Date.now()) {
     if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+    if (waterDiggingBusy) return true;
+
     const pos = bot.entity.position;
     const ws = getWaterStatus(pos);
-    if (!ws.inWater) return false;
+    if (!ws.inWater) {
+      waterEscapeTrackAt = 0;
+      return false;
+    }
 
     const urgentAir =
       ws.oxygen <= 10 ||
       (ws.headSubmerged && ws.oxygen <= 14) ||
       ws.deepWater ||
-      (ws.headSubmerged && ws.ceilingBlocked);
-    if (!urgentAir) return false;
+      (ws.headSubmerged && ws.ceilingBlocked) ||
+      ws.immediateCeiling;
 
+    if (!urgentAir) {
+      waterEscapeTrackAt = 0;
+      return false;
+    }
+
+    clearChasePath();
+
+    // Khi có vật cản chặn trên đầu dưới nước: kết hợp tìm đường 3D BFS (có lặn luồn) + phát hiện đứng kẹt + đập trần thoát ngạt!
+    if (ws.ceilingBlocked) {
+      const escapePlan =
+        typeof findUnderwaterAirEscape === 'function'
+          ? findUnderwaterAirEscape(bot, pos, bot.entity.yaw)
+          : { found: false, targetYaw: bot.entity.yaw, needDive: false, needRise: false, distance: Infinity };
+
+      if (waterEscapeTrackAt === 0) {
+        waterEscapeTrackAt = now;
+        waterEscapeOriginX = pos.x;
+        waterEscapeOriginZ = pos.z;
+      }
+
+      const elapsed = now - waterEscapeTrackAt;
+      const movedHoriz = Math.hypot(pos.x - waterEscapeOriginX, pos.z - waterEscapeOriginZ);
+      let stuckUnderCeiling = false;
+      if (elapsed >= 1200) {
+        if (movedHoriz < 0.45) {
+          stuckUnderCeiling = true;
+        } else {
+          waterEscapeTrackAt = now;
+          waterEscapeOriginX = pos.x;
+          waterEscapeOriginZ = pos.z;
+        }
+      }
+
+      // Hơi thở cực kỳ nguy kịch (<= 5/20) -> thử múc nhanh túi khí bằng xô rỗng nếu có!
+      if (ws.oxygen <= 5 && ws.headSubmerged) {
+        void tryEmergencyBucketAir(pos);
+      }
+
+      // Không có lối bơi ra mặt thoáng trong tầm 10 ô, HOẶC đang bị kẹt đứng yên dưới trần, HOẶC sắp ngạt mà lối ra còn xa -> ĐẬP TRẦN MỞ LỐI!
+      const shouldBreakCeiling =
+        !escapePlan.found ||
+        stuckUnderCeiling ||
+        (ws.headSubmerged && ws.oxygen <= 10 && escapePlan.distance >= 4);
+
+      if (shouldBreakCeiling && now - lastWaterDigAt >= 650) {
+        const allowPlayerBlocks = !escapePlan.found || ws.oxygen <= 10 || stuckUnderCeiling;
+        void tryBreakUnderwaterCeiling(pos, ws, allowPlayerBlocks);
+        return true;
+      }
+
+      const fallbackYaw =
+        escapePlan.found
+          ? escapePlan.targetYaw
+          : typeof findBestShoreDirection === 'function'
+            ? findBestShoreDirection(bot, pos, bot.entity.yaw)
+            : bot.entity.yaw;
+
+      swimTowardYaw(pos, fallbackYaw, false, true, escapePlan);
+
+      if (now - lastWaterWarnAt >= 3200) {
+        lastWaterWarnAt = now;
+        log(
+          'SURVIVAL',
+          escapePlan.needDive
+            ? `Có vật cản thấp trên đầu dưới nước (hơi thở ${ws.oxygen}/20) — đang lặn luồn qua mái ra mặt thoáng!`
+            : `Bị vật cản trên đầu dưới nước (hơi thở ${ws.oxygen}/20) — đang bơi thoát ngang ra mặt thoáng!`
+        );
+      }
+      return true;
+    }
+
+    waterEscapeTrackAt = 0;
     const shoreYaw =
       typeof findBestShoreDirection === 'function'
         ? findBestShoreDirection(bot, pos, bot.entity.yaw)
         : bot.entity.yaw;
 
-    clearChasePath();
     swimTowardYaw(pos, shoreYaw, false, true);
 
     if (now - lastWaterWarnAt >= 3500) {
       lastWaterWarnAt = now;
       log(
         'SURVIVAL',
-        ws.ceilingBlocked
-          ? `Bị kẹt dưới mái che trong nước sâu (hơi thở ${ws.oxygen}/20) — đang bơi thoát ngang ra mặt thoáng!`
-          : `Hơi thở dưới nước sâu còn ${ws.oxygen}/20 — đang nổi gấp lên mặt nước & bơi vào bờ!`
+        `Hơi thở dưới nước sâu còn ${ws.oxygen}/20 — đang nổi gấp lên mặt nước & bơi vào bờ!`
       );
     }
     return true;
+  }
+
+  function isUnderwaterEscaping() {
+    if (waterDiggingBusy) return true;
+    if (!isAlive() || isShuttingDown() || !bot.entity?.position) return false;
+    const ws = getWaterStatus(bot.entity.position);
+    if (!ws.inWater) return false;
+    return Boolean(
+      ws.oxygen <= 10 ||
+        (ws.headSubmerged && ws.oxygen <= 14) ||
+        ws.deepWater ||
+        (ws.headSubmerged && ws.ceilingBlocked) ||
+        ws.immediateCeiling
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -3637,6 +4042,8 @@ function createSurvivalController(bot, deps) {
     lastProjectileFlipAt = 0;
     lastStageLogged = '';
     steerProgressAt = 0;
+    waterDiggingBusy = false;
+    waterEscapeTrackAt = 0;
     unreachableTargets.clear();
     clearChasePath();
   }
@@ -3661,6 +4068,8 @@ function createSurvivalController(bot, deps) {
     sprintResetUntil = 0;
     critJumpAirStartAt = 0;
     postHitBackUntil = 0;
+    waterDiggingBusy = false;
+    waterEscapeTrackAt = 0;
     clearChasePath();
   }
 
@@ -3687,6 +4096,7 @@ function createSurvivalController(bot, deps) {
     tickSafeLanding: () => pvpSkills.tickSafeLanding(Date.now(), { inPvp: isInActivePvp(Date.now()) }),
     tickReactiveCrystalShield: () => pvpSkills.tickReactiveCrystalShield(Date.now()),
     tickWaterSurvival: () => tickWaterSurvival(Date.now()),
+    isUnderwaterEscaping,
     detectEnclosedBoxTrap: () =>
       bot.entity?.position
         ? pvpSkills.detectEnclosedBoxTrap(bot.entity.position)

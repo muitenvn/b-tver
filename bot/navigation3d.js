@@ -1643,19 +1643,51 @@ function pickSmartSurfaceWaypoint(bot, pos, homePos, orbitSign, countRecentVisit
 }
 
 /**
- * Quét 12 hướng tới 10 block khi ở dưới nước (kể cả nước sâu hoặc kẹt dưới mái vòm/hang ngầm)
- * để tìm hướng thoát mái che lên mặt nước hoặc bờ cạn thoáng trời gần nhất.
+ * Kiểm tra chi tiết vật cản trên đầu khi bot đang ở dưới nước:
+ * - Quét đủ 4 góc hitbox (0.6x0.6) ở độ cao đỉnh đầu (y+1.82 và y+2.15) để bắt cả lỗi cạ mép trần/slab/cầu tàu!
+ * - Quét thẳng cột nước lên trên (tối đa 18 block) để biết có thông thẳng lên mặt thoáng hay bị mái che chắn phía trên.
  */
-function findBestShoreDirection(bot, pos, currentYaw) {
-  let bestYaw = currentYaw;
-  let bestScore = -9999;
+function inspectUnderwaterCeiling(bot, pos) {
+  if (!pos) {
+    return {
+      immediateCeiling: false,
+      immediateCeilingBlock: null,
+      overheadCeiling: false,
+      overheadCeilingY: null,
+      overheadCeilingBlock: null,
+      surfaceAirY: null,
+    };
+  }
+
+  const corners = [
+    [0, 0],
+    [0.31, 0.31],
+    [-0.31, 0.31],
+    [0.31, -0.31],
+    [-0.31, -0.31],
+  ];
+
+  let immediateCeilingBlock = null;
+  const checkHeights = [pos.y + 1.82, pos.y + 2.15];
+  outerImmediate: for (let hi = 0; hi < checkHeights.length; hi++) {
+    const cy = checkHeights[hi];
+    for (let ci = 0; ci < corners.length; ci++) {
+      const b = getBlockSafe(bot, pos.x + corners[ci][0], cy, pos.z + corners[ci][1]);
+      if (b && !isPassableBlock(b) && !isWaterBlock(b)) {
+        immediateCeilingBlock = b;
+        break outerImmediate;
+      }
+    }
+  }
+
   const bx = Math.floor(pos.x);
   const by = Math.floor(pos.y);
   const bz = Math.floor(pos.z);
 
-  // Dò mặt nước phía trên đầu (tối đa 18 block) và kiểm tra xem có mái đá chắn trên đầu không
   let surfaceAirY = null;
-  let ceilingBlocked = false;
+  let overheadCeilingY = null;
+  let overheadCeilingBlock = null;
+
   for (let dy = 1; dy <= 18; dy++) {
     const b = getBlockSafe(bot, bx, by + dy, bz);
     if (!b) break;
@@ -1664,8 +1696,165 @@ function findBestShoreDirection(bot, pos, currentYaw) {
       surfaceAirY = by + dy;
       break;
     }
-    ceilingBlocked = true;
+    overheadCeilingY = by + dy;
+    overheadCeilingBlock = b;
     break;
+  }
+
+  // Nếu cột tâm thông thoáng nhưng góc hitbox lại vướng ngay mái che -> vẫn coi là có vật cản trên đầu
+  const immediateCeiling = Boolean(immediateCeilingBlock);
+  const overheadCeiling = Boolean(immediateCeiling || overheadCeilingBlock);
+
+  return {
+    immediateCeiling,
+    immediateCeilingBlock,
+    overheadCeiling,
+    overheadCeilingY: overheadCeilingY ?? (immediateCeilingBlock ? Math.floor(immediateCeilingBlock.position?.y ?? by + 2) : null),
+    overheadCeilingBlock: immediateCeilingBlock || overheadCeilingBlock,
+    surfaceAirY,
+  };
+}
+
+/**
+ * Tìm đường bơi 3D (BFS siêu nhẹ, tối đa 160 ô, có thể lặn xuống 1-2 block để chui qua mái/cầu tàu thấp)
+ * dẫn tới cột nước thông thẳng lên mặt thoáng hoặc túi khí gần nhất.
+ */
+function findUnderwaterAirEscape(bot, pos, currentYaw) {
+  if (!pos) {
+    return { found: false, targetYaw: currentYaw, needDive: false, needRise: false, distance: Infinity, goalPos: null };
+  }
+
+  const sx = Math.floor(pos.x);
+  const sy = Math.floor(pos.y);
+  const sz = Math.floor(pos.z);
+
+  const maxRadius = 10;
+  const minY = sy - 2;
+  const maxY = sy + 4;
+  const maxVisited = 160;
+
+  const keyOf = (x, y, z) => `${x},${y},${z}`;
+  const isSwimPassable = (b) => Boolean(b && (isWaterBlock(b) || (isPassableBlock(b) && !isHazardBlock(b))));
+  const isBreathableAir = (b) => Boolean(b && !isWaterBlock(b) && isPassableBlock(b) && !isHazardBlock(b));
+
+  const hasOpenSkyColumn = (x, y, z) => {
+    for (let dy = 2; dy <= 16; dy++) {
+      const ub = getBlockSafe(bot, x, y + dy, z);
+      if (!ub) return false;
+      if (isWaterBlock(ub)) continue;
+      if (isBreathableAir(ub)) return true;
+      return false;
+    }
+    return false;
+  };
+
+  // Kiểm tra ô (x, y, z) có đứng/bơi vừa thân bot 2 block không
+  const canOccupy = (x, y, z) => {
+    const f = getBlockSafe(bot, x, y, z);
+    const h = getBlockSafe(bot, x, y + 1, z);
+    return isSwimPassable(f) && isSwimPassable(h);
+  };
+
+  const visited = new Set();
+  const parent = new Map();
+  const queue = [];
+  const startKey = keyOf(sx, sy, sz);
+  visited.add(startKey);
+  queue.push({ x: sx, y: sy, z: sz, dist: 0 });
+
+  // Ưu tiên 4 hướng ngang trước, sau đó lên 1 ô và lặn xuống 1 ô (để chui qua mái/cầu tàu thấp!)
+  const dirs = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+    [0, 1, 0],
+    [0, -1, 0],
+  ];
+
+  let goalNode = null;
+  let headIdx = 0;
+
+  while (headIdx < queue.length && visited.size < maxVisited) {
+    const cur = queue[headIdx++];
+
+    if (cur.dist > 0) {
+      const headB = getBlockSafe(bot, cur.x, cur.y + 1, cur.z);
+      if (isBreathableAir(headB) || hasOpenSkyColumn(cur.x, cur.y, cur.z)) {
+        goalNode = cur;
+        break;
+      }
+    }
+
+    for (let i = 0; i < dirs.length; i++) {
+      const nx = cur.x + dirs[i][0];
+      const ny = cur.y + dirs[i][1];
+      const nz = cur.z + dirs[i][2];
+
+      if (Math.abs(nx - sx) > maxRadius || Math.abs(nz - sz) > maxRadius) continue;
+      if (ny < minY || ny > maxY) continue;
+
+      const nk = keyOf(nx, ny, nz);
+      if (visited.has(nk)) continue;
+      if (!canOccupy(nx, ny, nz)) continue;
+
+      visited.add(nk);
+      parent.set(nk, cur);
+      queue.push({ x: nx, y: ny, z: nz, dist: cur.dist + 1 });
+    }
+  }
+
+  if (!goalNode) {
+    return { found: false, targetYaw: currentYaw, needDive: false, needRise: false, distance: Infinity, goalPos: null };
+  }
+
+  // Truy ngược đường đi lấy bước kế tiếp (hoặc bước thứ 2 nếu cùng độ cao để bơi chéo mượt hơn)
+  const path = [];
+  let node = goalNode;
+  while (node && !(node.x === sx && node.y === sy && node.z === sz)) {
+    path.push(node);
+    node = parent.get(keyOf(node.x, node.y, node.z)) || null;
+  }
+  path.reverse();
+
+  const step1 = path[0] || goalNode;
+  const step2 = path.length >= 2 && path[1].y === step1.y ? path[1] : step1;
+  const aimX = step2.x + 0.5;
+  const aimZ = step2.z + 0.5;
+  const dx = aimX - pos.x;
+  const dz = aimZ - pos.z;
+  const targetYaw = Math.hypot(dx, dz) > 0.08 ? Math.atan2(-dx, -dz) : currentYaw;
+
+  return {
+    found: true,
+    targetYaw,
+    needDive: step1.y < sy,
+    needRise: step1.y > sy,
+    distance: goalNode.dist,
+    goalPos: { x: goalNode.x, y: goalNode.y, z: goalNode.z },
+  };
+}
+
+/**
+ * Quét 12 hướng tới 10 block khi ở dưới nước (kể cả nước sâu hoặc kẹt dưới mái vòm/hang ngầm)
+ * để tìm hướng thoát mái che lên mặt nước hoặc bờ cạn thoáng trời gần nhất.
+ */
+function findBestShoreDirection(bot, pos, currentYaw) {
+  let bestYaw = currentYaw;
+  let bestScore = -9999;
+  const by = Math.floor(pos.y);
+
+  // Kiểm tra đầy đủ cả 4 góc hitbox & cột nước trên đầu
+  const ceilInfo = inspectUnderwaterCeiling(bot, pos);
+  const surfaceAirY = ceilInfo.surfaceAirY;
+  const ceilingBlocked = ceilInfo.overheadCeiling;
+
+  // Khi có mái che trên đầu: ưu tiên dùng tìm đường 3D BFS để lách góc hoặc lặn luồn qua mái thấp!
+  if (ceilingBlocked) {
+    const bfsEscape = findUnderwaterAirEscape(bot, pos, currentYaw);
+    if (bfsEscape.found) {
+      return bfsEscape.targetYaw;
+    }
   }
 
   // Nếu đang chìm sâu trong hồ/biển: quét bờ ở độ cao mặt nước (surfaceAirY - 1), không quét đáy hồ!
@@ -1681,19 +1870,25 @@ function findBestShoreDirection(bot, pos, currentYaw) {
       const tx = pos.x + fx * d;
       const tz = pos.z + fz * d;
 
-      // Nếu đang bị mái che đè trên đầu dưới nước: ưu tiên CỰC MẠNH hướng có khoảng mở thông lên mặt nước!
+      // Nếu đang bị mái che đè trên đầu dưới nước (dự phòng khi BFS > 10 ô): ưu tiên hướng có khoảng trống/cột nước mở
       if (ceilingBlocked) {
         const curFeet = getBlockSafe(bot, tx, by, tz);
         const curHead = getBlockSafe(bot, tx, by + 1, tz);
+        const duckFeet = getBlockSafe(bot, tx, by - 1, tz);
         if (isHazardBlock(curFeet) || isHazardBlock(curHead)) {
           score -= 220;
           break;
         }
-        if ((!isWaterBlock(curFeet) && !isPassableBlock(curFeet)) || (!isWaterBlock(curHead) && !isPassableBlock(curHead))) {
+        const canStraight =
+          (isWaterBlock(curFeet) || isPassableBlock(curFeet)) &&
+          (isWaterBlock(curHead) || isPassableBlock(curHead));
+        const canDuck =
+          (isWaterBlock(duckFeet) || isPassableBlock(duckFeet)) &&
+          (isWaterBlock(curFeet) || isPassableBlock(curFeet));
+        if (!canStraight && !canDuck) {
           score -= 60;
           break;
         }
-        // Kiểm tra cột nước ở điểm (tx, tz) có thông thẳng lên mặt thoáng không
         let colHasAirAbove = false;
         for (let up = 2; up <= 16; up++) {
           const ub = getBlockSafe(bot, tx, by + up, tz);
@@ -1708,7 +1903,7 @@ function findBestShoreDirection(bot, pos, currentYaw) {
           score += 140 - d * 10;
           break;
         }
-        score += 10;
+        score += canStraight ? 10 : 5;
         continue;
       }
 
@@ -1816,6 +2011,8 @@ module.exports = {
   findPath3D,
   smoothPath3D,
   pickSmartSurfaceWaypoint,
+  inspectUnderwaterCeiling,
+  findUnderwaterAirEscape,
   findBestShoreDirection,
   rankSmartCarveDirections,
 };
