@@ -13,12 +13,14 @@ import {
   Square,
 } from 'lucide-react';
 import type {
+  BotCommandResult,
   BotConfig,
   BotLogEntry,
   BotMapSnapshot,
   BotSessionRecord,
   BotStatusKind,
   FeedbackNotice,
+  ModBridgeSummary,
 } from './types';
 import {
   clearLocalBotLogs,
@@ -58,6 +60,7 @@ export default function App() {
   const [logs, setLogs] = useState<BotLogEntry[]>([]);
   const [history, setHistory] = useState<BotSessionRecord[]>([]);
   const [mapData, setMapData] = useState<BotMapSnapshot | null>(null);
+  const [modBridge, setModBridge] = useState<ModBridgeSummary | null>(null);
 
   const [statusLoading, setStatusLoading] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -105,6 +108,7 @@ export default function App() {
       setLogs(data.logs);
       setHistory(data.history);
       setMapData(data.map ?? null);
+      setModBridge(data.mod_bridge ?? null);
       setStatusError(null);
       setLastSyncedAt(Date.now());
     } catch (err) {
@@ -270,11 +274,12 @@ export default function App() {
     }
   };
 
-  const handleSendCommand = async (command: string, sender?: string) => {
-    await sendBotCommand(command, sender);
+  const handleSendCommand = async (command: string, sender?: string): Promise<BotCommandResult> => {
+    const res = await sendBotCommand(command, sender);
     window.setTimeout(() => {
       void refreshStatus(true);
     }, 350);
+    return res;
   };
 
   const handleResetBotDefaults = () => {
@@ -535,6 +540,7 @@ export default function App() {
               statusKind={statusKind}
               activeTask={mapData?.task ?? null}
               defaultOwner={botConfig.command_owners}
+              modBridge={modBridge}
               onSendCommand={handleSendCommand}
             />
 

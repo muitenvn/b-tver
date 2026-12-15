@@ -2,7 +2,10 @@ import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
   Backpack,
+  Check,
   Compass,
+  Copy,
+  Link2,
   PackageCheck,
   Pickaxe,
   Send,
@@ -14,13 +17,14 @@ import {
   Terminal,
   UserRound,
 } from 'lucide-react';
-import type { BotActiveTask, BotStatusKind } from '../types';
+import type { BotActiveTask, BotCommandResult, BotStatusKind, ModBridgeSummary } from '../types';
 
 interface BotCommandPanelProps {
   statusKind: BotStatusKind;
   activeTask: BotActiveTask | null;
   defaultOwner: string;
-  onSendCommand: (command: string, sender?: string) => Promise<void>;
+  modBridge?: ModBridgeSummary | null;
+  onSendCommand: (command: string, sender?: string) => Promise<BotCommandResult | void>;
 }
 
 type BuilderTab = 'mine' | 'move' | 'pvp' | 'help';
@@ -79,6 +83,7 @@ export function BotCommandPanel({
   statusKind,
   activeTask,
   defaultOwner,
+  modBridge,
   onSendCommand,
 }: BotCommandPanelProps) {
   const [tab, setTab] = useState<BuilderTab>('mine');
@@ -88,6 +93,7 @@ export function BotCommandPanel({
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localSuccess, setLocalSuccess] = useState<string | null>(null);
+  const [copiedBridgeUrl, setCopiedBridgeUrl] = useState(false);
 
   // Quick builder: Đào khối
   const [blockId, setBlockId] = useState('oak_log');
@@ -142,8 +148,14 @@ export function BotCommandPanel({
     setLocalError(null);
     setLocalSuccess(null);
     try {
-      await onSendCommand(normalized, explicitSender || effectiveDefaultOwner || undefined);
-      setLocalSuccess(`Đã gửi: ${normalized}`);
+      const result = await onSendCommand(normalized, explicitSender || effectiveDefaultOwner || undefined);
+      if (result && result.ok === false) {
+        setLocalError(result.error || `Lệnh ${normalized} không được chấp nhận.`);
+      } else if (result && result.message) {
+        setLocalSuccess(result.message);
+      } else {
+        setLocalSuccess(`Đã gửi: ${normalized}`);
+      }
       setCmdHistory((prev) => {
         const next = [normalized, ...prev.filter((item) => item !== normalized)];
         return next.slice(0, 20);
@@ -153,6 +165,19 @@ export function BotCommandPanel({
       setLocalError(err instanceof Error ? err.message : 'Không thể gửi lệnh tới bot.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const bridgeBaseUrl = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const handleCopyBridgeUrl = async () => {
+    if (!bridgeBaseUrl) return;
+    try {
+      await navigator.clipboard.writeText(bridgeBaseUrl);
+      setCopiedBridgeUrl(true);
+      window.setTimeout(() => setCopiedBridgeUrl(false), 2200);
+    } catch {
+      setLocalError('Trình duyệt không cho phép sao chép tự động — bạn có thể bôi đen địa chỉ để chép.');
     }
   };
 
@@ -1015,6 +1040,14 @@ export function BotCommandPanel({
                 >
                   Bật/Tắt hộ vệ (!hove)
                 </button>
+                <button
+                  type="button"
+                  disabled={!botReady || busy}
+                  onClick={() => void dispatch('!ping')}
+                  className="min-h-[34px] cursor-pointer whitespace-nowrap rounded-md border border-[#24372d] bg-[#142019] px-2.5 text-[11px] font-medium text-[#3fd8ee] transition-colors hover:border-[#3fd8ee] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Kiểm tra kết nối (!ping)
+                </button>
               </div>
             </div>
           </div>
@@ -1026,23 +1059,87 @@ export function BotCommandPanel({
       ) : null}
 
       {tab === 'help' ? (
-        <div className="mt-4 border-t border-[#1e2e26] pt-4 text-[12px] leading-relaxed text-[#9cb0a5]">
-          <p className="mb-2.5 text-[#b9cbc1]">
-            Gửi qua <span className="font-mono text-[#e8f1ec]">/msg &lt;tên_bot&gt; !lệnh</span>, gõ trực tiếp trong chat Minecraft hoặc bấm nút trên web. Tương thích đầy đủ Mod <span className="font-mono text-[#27d884]">TouchSMP Helper v1.6.2</span>:
-          </p>
-          <div className="space-y-1.5 font-mono">
-            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
-              <span className="text-[#27d884]">!auth TouchSMP</span>
-              <span className="font-sans text-[#9cb0a5]">Tự nhận diện Mod TouchSMP và cấp quyền chủ bot qua /msg</span>
+        <div className="mt-4 space-y-4 border-t border-[#1e2e26] pt-4 text-[12px] leading-relaxed text-[#9cb0a5]">
+          <div className="rounded-lg border border-[#24372d] bg-[#142019] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[13px] font-semibold text-[#e8f1ec]">
+                <Link2 className="h-4 w-4 text-[#27d884]" aria-hidden="true" />
+                <span>Cầu nối máy chủ cho Mod (Giao thức v{modBridge?.protocol_version ?? 2})</span>
+              </div>
+              <span className="font-mono text-[11px] text-[#3fd8ee]">
+                {modBridge?.active_mods?.length
+                  ? `${modBridge.active_mods.length} Mod đang nối · ${modBridge.sse_clients} luồng live`
+                  : 'Sẵn sàng nhận Mod'}
+              </span>
             </div>
-            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
-              <span className="text-[#27d884]">!trangthai / !tui / !an / !macdo</span>
-              <span className="font-sans text-[#9cb0a5]">Báo HP &amp; Totem cho Mini HUD, xem túi, ăn hồi máu, mặc giáp tốt nhất</span>
+
+            <p className="mt-1.5 text-[12px] text-[#9cb0a5]">
+              Mod có thể kết nối trực tiếp tới máy chủ bot qua HTTP/SSE để nhận HP/Totem/PvP theo thời gian thực và gửi lệnh 2 chiều không bị trễ chat Minecraft, hoặc dùng kênh /msg tự nhận diện đa plugin.
+            </p>
+
+            {bridgeBaseUrl ? (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <code className="min-w-0 flex-1 truncate rounded-md border border-[#1e2e26] bg-[#0d1511] px-2.5 py-1.5 font-mono text-[11px] text-[#27d884]">
+                  {bridgeBaseUrl}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyBridgeUrl()}
+                  className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-[#24372d] bg-[#0d1511] px-2.5 text-[11px] font-medium text-[#e8f1ec] transition-colors hover:border-[#27d884]"
+                >
+                  {copiedBridgeUrl ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[#27d884]" aria-hidden="true" />
+                      <span className="text-[#27d884]">Đã chép</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Chép địa chỉ</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : null}
+
+            <div className="mt-2.5 grid grid-cols-1 gap-1 font-mono text-[11px] sm:grid-cols-2">
+              <div className="text-[#b9cbc1]">
+                <span className="text-[#27d884]">POST</span> /api/mod/handshake
+              </div>
+              <div className="text-[#b9cbc1]">
+                <span className="text-[#3fd8ee]">GET</span> /api/mod/state &amp; /api/mod/events
+              </div>
+              <div className="text-[#b9cbc1]">
+                <span className="text-[#27d884]">POST</span> /api/mod/command &amp; /api/mod/batch
+              </div>
+              <div className="text-[#b9cbc1]">
+                <span className="text-[#e3b341]">Bảo vệ:</span>{' '}
+                {modBridge?.auth_required ? 'Đã bật khóa MOD_API_KEY' : 'Chưa đặt MOD_API_KEY'}
+              </div>
             </div>
-            <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
-              <span className="text-[#27d884]">!hove [tên]</span>
-              <span className="font-sans text-[#9cb0a5]">Bật/tắt chế độ Hộ vệ đi theo sát và bảo vệ chủ bot liên tục</span>
-            </div>
+          </div>
+
+          <div>
+            <p className="mb-2.5 text-[#b9cbc1]">
+              Gửi qua <span className="font-mono text-[#e8f1ec]">/msg &lt;tên_bot&gt; !lệnh</span> (tự đổi sang <span className="font-mono text-[#e8f1ec]">/tell</span> hoặc <span className="font-mono text-[#e8f1ec]">/w</span> nếu server chặn /msg). Tương thích đầy đủ Mod <span className="font-mono text-[#27d884]">TouchSMP Helper</span>:
+            </p>
+            <div className="space-y-1.5 font-mono">
+              <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+                <span className="text-[#27d884]">!auth TouchSMP [ver]</span>
+                <span className="font-sans text-[#9cb0a5]">Tự nhận diện Mod TouchSMP, cấp quyền chủ bot &amp; mở nhịp lệnh nhanh</span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+                <span className="text-[#3fd8ee]">!ping · !hud</span>
+                <span className="font-sans text-[#9cb0a5]">Kiểm tra độ trễ kết nối &amp; đồng bộ gọn thông số HUD cho Mod</span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+                <span className="text-[#27d884]">!trangthai / !tui / !an / !macdo</span>
+                <span className="font-sans text-[#9cb0a5]">Báo HP &amp; Totem cho Mini HUD, xem túi, ăn hồi máu, mặc giáp tốt nhất</span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
+                <span className="text-[#27d884]">!hove [tên]</span>
+                <span className="font-sans text-[#9cb0a5]">Bật/tắt chế độ Hộ vệ đi theo sát và bảo vệ chủ bot liên tục</span>
+              </div>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[#1a2821] py-1">
               <span className="text-[#f0706b]">!pvp on|off · !danh &lt;tên&gt;</span>
               <span className="font-sans text-[#9cb0a5]">Bật/tắt PvP (tắt sẽ xóa mục tiêu đang khóa) hoặc đánh người chơi cụ thể</span>
@@ -1080,9 +1177,10 @@ export function BotCommandPanel({
               <span className="font-sans text-[#9cb0a5]">Đứng yên nhận đồ / tiếp tục hoạt động bình thường</span>
             </div>
           </div>
-          <p className="mt-2.5 text-[#8ca397]">
-            Bot tự động từ chối /tpa từ người lạ để tránh bẫy, chỉ đánh trả Enderman/quái trung lập khi bị tấn công trước, và luôn ưu tiên múc lại xô nước/tuyết bột sau khi đặt.
-          </p>
+            <p className="mt-2.5 text-[#8ca397]">
+              Bot tự động từ chối /tpa từ người lạ để tránh bẫy, chỉ đánh trả Enderman/quái trung lập khi bị tấn công trước, và luôn ưu tiên múc lại xô nước/tuyết bột sau khi đặt.
+            </p>
+          </div>
         </div>
       ) : null}
 

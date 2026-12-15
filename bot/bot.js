@@ -5,7 +5,7 @@ const mc = require('minecraft-protocol');
 const { createSurvivalController } = require('./survival');
 const { createHumanizer } = require('./humanizer');
 const { createVanillaSessionProfile, attachProtocolStealth } = require('./protocolStealth');
-const { createCommandEngine } = require('./commandEngine');
+const { createCommandEngine, parseIncomingWhisperLine } = require('./commandEngine');
 const { createSpawnChestRefiller } = require('./spawnChest');
 const {
   createBlockPlacer,
@@ -431,10 +431,23 @@ process.on('unhandledRejection', (err) => {
   log('ERROR', `Unhandled rejection: ${err?.message || err}`);
 });
 
-// Kênh nhận lệnh trực tiếp từ Web Console qua stdin (__CMD__:<JSON>)
+// Kênh nhận lệnh trực tiếp từ Web Console & Mod Bridge qua stdin (__CMD__:<JSON>) và trả kết quả tức thì (__CMD_RES__:<JSON>)
 const CMD_STDIN_PREFIX = '__CMD__:';
+const CMD_RES_PREFIX = '__CMD_RES__:';
+const MOD_STATE_PREFIX = '__MOD_STATE__:';
 let activeCommandDispatcher = null;
+let activeModStateEmitter = null;
+let activeModStateGetter = null;
 let stdinRemainder = '';
+
+function writeCommandResultFrame(reqId, resultObj) {
+  if (!reqId) return;
+  try {
+    process.stdout.write(`${CMD_RES_PREFIX}${JSON.stringify({ reqId, ...resultObj })}\n`);
+  } catch {
+    // ignore stdout write error
+  }
+}
 
 if (process.stdin) {
   process.stdin.setEncoding('utf8');
@@ -447,13 +460,31 @@ if (process.stdin) {
       if (line.startsWith(CMD_STDIN_PREFIX)) {
         try {
           const payload = JSON.parse(line.slice(CMD_STDIN_PREFIX.length));
+          const reqId = typeof payload?.reqId === 'string' ? payload.reqId : null;
           const cmdText = typeof payload?.command === 'string' ? payload.command : '';
           const sender = typeof payload?.sender === 'string' ? payload.sender : null;
-          if (!cmdText) continue;
+          const source = typeof payload?.source === 'string' ? payload.source : 'web';
+          if (!cmdText) {
+            writeCommandResultFrame(reqId, { ok: false, error: 'Lệnh rỗng.' });
+            continue;
+          }
           if (typeof activeCommandDispatcher === 'function') {
-            activeCommandDispatcher(cmdText, { source: 'web', fromChat: false, sender });
+            const res = activeCommandDispatcher(cmdText, { source, fromChat: false, sender });
+            const stateNow = typeof activeModStateGetter === 'function' ? activeModStateGetter() : null;
+            writeCommandResultFrame(reqId, {
+              ok: Boolean(res?.ok),
+              command: cmdText,
+              message: res?.message || null,
+              error: res?.error || null,
+              state: stateNow,
+            });
+            if (typeof activeModStateEmitter === 'function') {
+              activeModStateEmitter(true);
+            }
           } else {
-            log('CMD', 'Bot chưa vào thế giới game — vui lòng đợi bot kết nối xong rồi gửi lại lệnh.');
+            const waitMsg = 'Bot chưa vào thế giới game — vui lòng đợi bot kết nối xong rồi gửi lại lệnh.';
+            log('CMD', waitMsg);
+            writeCommandResultFrame(reqId, { ok: false, command: cmdText, error: waitMsg });
           }
         } catch {
           // Bỏ qua khung JSON lỗi
@@ -976,10 +1007,13 @@ function attachSmartBehaviors(bot) {
     },
     onCommandStateChanged: () => {
       emitMapSnapshot2D();
+      emitModStateTelemetry(true);
     },
   });
 
   activeCommandDispatcher = (cmdText, meta) => commandEngine.executeCommand(cmdText, meta);
+  activeModStateGetter = () => commandEngine.getModTelemetrySnapshot();
+  activeModStateEmitter = (force) => emitModStateTelemetry(force);
 
   let lastArmorAutoEquipAt = 0;
   let gearEquipTimer = null;
@@ -1053,35 +1087,29 @@ function attachSmartBehaviors(bot) {
     if (!alive || shuttingDown) return;
     commandEngine.onServerMessage(message);
 
-    // Fallback an toàn cho định dạng /msg tùy chỉnh (EssentialsX / CMI / HuskChat / Velocity / Việt hóa) khi Mineflayer không kích sự kiện whisper
-    const cleaned = String(message || '').replace(/§[0-9a-fk-or]/gi, '').trim();
-    if (cleaned && !cleaned.startsWith('<') && cleaned.includes('!')) {
-      const botNameEscaped = String(bot.username || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const m =
-        cleaned.match(/^\[(?:[^\]]*\s)?([A-Za-z0-9_]{3,16})\s*(?:->|→|»)\s*(?:me|you|tôi|bạn)\]\s*(![^\r\n]+)$/i) ||
-        cleaned.match(/^(?:\[[^\]]+\]\s*)?([A-Za-z0-9_]{3,16})\s*(?:->|→|»)\s*(?:me|you|tôi|bạn):?\s*(![^\r\n]+)$/i) ||
-        cleaned.match(/^([A-Za-z0-9_]{3,16})\s+(?:whispers to you|nhắn cho bạn|nhắn riêng cho bạn|thì thầm với bạn):\s*(![^\r\n]+)$/i) ||
-        cleaned.match(/^\[(?:Từ|From)\s+([A-Za-z0-9_]{3,16})\]\s*:?\s*(![^\r\n]+)$/i) ||
-        (botNameEscaped
-          ? cleaned.match(new RegExp(`^(?:\\[[^\\]]+\\]\\s*)?([A-Za-z0-9_]{3,16})\\s*(?:->|→|»)\\s*${botNameEscaped}\\s*[:\\]]?\\s*(![^\\r\\n]+)$`, 'i'))
-          : null);
-      if (m) {
-        const wSender = m[1];
-        const wText = m[2].trim();
-        const isOnlinePlayer = Boolean(
-          bot.players &&
-            Object.keys(bot.players).some((n) => n.toLowerCase() === wSender.toLowerCase())
-        );
-        const dedupKey = `${wSender.toLowerCase()}|${wText}`;
-        if (
-          isOnlinePlayer &&
-          wSender.toLowerCase() !== String(bot.username || '').toLowerCase() &&
-          !(dedupKey === lastWhisperHandledKey && Date.now() - lastWhisperHandledAt < 650)
-        ) {
-          lastWhisperHandledKey = dedupKey;
-          lastWhisperHandledAt = Date.now();
-          handleIncomingPlayerMessage(wSender, wText, true);
-        }
+    // Fallback đa plugin cho /msg (EssentialsX, CMI, HuskChat, VentureChat, Velocity, Purpur, Việt hóa, tag rank/hex)
+    const parsedWhisper = parseIncomingWhisperLine(message, bot.username || '');
+    if (parsedWhisper) {
+      const wSender = parsedWhisper.sender;
+      const wText = parsedWhisper.text;
+      const senderLower = wSender.toLowerCase();
+      const isOnlinePlayer = Boolean(
+        bot.players &&
+          Object.keys(bot.players).some((n) => n.toLowerCase() === senderLower)
+      );
+      const isConfiguredOwner = Boolean(
+        Array.isArray(CONFIG.commandOwners) &&
+          CONFIG.commandOwners.some((o) => String(o).toLowerCase() === senderLower)
+      );
+      const dedupKey = `${senderLower}|${wText}`;
+      if (
+        (isOnlinePlayer || isConfiguredOwner) &&
+        senderLower !== String(bot.username || '').toLowerCase() &&
+        !(dedupKey === lastWhisperHandledKey && Date.now() - lastWhisperHandledAt < 650)
+      ) {
+        lastWhisperHandledKey = dedupKey;
+        lastWhisperHandledAt = Date.now();
+        handleIncomingPlayerMessage(wSender, wText, true);
       }
     }
   });
@@ -1119,6 +1147,14 @@ function attachSmartBehaviors(bot) {
     if (mapTelemetryInterval) {
       clearInterval(mapTelemetryInterval);
       mapTelemetryInterval = null;
+    }
+    if (modTelemetryInterval) {
+      clearInterval(modTelemetryInterval);
+      modTelemetryInterval = null;
+    }
+    if (modSpawnSyncTimer) {
+      clearTimeout(modSpawnSyncTimer);
+      modSpawnSyncTimer = null;
     }
     if (attackTimeout) {
       clearTimeout(attackTimeout);
@@ -2542,6 +2578,27 @@ function attachSmartBehaviors(bot) {
     }
   }
 
+  let modTelemetryInterval = null;
+  let modSpawnSyncTimer = null;
+  let lastModStateFingerprint = '';
+  let lastModStateSentAt = 0;
+
+  function emitModStateTelemetry(force = false) {
+    try {
+      const snap = commandEngine.getModTelemetrySnapshot();
+      const now = Date.now();
+      const fp = `${snap.alive}|${snap.hp}|${snap.food}|${snap.totemCount}|${snap.pvpMode}|${snap.pvpStyle}|${snap.bodyguardTarget || ''}|${snap.activeTask?.summary || ''}|${snap.x !== null ? Math.round(snap.x) : ''},${snap.y !== null ? Math.round(snap.y) : ''},${snap.z !== null ? Math.round(snap.z) : ''}|${snap.heldItem || ''}|${snap.owners.join(',')}`;
+      if (!force && fp === lastModStateFingerprint && now - lastModStateSentAt < 4500) {
+        return;
+      }
+      lastModStateFingerprint = fp;
+      lastModStateSentAt = now;
+      process.stdout.write(`${MOD_STATE_PREFIX}${JSON.stringify(snap)}\n`);
+    } catch {
+      // ignore mod telemetry error
+    }
+  }
+
   function startBehaviors() {
     stopAllBehaviors();
 
@@ -2578,6 +2635,19 @@ function attachSmartBehaviors(bot) {
     emitMapSnapshot2D();
     mapTelemetryInterval = setInterval(emitMapSnapshot2D, 5000);
 
+    // Phát trạng thái Mod Bridge siêu nhẹ (diff-throttled mỗi 1 giây) để Mod cập nhật HUD thời gian thực
+    emitModStateTelemetry(true);
+    modTelemetryInterval = setInterval(() => emitModStateTelemetry(false), 1000);
+
+    // Tự đồng bộ báo lại cho chủ Mod TouchSMP đang online sau khi vào game / hồi sinh
+    if (modSpawnSyncTimer) clearTimeout(modSpawnSyncTimer);
+    modSpawnSyncTimer = setTimeout(() => {
+      modSpawnSyncTimer = null;
+      if (alive && !shuttingDown) {
+        commandEngine.notifyModOwnersOnSpawn();
+      }
+    }, 2200);
+
     // Tự kiểm tra mặc giáp & trang bị tốt nhất ngay sau khi spawn
     scheduleArmorAutoEquip(1200);
   }
@@ -2596,6 +2666,7 @@ function attachSmartBehaviors(bot) {
   bot.on('death', () => {
     alive = false;
     commandEngine.resetOnDeath();
+    emitModStateTelemetry(true);
     log('BOT', 'Nhân vật đã chết — dừng toàn bộ phím điều khiển để giữ kết nối ổn định.');
     stopAllBehaviors();
 
@@ -2616,6 +2687,8 @@ function attachSmartBehaviors(bot) {
   return () => {
     alive = false;
     activeCommandDispatcher = null;
+    activeModStateEmitter = null;
+    activeModStateGetter = null;
     if (gearEquipTimer) {
       clearTimeout(gearEquipTimer);
       gearEquipTimer = null;

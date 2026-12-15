@@ -110,6 +110,43 @@ export interface BotMapSnapshot {
   updatedAt: number;
 }
 
+export interface ModBridgeActiveClient {
+  modName: string;
+  modVersion: string;
+  playerName: string | null;
+  lastSeenAt: number;
+}
+
+export interface ModBridgeSummary {
+  protocol_version: number;
+  auth_required: boolean;
+  sse_clients: number;
+  active_mods: ModBridgeActiveClient[];
+  last_mod_ping_at: number | null;
+  bot_state?: {
+    username: string;
+    alive: boolean;
+    hp: number;
+    food: number;
+    totemCount: number;
+    pingMs: number | null;
+    pvpMode: boolean;
+    pvpStyle: string;
+    pvpSkills: Record<string, boolean>;
+    bodyguardTarget: string | null;
+    whisperCommand: string;
+    updatedAt: number;
+  } | null;
+}
+
+export interface BotCommandResult {
+  ok: boolean;
+  command: string;
+  message?: string | null;
+  error?: string | null;
+  duration_ms?: number;
+}
+
 export interface BotStatusResponse {
   status: BotStatusKind;
   started_at: string | null;
@@ -118,6 +155,7 @@ export interface BotStatusResponse {
   logs: BotLogEntry[];
   history: BotSessionRecord[];
   map: BotMapSnapshot | null;
+  mod_bridge?: ModBridgeSummary | null;
 }
 
 export interface WorkflowRun {

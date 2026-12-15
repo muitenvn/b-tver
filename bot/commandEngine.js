@@ -138,6 +138,12 @@ const KNOWN_COMMAND_VERBS = new Set([
   'crouch',
   'nhay',
   'jump',
+  'ping',
+  'ketnoi',
+  'connect',
+  'hud',
+  'dongbo',
+  'sync',
 ]);
 
 // Danh mục lệnh nguồn duy nhất (Single Source of Truth) cho !help / !hap — luôn tự đồng bộ mọi lệnh của bot!
@@ -155,7 +161,7 @@ const COMMAND_HELP_CATALOG = [
   {
     key: 'core',
     adminOnly: false,
-    line: '[Lệnh 3/4] Điều khiển: !stop (đứng yên) | !tiep (đi lại) | !ngoi | !nhay | !trangthai (HP/Totem/PvP) | !help',
+    line: '[Lệnh 3/4] Điều khiển: !stop | !tiep | !ping | !hud | !ngoi | !nhay | !trangthai | !help',
   },
   {
     key: 'pvp',
@@ -163,6 +169,48 @@ const COMMAND_HELP_CATALOG = [
     line: '[Lệnh 4/4] PvP & Cài đặt: !pvp [on|off] | !danh <tên> | !kieupvp <full|kiem|crystal|cung|thu> | !caidat <mục> <on|off> | !thoat',
   },
 ];
+
+/**
+ * Bộ phân tích tin nhắn riêng (/msg, /tell, /w) đa plugin (EssentialsX, CMI, HuskChat, VentureChat, Velocity, Purpur, Việt hóa).
+ * Chống sót lệnh từ Mod khi server có tag rank [VIP], mã màu hex §x..., hoặc ký hiệu mũi tên khác nhau.
+ */
+function parseIncomingWhisperLine(rawMessage, botUsername = '') {
+  const cleaned = String(rawMessage || '')
+    .replace(/§x(?:§[0-9a-f]){6}/gi, '')
+    .replace(/§[0-9a-fk-or]/gi, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim();
+  if (!cleaned || cleaned.startsWith('<') || !cleaned.includes('!')) return null;
+
+  const botNameEscaped = String(botUsername || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const arrow = '(?:->|=>|→|»|›|➡|➜)';
+  const optPrefix = '(?:[✉★•▪▸\\[\\(][^\\]!\\r\\n]{0,32}[\\]\\)]\\s*)*';
+
+  const patterns = [
+    new RegExp(`^\\[[^\\]]*?\\b([A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:me|you|tôi|bạn)\\]\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^${optPrefix}([A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:me|you|tôi|bạn)\\s*[:\\]\\)]?\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^${optPrefix}([A-Za-z0-9_]{3,16})\\s+(?:whispers to you|whispers|nhắn cho bạn|nhắn riêng cho bạn|nhắn riêng|thì thầm với bạn)\\s*[:\\-]\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^[\\[\\(](?:Từ|From|PM|MSG)\\s+(?:\\[[^\\]]+\\]\\s*)?([A-Za-z0-9_]{3,16})[\\]\\)]\\s*:?\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^\\[(?:PM|MSG|Whisper|Riêng)\\]\\s*(?:\\[[^\\]]+\\]\\s*)?([A-Za-z0-9_]{3,16})\\s*:?\\s*(![^\\r\\n]+)$`, 'i'),
+  ];
+  if (botNameEscaped) {
+    patterns.push(
+      new RegExp(`^${optPrefix}([A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:\\[[^\\]]+\\]\\s*)?${botNameEscaped}\\s*[:\\]\\)]?\\s*(![^\\r\\n]+)$`, 'i')
+    );
+  }
+
+  for (let i = 0; i < patterns.length; i++) {
+    const m = cleaned.match(patterns[i]);
+    if (m && m[1] && m[2]) {
+      const sender = m[1].trim();
+      const text = m[2].trim();
+      if (PLAYER_NAME_REGEX.test(sender) && text.startsWith('!')) {
+        return { sender, text };
+      }
+    }
+  }
+  return null;
+}
 
 const KEEP_ESSENTIAL_ITEM_NAMES = new Set([
   'mace',
@@ -466,16 +514,25 @@ function parseCommandText(rawInput, context = {}) {
     return { ok: true, action: 'status' };
   }
 
-  // 2a. Nhận diện Mod Client qua tin nhắn riêng (/msg <tên_bot> !auth TouchSMP)
+  // 2a. Nhận diện Mod Client qua tin nhắn riêng (/msg <tên_bot> !auth TouchSMP [version])
   if (verb === 'auth') {
     const modName = tokens[1] ? String(tokens[1]).trim() : '';
-    if (!modName || modName.toLowerCase() !== 'touchsmp' || tokens.length > 2) {
+    const modVersion = tokens[2] ? String(tokens[2]).trim().slice(0, 24) : null;
+    if (!modName || modName.toLowerCase() !== 'touchsmp' || tokens.length > 3) {
       return {
         ok: false,
         error: 'Tên mod nhận diện không hợp lệ. Cú pháp: /msg <tên_bot> !auth TouchSMP',
       };
     }
-    return { ok: true, action: 'mod_auth', modName: 'TouchSMP' };
+    return { ok: true, action: 'mod_auth', modName: 'TouchSMP', modVersion };
+  }
+
+  // 2a1. Kiểm tra kết nối / độ trễ & đồng bộ HUD cho Mod (!ping / !ketnoi / !hud / !dongbo / !sync)
+  if (verb === 'ping' || verb === 'ketnoi' || verb === 'connect') {
+    return { ok: true, action: 'mod_ping' };
+  }
+  if (verb === 'hud' || verb === 'dongbo' || verb === 'sync') {
+    return { ok: true, action: 'mod_hud' };
   }
 
   // 2a2. Chế độ Hộ vệ (theo sát bảo vệ liên tục): !hove [on|off|<ten>]
@@ -1072,26 +1129,202 @@ function createCommandEngine(bot, deps) {
     });
   }
 
+  const WHISPER_COMMANDS = ['/msg', '/tell', '/w'];
+  let whisperCommandIndex = 0;
+  let lastWhisperSentAt = 0;
+  let lastWhisperPayload = null;
+  let whisperRetriedForCurrent = false;
+  const whisperQueue = [];
+  let whisperFlushTimer = null;
+  const verifiedModOwners = new Set();
+
+  function getActiveWhisperCommand() {
+    return WHISPER_COMMANDS[whisperCommandIndex] || '/msg';
+  }
+
+  function dispatchWhisperRaw(playerName, cleanText) {
+    if (!bot || typeof bot.chat !== 'function') return false;
+    const cmd = getActiveWhisperCommand();
+    const now = Date.now();
+    lastWhisperBySender.set(playerName.toLowerCase(), now);
+    lastWhisperSentAt = now;
+    lastWhisperPayload = { playerName, cleanText, sentAt: now };
+    whisperRetriedForCurrent = false;
+    try {
+      bot.chat(`${cmd} ${playerName} ${cleanText}`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function scheduleWhisperQueueFlush(delayMs = 280) {
+    if (whisperFlushTimer || whisperQueue.length === 0) return;
+    whisperFlushTimer = setTimeout(() => {
+      whisperFlushTimer = null;
+      if (!isAlive() || isShuttingDown() || whisperQueue.length === 0) {
+        whisperQueue.length = 0;
+        return;
+      }
+      const next = whisperQueue.shift();
+      if (next) {
+        dispatchWhisperRaw(next.playerName, next.cleanText);
+      }
+      if (whisperQueue.length > 0) {
+        scheduleWhisperQueueFlush(280);
+      }
+    }, Math.max(80, delayMs));
+  }
+
   function safeWhisper(playerName, text, bypassThrottle = false) {
     if (!playerName || !PLAYER_NAME_REGEX.test(playerName)) return false;
     if (!bot || typeof bot.chat !== 'function') return false;
     if (bot.username && playerName.toLowerCase() === String(bot.username).toLowerCase()) return false;
-    const now = Date.now();
-    const key = playerName.toLowerCase();
-    const prevAt = lastWhisperBySender.get(key) || 0;
-    if (!bypassThrottle && now - prevAt < 900) return false;
     const cleanText = String(text || '')
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 140);
+      .slice(0, 155);
     if (!cleanText) return false;
-    lastWhisperBySender.set(key, now);
+
+    const now = Date.now();
+    const key = playerName.toLowerCase();
+    const prevAt = lastWhisperBySender.get(key) || 0;
+    const minGapMs = bypassThrottle ? 180 : 320;
+    if (now - prevAt >= minGapMs && whisperQueue.length === 0) {
+      return dispatchWhisperRaw(playerName, cleanText);
+    }
+
+    // Xếp hàng tuần tự thay vì vứt bỏ tin phản hồi Mod khi người dùng bấm liên tiếp!
+    const dupIdx = whisperQueue.findIndex(
+      (q) => q.playerName.toLowerCase() === key && q.cleanText === cleanText
+    );
+    if (dupIdx === -1) {
+      if (whisperQueue.length >= 8) {
+        whisperQueue.shift();
+      }
+      whisperQueue.push({ playerName, cleanText });
+    }
+    const waitMs = Math.max(180, minGapMs - (now - prevAt));
+    scheduleWhisperQueueFlush(waitMs);
+    return true;
+  }
+
+  function getBotPingMs() {
     try {
-      bot.chat(`/msg ${playerName} ${cleanText}`);
-      return true;
+      const selfEntry = bot.username && bot.players ? bot.players[bot.username] : null;
+      if (selfEntry && typeof selfEntry.ping === 'number' && Number.isFinite(selfEntry.ping)) {
+        return Math.max(0, Math.round(selfEntry.ping));
+      }
     } catch {
-      return false;
+      // ignore
+    }
+    return null;
+  }
+
+  function getModTelemetrySnapshot() {
+    const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
+    const pos = bot.entity?.position || null;
+    const hpVal = typeof bot.health === 'number' ? Math.round(bot.health * 10) / 10 : 20;
+    const foodVal = typeof bot.food === 'number' ? Math.round(bot.food * 10) / 10 : 20;
+    const oxygenVal = typeof bot.oxygenLevel === 'number' ? bot.oxygenLevel : 20;
+    let totemCount = 0;
+    let gappleCount = 0;
+    let waterBuckets = 0;
+    let pearls = 0;
+    let crystals = 0;
+    let obsidian = 0;
+    let blocks = 0;
+    let armorCount = 0;
+    try {
+      const slots = bot.inventory?.slots || [];
+      for (const s of [5, 6, 7, 8]) {
+        if (slots[s]?.name) armorCount++;
+      }
+      const items = bot.inventory && typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it || !it.name) continue;
+        const c = Number(it.count || 0);
+        if (it.name === 'totem_of_undying') totemCount += c;
+        else if (it.name === 'golden_apple' || it.name === 'enchanted_golden_apple') gappleCount += c;
+        else if (it.name === 'water_bucket') waterBuckets += c;
+        else if (it.name === 'ender_pearl') pearls += c;
+        else if (it.name === 'end_crystal') crystals += c;
+        else if (it.name === 'obsidian') obsidian += c;
+        else if (
+          it.name === 'cobblestone' ||
+          it.name === 'cobbled_deepslate' ||
+          it.name === 'stone' ||
+          it.name === 'dirt' ||
+          it.name === 'netherrack' ||
+          it.name.endsWith('_planks')
+        ) {
+          blocks += c;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const emptySlots =
+      bot.inventory && typeof bot.inventory.emptySlotCount === 'function'
+        ? bot.inventory.emptySlotCount()
+        : 0;
+    const pvpCfg = surv?.getPvpConfig?.() || { style: 'full', skills: {} };
+    const pvpState = surv?.getPvpState?.() || {};
+    const dimRaw = String(bot.game?.dimension || 'overworld').replace(/^minecraft:/, '');
+    return {
+      username: bot.username || '',
+      alive: Boolean(isAlive()),
+      hp: hpVal,
+      maxHp: 20,
+      food: foodVal,
+      oxygen: oxygenVal,
+      totemCount,
+      gappleCount,
+      waterBuckets,
+      pearls,
+      crystals,
+      obsidian,
+      blocks,
+      emptySlots,
+      heldItem: bot.heldItem?.name || null,
+      armorCount,
+      dimension: dimRaw,
+      x: pos ? Math.round(pos.x * 10) / 10 : null,
+      y: pos ? Math.round(pos.y * 10) / 10 : null,
+      z: pos ? Math.round(pos.z * 10) / 10 : null,
+      pingMs: getBotPingMs(),
+      pvpMode: Boolean(surv?.isPvpModeEnabled?.()),
+      pvpStyle: pvpCfg.style || 'full',
+      pvpSkills: { ...(pvpCfg.skills || {}) },
+      huntTarget: pvpState.huntTarget || null,
+      bodyguardTarget: surv?.getBodyguardTarget?.() || null,
+      activeTask: getPublicState(),
+      owners: Array.from(ownerSet),
+      whisperCommand: getActiveWhisperCommand(),
+      updatedAt: Date.now(),
+    };
+  }
+
+  function notifyModOwnersOnSpawn() {
+    if (!isAlive() || isShuttingDown() || !bot.players) return;
+    const targets = new Set([...verifiedModOwners]);
+    if (targets.size === 0 && ownerSet.size > 0) {
+      for (const o of ownerSet) targets.add(o);
+    }
+    if (targets.size === 0) return;
+
+    const snap = getModTelemetrySnapshot();
+    const msg = `[TouchSMP] Bot ${snap.username} đã trực tuyến | HP: ${Math.round(snap.hp)} | Totem: ${snap.totemCount} | PvP: ${snap.pvpMode ? 'ON' : 'OFF'}`;
+    let sentCount = 0;
+    for (const lowerName of targets) {
+      if (sentCount >= 2) break;
+      const found = findOnlinePlayerEntry(lowerName);
+      if (found && found.name !== bot.username) {
+        safeWhisper(found.name, msg, true);
+        sentCount++;
+      }
     }
   }
 
@@ -1457,11 +1690,11 @@ function createCommandEngine(bot, deps) {
       const verb = extractCommandVerbIfPrefixed(rawText);
       const isKnownBotCommand = Boolean(verb && KNOWN_COMMAND_VERBS.has(verb));
 
-      // Kiểm tra ngoại lệ duy nhất: nhận diện Mod TouchSMP CHỈ QUA TIN NHẮN RIÊNG (/msg <tên_bot> !auth TouchSMP)
+      // Kiểm tra ngoại lệ duy nhất: nhận diện Mod TouchSMP CHỈ QUA TIN NHẮN RIÊNG (/msg <tên_bot> !auth TouchSMP [ver])
       const trimmedCmd = String(rawText || '').trim();
       const isModAuthWhisper =
         fromWhisper &&
-        /^!auth\s+touchsmp$/i.test(trimmedCmd) &&
+        /^!auth\s+touchsmp(?:\s+\S+)?$/i.test(trimmedCmd) &&
         PLAYER_NAME_REGEX.test(sender);
 
       // Nếu cấu hình có danh sách chủ sở hữu, chỉ cho phép người trong danh sách ra lệnh qua chat/nhắn riêng
@@ -1481,13 +1714,17 @@ function createCommandEngine(bot, deps) {
         return { ok: false, ignore: true };
       }
 
-      // Chống spam lệnh từ chat (giãn cách tối thiểu 1.2 giây mỗi người)
+      // Chống spam lệnh từ chat: Chủ bot / Mod qua tin nhắn riêng (/msg) được phản hồi siêu nhanh (260ms) để không rơi nút bấm!
       const now = Date.now();
-      const prevAt = lastChatCmdBySender.get(sender.toLowerCase()) || 0;
-      if (now - prevAt < 1200) {
+      const senderLower = sender.toLowerCase();
+      const isTrustedModChannel =
+        fromWhisper && (verifiedModOwners.has(senderLower) || ownerSet.has(senderLower) || isModAuthWhisper);
+      const minCmdIntervalMs = isTrustedModChannel ? 260 : 1200;
+      const prevAt = lastChatCmdBySender.get(senderLower) || 0;
+      if (now - prevAt < minCmdIntervalMs) {
         return { ok: false, ignore: true };
       }
-      lastChatCmdBySender.set(sender.toLowerCase(), now);
+      lastChatCmdBySender.set(senderLower, now);
     }
 
     const parsed = parseCommandText(rawText, { fromChat });
@@ -1568,19 +1805,41 @@ function createCommandEngine(bot, deps) {
         };
       }
       const isNewOwner = addOwnerRuntime(sender);
-      const confirmMsg = `Đã nhận diện mod TouchSMP! Đã cấp quyền chủ sở hữu cho ${sender} (Bot: ${bot.username}).`;
+      verifiedModOwners.add(sender.toLowerCase());
+      const verTag = parsed.modVersion ? ` v${parsed.modVersion}` : '';
+      const confirmMsg = `Đã nhận diện mod TouchSMP${verTag}! Đã cấp quyền chủ sở hữu cho ${sender} (Bot: ${bot.username}).`;
       log(
         'AUTH',
         isNewOwner
-          ? `Đã nhận diện mod TouchSMP từ ${sender} qua /msg — đã cấp quyền chủ sở hữu mới!`
-          : `Đã nhận diện lại mod TouchSMP từ chủ bot ${sender} qua /msg.`
+          ? `Đã nhận diện mod TouchSMP${verTag} từ ${sender} qua /msg — đã cấp quyền chủ sở hữu mới!`
+          : `Đã nhận diện lại mod TouchSMP${verTag} từ chủ bot ${sender} qua /msg.`
       );
+      notifyChanged();
       return {
         ok: true,
         rawWhisper: true,
         bypassWhisperThrottle: true,
         message: confirmMsg,
       };
+    }
+
+    // Lệnh kiểm tra kết nối tức thì cho Mod (!ping / !ketnoi)
+    if (parsed.action === 'mod_ping') {
+      const snap = getModTelemetrySnapshot();
+      const pingText = snap.pingMs !== null ? `${snap.pingMs}ms` : 'N/A';
+      const guardText = snap.bodyguardTarget ? `ON(${snap.bodyguardTarget})` : 'OFF';
+      const msg = `[TouchSMP] Pong! Bot: ${snap.username} | Ping: ${pingText} | HP: ${Math.round(snap.hp)} | Totem: ${snap.totemCount} | PvP: ${snap.pvpMode ? 'ON' : 'OFF'} | Hộ vệ: ${guardText}`;
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+    }
+
+    // Lệnh đồng bộ HUD gọn cho Mod (!hud / !dongbo / !sync)
+    if (parsed.action === 'mod_hud') {
+      const snap = getModTelemetrySnapshot();
+      const pingText = snap.pingMs !== null ? `${snap.pingMs}ms` : 'N/A';
+      const xyz = snap.x !== null ? `${Math.floor(snap.x)},${Math.floor(snap.y)},${Math.floor(snap.z)}` : '0,0,0';
+      const guardText = snap.bodyguardTarget ? `ON(${snap.bodyguardTarget})` : 'OFF';
+      const msg = `[HUD] HP:${Math.round(snap.hp)} Food:${Math.round(snap.food)} Totem:${snap.totemCount} PvP:${snap.pvpMode ? `ON(${snap.pvpStyle})` : 'OFF'} Guard:${guardText} Dim:${snap.dimension} XYZ:${xyz} Ping:${pingText}`;
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
     }
 
     // Chế độ Hộ vệ (!hove [on|off|<tên>]): theo sát và bảo vệ liên tục
@@ -2530,6 +2789,32 @@ function createCommandEngine(bot, deps) {
         activeTask.summary = `Mang ${activeTask.collected} ${activeTask.blockName} về giao cho ${req || 'người chơi'}`;
         notifyChanged();
       }
+      return;
+    }
+
+    // 1b. Tự chuyển lệnh nhắn riêng (/msg -> /tell -> /w) nếu server tắt /msg để Mod không bị mất phản hồi!
+    if (
+      !recentlySentTpa &&
+      lastWhisperPayload &&
+      !whisperRetriedForCurrent &&
+      now - lastWhisperSentAt <= 2500 &&
+      (norm.includes('unknown command') ||
+        norm.includes('khong co lenh') ||
+        norm.includes('lenh khong ton tai') ||
+        norm.includes('no permission') ||
+        norm.includes('khong co quyen'))
+    ) {
+      whisperRetriedForCurrent = true;
+      const prevCmd = getActiveWhisperCommand();
+      whisperCommandIndex = (whisperCommandIndex + 1) % WHISPER_COMMANDS.length;
+      const nextCmd = getActiveWhisperCommand();
+      log('MOD', `Server không hỗ trợ ${prevCmd} — tự động chuyển sang ${nextCmd} và gửi lại phản hồi cho ${lastWhisperPayload.playerName}.`);
+      const retryPayload = lastWhisperPayload;
+      setTimeout(() => {
+        if (isAlive() && !isShuttingDown()) {
+          dispatchWhisperRaw(retryPayload.playerName, retryPayload.cleanText);
+        }
+      }, 180);
       return;
     }
 
@@ -4028,6 +4313,11 @@ function createCommandEngine(bot, deps) {
     digBusy = false;
     deliverBusy = false;
     suppressDroppedPickupUntil = 0;
+    whisperQueue.length = 0;
+    if (whisperFlushTimer) {
+      clearTimeout(whisperFlushTimer);
+      whisperFlushTimer = null;
+    }
     clearCmdPath(true);
     const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
     surv?.setBodyguardTarget?.(null);
@@ -4049,6 +4339,8 @@ function createCommandEngine(bot, deps) {
     isDigging,
     isSuppressingItemPickup,
     getPublicState,
+    getModTelemetrySnapshot,
+    notifyModOwnersOnSpawn,
     getActiveGoalForMap,
     getActivePathForMap,
     cancelTask,
@@ -4059,6 +4351,7 @@ function createCommandEngine(bot, deps) {
 module.exports = {
   createCommandEngine,
   parseCommandText,
+  parseIncomingWhisperLine,
   collectUnusedItemsToDump,
   COMMAND_HELP_CATALOG,
   UNBREAKABLE_OR_INVALID_BLOCKS,

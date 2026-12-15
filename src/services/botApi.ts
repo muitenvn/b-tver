@@ -1,4 +1,4 @@
-import type { BotConfig, BotStatusResponse } from '../types';
+import type { BotCommandResult, BotConfig, BotStatusResponse } from '../types';
 
 function formatApiError(status: number, fallbackMessage: string): string {
   if (status === 405 || status === 404) {
@@ -82,7 +82,7 @@ export async function clearLocalBotLogs(): Promise<void> {
 export async function sendBotCommand(
   command: string,
   sender?: string
-): Promise<{ ok: boolean; command: string }> {
+): Promise<BotCommandResult> {
   const res = await fetch('/api/bot/command', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -95,7 +95,9 @@ export async function sendBotCommand(
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     command?: string;
-    error?: string;
+    message?: string | null;
+    error?: string | null;
+    duration_ms?: number;
   };
 
   if (!res.ok) {
@@ -107,5 +109,8 @@ export async function sendBotCommand(
   return {
     ok: Boolean(data.ok),
     command: data.command || command,
+    message: data.message ?? null,
+    error: data.error ?? null,
+    duration_ms: data.duration_ms,
   };
 }

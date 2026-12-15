@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -108,12 +109,68 @@ interface BotMapSnapshot {
   updatedAt: number;
 }
 
+interface ModBotState {
+  username: string;
+  alive: boolean;
+  hp: number;
+  maxHp: number;
+  food: number;
+  oxygen: number;
+  totemCount: number;
+  gappleCount: number;
+  waterBuckets: number;
+  pearls: number;
+  crystals: number;
+  obsidian: number;
+  blocks: number;
+  emptySlots: number;
+  heldItem: string | null;
+  armorCount: number;
+  dimension: string;
+  x: number | null;
+  y: number | null;
+  z: number | null;
+  pingMs: number | null;
+  pvpMode: boolean;
+  pvpStyle: string;
+  pvpSkills: Record<string, boolean>;
+  huntTarget: string | null;
+  bodyguardTarget: string | null;
+  activeTask: BotActiveTask | null;
+  owners: string[];
+  whisperCommand: string;
+  updatedAt: number;
+}
+
+interface ModClientRecord {
+  id: string;
+  modName: string;
+  modVersion: string;
+  playerName: string | null;
+  connectedAt: number;
+  lastSeenAt: number;
+}
+
+interface CommandDispatchResult {
+  ok: boolean;
+  command: string;
+  message: string | null;
+  error: string | null;
+  duration_ms: number;
+  state: ModBotState | null;
+}
+
 type RuntimeStatus = 'stopped' | 'initializing' | 'running';
 
 const MAX_LOGS = 250;
 const MAX_HISTORY = 10;
 const MAX_MAP_TRAIL = 75;
 const MAP_TELEMETRY_PREFIX = '__MAP2D__:';
+const MOD_STATE_PREFIX = '__MOD_STATE__:';
+const CMD_RES_PREFIX = '__CMD_RES__:';
+const MOD_BRIDGE_PROTOCOL_VERSION = 2;
+const MAX_MOD_SSE_CLIENTS = 12;
+const MOD_CLIENT_IDLE_MS = 5 * 60 * 1000;
 
 let activeChild: ChildProcessWithoutNullStreams | null = null;
 let runtimeStatus: RuntimeStatus = 'stopped';
@@ -128,10 +185,184 @@ let nextSessionId = 1;
 const logBuffer: BotLogEntry[] = [];
 const sessionHistory: BotSessionRecord[] = [];
 let latestMapSnapshot: BotMapSnapshot | null = null;
+let latestModState: ModBotState | null = null;
 const mapTrail: Array<[number, number]> = [];
+
+// Hàng đợi ánh xạ phản hồi lệnh hai chiều (__CMD__ -> __CMD_RES__)
+interface PendingCmdEntry {
+  command: string;
+  startedAt: number;
+  resolve: (res: CommandDispatchResult) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+const pendingCmdRequests = new Map<string, PendingCmdEntry>();
+
+// Quản lý Mod client kết nối trực tiếp & luồng SSE thời gian thực
+const modSseClients = new Set<Response>();
+const connectedModClients = new Map<string, ModClientRecord>();
+let lastModPingAt: number | null = null;
+let lastSseStateBroadcastAt = 0;
+
+// Rate limiter trượt gọn nhẹ theo IP cho /api/mod/*
+const modRateLimitMap = new Map<string, number[]>();
+
+function getConfiguredModApiKey(): string {
+  return String(process.env.MOD_API_KEY || '').trim();
+}
+
+function constantTimeSecretMatch(provided: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function extractModApiKeyFromHeaders(req: Request): string {
+  const authHeader = req.header('authorization') || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const directHeader = req.header('x-mod-key') || '';
+  return directHeader.trim();
+}
+
+function requireModAuth(req: Request, res: Response, next: NextFunction): void {
+  const expectedKey = getConfiguredModApiKey();
+  if (!expectedKey) {
+    next();
+    return;
+  }
+  const provided = extractModApiKeyFromHeaders(req);
+  if (!provided || !constantTimeSecretMatch(provided, expectedKey)) {
+    res.status(401).json({
+      ok: false,
+      error: 'Thiếu hoặc sai khóa kết nối Mod (gửi qua header Authorization: Bearer <key> hoặc X-Mod-Key).',
+    });
+    return;
+  }
+  next();
+}
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function checkModRateLimit(req: Request, res: Response, maxPerMinute = 90): boolean {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const windowStart = now - 60000;
+  let bucket = modRateLimitMap.get(ip);
+  if (!bucket) {
+    bucket = [];
+    modRateLimitMap.set(ip, bucket);
+  }
+  while (bucket.length > 0 && bucket[0] < windowStart) {
+    bucket.shift();
+  }
+  if (bucket.length >= maxPerMinute) {
+    res.status(429).json({
+      ok: false,
+      error: 'Mod gửi yêu cầu quá nhanh — vui lòng giảm nhịp gọi API trong giây lát.',
+    });
+    return false;
+  }
+  bucket.push(now);
+  if (modRateLimitMap.size > 128) {
+    for (const [k, list] of modRateLimitMap.entries()) {
+      if (list.length === 0 || list[list.length - 1] < windowStart) {
+        modRateLimitMap.delete(k);
+      }
+    }
+  }
+  return true;
+}
+
+function pruneIdleModClients(now = Date.now()): void {
+  for (const [id, rec] of connectedModClients.entries()) {
+    if (now - rec.lastSeenAt > MOD_CLIENT_IDLE_MS) {
+      connectedModClients.delete(id);
+    }
+  }
+  while (connectedModClients.size > 20) {
+    const oldest = connectedModClients.keys().next().value;
+    if (!oldest) break;
+    connectedModClients.delete(oldest);
+  }
+}
+
+function registerOrTouchModClient(modName: string, modVersion: string, playerName: string | null): ModClientRecord {
+  const now = Date.now();
+  pruneIdleModClients(now);
+  const key = `${modName.toLowerCase()}|${(playerName || 'anon').toLowerCase()}`;
+  const existing = connectedModClients.get(key);
+  if (existing) {
+    existing.modVersion = modVersion;
+    existing.lastSeenAt = now;
+    return existing;
+  }
+  const rec: ModClientRecord = {
+    id: crypto.randomBytes(6).toString('hex'),
+    modName,
+    modVersion,
+    playerName,
+    connectedAt: now,
+    lastSeenAt: now,
+  };
+  connectedModClients.set(key, rec);
+  return rec;
+}
+
+function broadcastModEvent(eventName: string, payload: unknown): void {
+  if (modSseClients.size === 0) return;
+  let frame = '';
+  try {
+    frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  } catch {
+    return;
+  }
+  for (const clientRes of modSseClients) {
+    try {
+      clientRes.write(frame);
+    } catch {
+      modSseClients.delete(clientRes);
+    }
+  }
+}
+
+function buildModBridgePublicSummary() {
+  pruneIdleModClients();
+  return {
+    protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+    auth_required: Boolean(getConfiguredModApiKey()),
+    sse_clients: modSseClients.size,
+    active_mods: Array.from(connectedModClients.values()).map((m) => ({
+      modName: m.modName,
+      modVersion: m.modVersion,
+      playerName: m.playerName,
+      lastSeenAt: m.lastSeenAt,
+    })),
+    last_mod_ping_at: lastModPingAt,
+    bot_state: latestModState,
+  };
+}
+
+function rejectAllPendingCommands(reason: string): void {
+  for (const [reqId, entry] of pendingCmdRequests.entries()) {
+    clearTimeout(entry.timer);
+    pendingCmdRequests.delete(reqId);
+    entry.resolve({
+      ok: false,
+      command: entry.command,
+      message: null,
+      error: reason,
+      duration_ms: Math.max(0, Date.now() - entry.startedAt),
+      state: latestModState,
+    });
+  }
+}
 
 function resetMapTelemetry(): void {
   latestMapSnapshot = null;
+  latestModState = null;
   mapTrail.length = 0;
 }
 
@@ -157,6 +388,154 @@ function ingestMapTelemetryLine(line: string): boolean {
     // ignore malformed telemetry frame
   }
   return true;
+}
+
+function ingestModStateLine(line: string): boolean {
+  if (!line.startsWith(MOD_STATE_PREFIX)) return false;
+  try {
+    const parsed = JSON.parse(line.slice(MOD_STATE_PREFIX.length)) as ModBotState;
+    if (!parsed || typeof parsed !== 'object') return true;
+    latestModState = parsed;
+    const now = Date.now();
+    if (now - lastSseStateBroadcastAt >= 320) {
+      lastSseStateBroadcastAt = now;
+      broadcastModEvent('state', {
+        status: runtimeStatus,
+        session_id: activeSessionId,
+        server_time: now,
+        state: latestModState,
+      });
+    }
+  } catch {
+    // ignore malformed mod telemetry frame
+  }
+  return true;
+}
+
+function ingestCommandResultLine(line: string): boolean {
+  if (!line.startsWith(CMD_RES_PREFIX)) return false;
+  try {
+    const raw = JSON.parse(line.slice(CMD_RES_PREFIX.length)) as {
+      reqId?: string;
+      ok?: boolean;
+      command?: string;
+      message?: string | null;
+      error?: string | null;
+      state?: ModBotState | null;
+    };
+    if (raw.state && typeof raw.state === 'object') {
+      latestModState = raw.state;
+    }
+    const reqId = typeof raw.reqId === 'string' ? raw.reqId : '';
+    const entry = reqId ? pendingCmdRequests.get(reqId) : undefined;
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingCmdRequests.delete(reqId);
+      const result: CommandDispatchResult = {
+        ok: Boolean(raw.ok),
+        command: raw.command || entry.command,
+        message: typeof raw.message === 'string' ? raw.message : null,
+        error: typeof raw.error === 'string' ? raw.error : null,
+        duration_ms: Math.max(0, Date.now() - entry.startedAt),
+        state: latestModState,
+      };
+      entry.resolve(result);
+      broadcastModEvent('command_result', result);
+    }
+  } catch {
+    // ignore malformed command result frame
+  }
+  return true;
+}
+
+function sanitizeCommandInput(rawCommand: unknown): string {
+  const str = typeof rawCommand === 'string' ? rawCommand : '';
+  let cleaned = str.replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
+  if (cleaned && !cleaned.startsWith('!') && !cleaned.startsWith('/')) {
+    cleaned = `!${cleaned}`;
+  }
+  if (cleaned.length > 160) {
+    cleaned = cleaned.slice(0, 160).trimEnd();
+  }
+  return cleaned;
+}
+
+function dispatchCommandToBot(
+  cleanedCommand: string,
+  sender: string | null,
+  source: 'web' | 'mod_bridge',
+  timeoutMs = 2500
+): Promise<CommandDispatchResult> {
+  const startedAt = Date.now();
+  if (!activeChild || !activeChild.stdin || !activeChild.stdin.writable) {
+    return Promise.resolve({
+      ok: false,
+      command: cleanedCommand,
+      message: null,
+      error: 'Bot hiện chưa chạy. Hãy bấm BẬT BOT trước khi gửi lệnh.',
+      duration_ms: 0,
+      state: latestModState,
+    });
+  }
+
+  if (pendingCmdRequests.size >= 32) {
+    return Promise.resolve({
+      ok: false,
+      command: cleanedCommand,
+      message: null,
+      error: 'Hàng đợi lệnh tới bot đang đầy, vui lòng thử lại sau giây lát.',
+      duration_ms: 0,
+      state: latestModState,
+    });
+  }
+
+  const reqId = `${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  return new Promise<CommandDispatchResult>((resolve) => {
+    const timer = setTimeout(() => {
+      pendingCmdRequests.delete(reqId);
+      resolve({
+        ok: true,
+        command: cleanedCommand,
+        message: 'Đã chuyển lệnh tới tiến trình bot (đang xử lý).',
+        error: null,
+        duration_ms: Math.max(0, Date.now() - startedAt),
+        state: latestModState,
+      });
+    }, timeoutMs);
+
+    pendingCmdRequests.set(reqId, {
+      command: cleanedCommand,
+      startedAt,
+      resolve,
+      timer,
+    });
+
+    try {
+      const frame = `__CMD__:${JSON.stringify({
+        reqId,
+        command: cleanedCommand,
+        sender: sender || null,
+        source,
+      })}\n`;
+      activeChild!.stdin.write(frame);
+      const originLabel = source === 'mod_bridge' ? 'Mod Bridge' : 'bảng web';
+      pushLog(
+        'system',
+        `Đã gửi lệnh từ ${originLabel}: ${cleanedCommand}${sender ? ` (người yêu cầu: ${sender})` : ''}`
+      );
+    } catch (err) {
+      clearTimeout(timer);
+      pendingCmdRequests.delete(reqId);
+      resolve({
+        ok: false,
+        command: cleanedCommand,
+        message: null,
+        error: err instanceof Error ? err.message : 'Không thể chuyển lệnh tới tiến trình bot.',
+        duration_ms: Math.max(0, Date.now() - startedAt),
+        state: latestModState,
+      });
+    }
+  });
 }
 
 function pushLog(stream: 'stdout' | 'stderr' | 'system', message: string): void {
@@ -303,49 +682,29 @@ function stopRunningBot(): boolean {
 
 async function createServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      status: runtimeStatus,
-      uptime_sec: Math.floor(process.uptime()),
-    });
-  });
-
-  app.get('/api/bot/status', (_req: Request, res: Response) => {
-    res.json({
-      status: runtimeStatus,
-      started_at: currentStartedAt,
-      active_session_id: activeSessionId,
-      active_config: activeConfig,
-      logs: logBuffer,
-      history: sessionHistory,
-      map: latestMapSnapshot,
-    });
-  });
-
-  app.post('/api/bot/start', (req: Request, res: Response) => {
+  function startBotSession(
+    cfg: BotConfigPayload
+  ): { ok: true; session_id: number; status: RuntimeStatus } | { ok: false; statusCode: number; error: string } {
     if (activeChild) {
-      res.status(409).json({
+      return {
+        ok: false,
+        statusCode: 409,
         error: 'Bot đang chạy hoặc đang khởi tạo. Hãy tắt phiên hiện tại trước khi bật phiên mới.',
-      });
-      return;
-    }
-
-    const validated = validateConfig(req.body);
-    if (!validated.ok) {
-      res.status(400).json({ error: validated.error });
-      return;
+      };
     }
 
     const botScriptPath = path.resolve(__dirname, 'bot', 'bot.js');
     if (!fs.existsSync(botScriptPath)) {
-      res.status(500).json({ error: 'Không tìm thấy tệp mã nguồn bot/bot.js trên máy chủ.' });
-      return;
+      return {
+        ok: false,
+        statusCode: 500,
+        error: 'Không tìm thấy tệp mã nguồn bot/bot.js trên máy chủ.',
+      };
     }
 
-    const cfg = validated.data;
     const sessionId = nextSessionId++;
     const startedAt = new Date().toISOString();
 
@@ -372,12 +731,19 @@ async function createServer() {
     }
 
     pushLog('system', `Khởi chạy phiên #${sessionId} tới ${cfg.host}:${cfg.port} (MC ${cfg.version})...`);
+    broadcastModEvent('status', {
+      status: runtimeStatus,
+      session_id: sessionId,
+      server_time: Date.now(),
+      state: latestModState,
+    });
 
     const child = spawn(process.execPath, ['--max-old-space-size=256', botScriptPath], {
       cwd: path.resolve(__dirname, 'bot'),
       shell: false,
       env: {
         ...process.env,
+        MOD_API_KEY: '',
         NODE_OPTIONS: '',
         HOST: cfg.host,
         PORT: cfg.port,
@@ -410,10 +776,32 @@ async function createServer() {
       stdoutRemainder = lines.pop() ?? '';
       for (const line of lines) {
         const cleanedLine = line.replace(/\r/g, '');
+        if (ingestCommandResultLine(cleanedLine)) {
+          continue;
+        }
+        if (ingestModStateLine(cleanedLine)) {
+          if (runtimeStatus === 'initializing') {
+            runtimeStatus = 'running';
+            updateSessionRecord(sessionId, { status: 'running' });
+            broadcastModEvent('status', {
+              status: runtimeStatus,
+              session_id: sessionId,
+              server_time: Date.now(),
+              state: latestModState,
+            });
+          }
+          continue;
+        }
         if (ingestMapTelemetryLine(cleanedLine)) {
           if (runtimeStatus === 'initializing') {
             runtimeStatus = 'running';
             updateSessionRecord(sessionId, { status: 'running' });
+            broadcastModEvent('status', {
+              status: runtimeStatus,
+              session_id: sessionId,
+              server_time: Date.now(),
+              state: latestModState,
+            });
           }
           continue;
         }
@@ -424,6 +812,12 @@ async function createServer() {
         ) {
           runtimeStatus = 'running';
           updateSessionRecord(sessionId, { status: 'running' });
+          broadcastModEvent('status', {
+            status: runtimeStatus,
+            session_id: sessionId,
+            server_time: Date.now(),
+            state: latestModState,
+          });
         }
       }
     });
@@ -448,7 +842,11 @@ async function createServer() {
     child.on('close', (code) => {
       if (stdoutRemainder) {
         const cleanedRem = stdoutRemainder.replace(/\r/g, '');
-        if (!ingestMapTelemetryLine(cleanedRem)) {
+        if (
+          !ingestCommandResultLine(cleanedRem) &&
+          !ingestModStateLine(cleanedRem) &&
+          !ingestMapTelemetryLine(cleanedRem)
+        ) {
           pushLog('stdout', cleanedRem);
         }
       }
@@ -483,14 +881,59 @@ async function createServer() {
         currentStartedAt = null;
         activeSessionId = null;
         stopRequested = false;
+        rejectAllPendingCommands('Tiến trình bot đã kết thúc.');
         resetMapTelemetry();
+        broadcastModEvent('status', {
+          status: runtimeStatus,
+          session_id: null,
+          server_time: Date.now(),
+          state: null,
+        });
       }
     });
 
+    return { ok: true, session_id: sessionId, status: runtimeStatus };
+  }
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      status: runtimeStatus,
+      uptime_sec: Math.floor(process.uptime()),
+      mod_protocol: MOD_BRIDGE_PROTOCOL_VERSION,
+    });
+  });
+
+  app.get('/api/bot/status', (_req: Request, res: Response) => {
+    res.json({
+      status: runtimeStatus,
+      started_at: currentStartedAt,
+      active_session_id: activeSessionId,
+      active_config: activeConfig,
+      logs: logBuffer,
+      history: sessionHistory,
+      map: latestMapSnapshot,
+      mod_bridge: buildModBridgePublicSummary(),
+    });
+  });
+
+  app.post('/api/bot/start', (req: Request, res: Response) => {
+    const validated = validateConfig(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const started = startBotSession(validated.data);
+    if (!started.ok) {
+      res.status(started.statusCode).json({ error: started.error });
+      return;
+    }
+
     res.status(202).json({
       ok: true,
-      session_id: sessionId,
-      status: runtimeStatus,
+      session_id: started.session_id,
+      status: started.status,
     });
   });
 
@@ -509,7 +952,7 @@ async function createServer() {
     });
   });
 
-  app.post('/api/bot/command', (req: Request, res: Response) => {
+  app.post('/api/bot/command', async (req: Request, res: Response) => {
     if (!activeChild || !activeChild.stdin || !activeChild.stdin.writable) {
       res.status(409).json({
         error: 'Bot hiện chưa chạy. Hãy bấm BẬT BOT trước khi gửi lệnh.',
@@ -518,15 +961,7 @@ async function createServer() {
     }
 
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const rawCommand = typeof body.command === 'string' ? body.command : '';
-    // Loại bỏ mọi ký tự xuống dòng/điều khiển để chống chèn khung stdin, tự thêm dấu ! nếu thiếu và cắt giới hạn 160 ký tự
-    let cleanedCommand = rawCommand.replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
-    if (cleanedCommand && !cleanedCommand.startsWith('!') && !cleanedCommand.startsWith('/')) {
-      cleanedCommand = `!${cleanedCommand}`;
-    }
-    if (cleanedCommand.length > 160) {
-      cleanedCommand = cleanedCommand.slice(0, 160).trimEnd();
-    }
+    const cleanedCommand = sanitizeCommandInput(body.command);
     if (!cleanedCommand) {
       res.status(400).json({
         error: 'Lệnh không hợp lệ hoặc đang để trống.',
@@ -542,24 +977,259 @@ async function createServer() {
       return;
     }
 
-    try {
-      const frame = `__CMD__:${JSON.stringify({
-        command: cleanedCommand,
-        sender: rawSender || null,
-      })}\n`;
-      activeChild.stdin.write(frame);
-      pushLog('system', `Đã gửi lệnh từ bảng web: ${cleanedCommand}${rawSender ? ` (người yêu cầu: ${rawSender})` : ''}`);
-      res.json({ ok: true, command: cleanedCommand });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Không thể chuyển lệnh tới tiến trình bot.',
-      });
-    }
+    const result = await dispatchCommandToBot(cleanedCommand, rawSender || null, 'web', 2000);
+    res.json({
+      ok: result.ok,
+      command: result.command,
+      message: result.message,
+      error: result.error,
+      duration_ms: result.duration_ms,
+    });
   });
 
   app.post('/api/bot/logs/clear', (_req: Request, res: Response) => {
     logBuffer.length = 0;
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // CẦU NỐI MOD TRỰC TIẾP THỜI GIAN THỰC (/api/mod/*) — Giao thức v2
+  // Tối ưu cho TouchSMP Helper & Mod Minecraft kết nối trực tiếp tới Bot Server
+  // =========================================================================
+
+  // 1. Ping siêu nhẹ + đánh thức Render cold-start (không trả thông tin nhạy cảm)
+  app.get('/api/mod/ping', (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 180)) return;
+    lastModPingAt = Date.now();
+    res.json({
+      ok: true,
+      protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      server_time: lastModPingAt,
+      status: runtimeStatus,
+      session_id: activeSessionId,
+      bot_username: latestModState?.username || null,
+      auth_required: Boolean(getConfiguredModApiKey()),
+    });
+  });
+
+  // 2. Bắt tay Mod Client (đăng ký phiên Mod & kiểm tra năng lực máy chủ)
+  app.post('/api/mod/handshake', requireModAuth, (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 60)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const modName = String(body.modName ?? 'TouchSMP')
+      .replace(/[^\w.\- ]/g, '')
+      .trim()
+      .slice(0, 32) || 'TouchSMP';
+    const modVersion = String(body.modVersion ?? '1.6.2')
+      .replace(/[^\w.\-+]/g, '')
+      .trim()
+      .slice(0, 24) || '1.6.2';
+    const rawPlayer = typeof body.playerName === 'string' ? body.playerName.trim() : '';
+    if (rawPlayer && !/^[A-Za-z0-9_]{3,16}$/.test(rawPlayer)) {
+      res.status(400).json({ ok: false, error: 'Tên người chơi Minecraft không hợp lệ (3–16 ký tự).' });
+      return;
+    }
+
+    const client = registerOrTouchModClient(modName, modVersion, rawPlayer || null);
+    lastModPingAt = Date.now();
+    pushLog(
+      'system',
+      `Mod ${client.modName} v${client.modVersion}${client.playerName ? ` (${client.playerName})` : ''} đã kết nối cầu nối máy chủ (v${MOD_BRIDGE_PROTOCOL_VERSION}).`
+    );
+
+    res.json({
+      ok: true,
+      client_id: client.id,
+      protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      server_time: Date.now(),
+      status: runtimeStatus,
+      session_id: activeSessionId,
+      capabilities: ['state', 'command_ack', 'batch', 'sse_events', 'lifecycle', 'whisper_fallback'],
+      endpoints: {
+        ping: '/api/mod/ping',
+        state: '/api/mod/state',
+        command: '/api/mod/command',
+        batch: '/api/mod/batch',
+        events: '/api/mod/events',
+        start: '/api/mod/bot/start',
+        stop: '/api/mod/bot/stop',
+      },
+      state: latestModState,
+    });
+  });
+
+  // 3. Lấy trạng thái HUD siêu nhẹ cho Mod (không kèm log hay lưới bản đồ 2D nặng)
+  app.get('/api/mod/state', requireModAuth, (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 180)) return;
+    lastModPingAt = Date.now();
+    res.json({
+      ok: true,
+      protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      server_time: lastModPingAt,
+      status: runtimeStatus,
+      session_id: activeSessionId,
+      state: latestModState,
+    });
+  });
+
+  // 4. Gửi lệnh 2 chiều từ Mod -> Bot và nhận kết quả thực thi thật (ok/message/error/state)
+  app.post('/api/mod/command', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 90)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const cleanedCommand = sanitizeCommandInput(body.command);
+    if (!cleanedCommand) {
+      res.status(400).json({ ok: false, error: 'Lệnh không hợp lệ hoặc đang để trống.' });
+      return;
+    }
+
+    const rawSender = typeof body.sender === 'string' ? body.sender.trim() : '';
+    if (rawSender && !/^[A-Za-z0-9_]{3,16}$/.test(rawSender)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Tên người chơi không hợp lệ (chỉ gồm 3–16 ký tự chữ, số hoặc _).',
+      });
+      return;
+    }
+
+    lastModPingAt = Date.now();
+    const result = await dispatchCommandToBot(cleanedCommand, rawSender || null, 'mod_bridge', 2500);
+    if (!activeChild) {
+      res.status(409).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  // 5. Gửi chuỗi tối đa 5 lệnh trong 1 lần gọi (tối ưu nút preset của Mod, không bị trễ từng nhịp!)
+  app.post('/api/mod/batch', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 45)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (!Array.isArray(body.commands) || body.commands.length === 0 || body.commands.length > 5) {
+      res.status(400).json({
+        ok: false,
+        error: 'Danh sách commands phải là mảng từ 1 đến 5 lệnh.',
+      });
+      return;
+    }
+
+    const rawSender = typeof body.sender === 'string' ? body.sender.trim() : '';
+    if (rawSender && !/^[A-Za-z0-9_]{3,16}$/.test(rawSender)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Tên người chơi không hợp lệ (chỉ gồm 3–16 ký tự chữ, số hoặc _).',
+      });
+      return;
+    }
+
+    if (!activeChild || !activeChild.stdin || !activeChild.stdin.writable) {
+      res.status(409).json({
+        ok: false,
+        error: 'Bot hiện chưa chạy. Hãy bật bot trước khi gửi lệnh hàng loạt.',
+        results: [],
+      });
+      return;
+    }
+
+    lastModPingAt = Date.now();
+    const results: CommandDispatchResult[] = [];
+    for (const rawItem of body.commands) {
+      const cleaned = sanitizeCommandInput(rawItem);
+      if (!cleaned) {
+        results.push({
+          ok: false,
+          command: '',
+          message: null,
+          error: 'Lệnh rỗng.',
+          duration_ms: 0,
+          state: latestModState,
+        });
+        continue;
+      }
+      const r = await dispatchCommandToBot(cleaned, rawSender || null, 'mod_bridge', 2000);
+      results.push(r);
+    }
+
+    res.json({
+      ok: results.every((r) => r.ok),
+      results,
+      state: latestModState,
+    });
+  });
+
+  // 6. Luồng đẩy thời gian thực SSE (Server-Sent Events) cho Mod — tự giữ kết nối chống ngủ Render/Proxy
+  app.get('/api/mod/events', requireModAuth, (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 30)) return;
+    if (modSseClients.size >= MAX_MOD_SSE_CLIENTS) {
+      res.status(503).json({
+        ok: false,
+        error: 'Đã đạt giới hạn kết nối thời gian thực đồng thời tới máy chủ bot.',
+      });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    modSseClients.add(res);
+    lastModPingAt = Date.now();
+
+    const initialPayload = {
+      protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      server_time: Date.now(),
+      status: runtimeStatus,
+      session_id: activeSessionId,
+      state: latestModState,
+    };
+    res.write(`event: snapshot\ndata: ${JSON.stringify(initialPayload)}\n\n`);
+
+    const heartbeatTimer = setInterval(() => {
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(heartbeatTimer);
+        modSseClients.delete(res);
+      }
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(heartbeatTimer);
+      modSseClients.delete(res);
+    });
+  });
+
+  // 7. Bật / Tắt bot trực tiếp từ Mod Minecraft (tái dùng kiểm tra cấu hình an toàn)
+  app.post('/api/mod/bot/start', requireModAuth, (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 15)) return;
+    const bodyObj = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : null;
+    const rawBody = bodyObj && Object.keys(bodyObj).length > 0 ? bodyObj : activeConfig || {};
+    const validated = validateConfig(rawBody);
+    if (!validated.ok) {
+      res.status(400).json({ ok: false, error: validated.error });
+      return;
+    }
+    const started = startBotSession(validated.data);
+    if (!started.ok) {
+      res.status(started.statusCode).json({ ok: false, error: started.error });
+      return;
+    }
+    res.status(202).json({
+      ok: true,
+      session_id: started.session_id,
+      status: started.status,
+    });
+  });
+
+  app.post('/api/mod/bot/stop', requireModAuth, (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 15)) return;
+    if (!activeChild) {
+      res.json({ ok: true, stopped: false, message: 'Hiện không có phiên bot nào đang chạy.' });
+      return;
+    }
+    stopRunningBot();
+    res.json({ ok: true, stopped: true, message: 'Đã gửi lệnh dừng bot sạch.' });
   });
 
   const isProduction =
