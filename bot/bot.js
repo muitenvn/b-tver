@@ -4,6 +4,7 @@ const mineflayer = require('mineflayer');
 const mc = require('minecraft-protocol');
 const { createSurvivalController } = require('./survival');
 const { createHumanizer } = require('./humanizer');
+const { createVanillaSessionProfile, attachProtocolStealth } = require('./protocolStealth');
 const { createCommandEngine } = require('./commandEngine');
 const { createSpawnChestRefiller } = require('./spawnChest');
 const {
@@ -892,7 +893,10 @@ function attachSmartBehaviors(bot) {
     setLookTarget: setLookTargetSafe,
   });
 
-  const humanizer = createHumanizer(bot);
+  const humanizer = createHumanizer(bot, {
+    mouseSensitivity: bot._protocolStealth?.profile?.mouseSensitivity,
+    skipSpawnSettings: Boolean(bot._protocolStealth),
+  });
   const areaSensor = createAreaSensor(bot, { log });
 
   const goalEngine = createGoalEngine(bot, {
@@ -1741,7 +1745,12 @@ function attachSmartBehaviors(bot) {
     if (carvingBusy || blockPlacer.isBusy()) return;
     if (humanizer.isInWarmup(Date.now())) return;
 
-    if (!survivalController.hasNearbyThreat()) return;
+    if (!survivalController.hasNearbyThreat()) {
+      if (survivalController.tickBoxWaterSwimOut({ steerLook: true })) {
+        clearActivePath();
+      }
+      return;
+    }
 
     humanizer.enforcePhysicsSanity();
     const activeCmd = commandEngine.getPublicState();
@@ -1831,6 +1840,16 @@ function attachSmartBehaviors(bot) {
       }
       bot.setControlState('forward', false);
       bot.setControlState('sprint', false);
+      return;
+    }
+
+    // 0.5. Nếu đang bơi vọt ra khỏi hố bị giam block bằng xô nước hoặc đang bị nhốt kín 4 vách 1x1 -> thoát ngay lập tức!
+    if (survivalController.tickBoxWaterSwimOut({ steerLook: true })) {
+      return;
+    }
+    if (!survivalController.isHandUtilityBusy() && survivalController.detectEnclosedBoxTrap().isBoxedIn) {
+      clearActivePath();
+      void survivalController.tryEscapeBoxTrap(now, { inPvp: false });
       return;
     }
 
@@ -2231,6 +2250,8 @@ function attachSmartBehaviors(bot) {
       const escapeBest = findBestDirection3D(pos, bot.entity.yaw, true);
       if (escapeBest && escapeBest.walkable) {
         targetYaw = escapeBest.yaw;
+      } else if (!survivalController.isHandUtilityBusy()) {
+        void survivalController.tryEscapeBoxTrap(now, { inPvp: false, forceWhenStuck: true });
       } else if (blockPlacer.isAvailable({ allowGravity: true })) {
         void blockPlacer.tryPillarUp('leo thoát hố kín 360 độ');
       } else if (now - lastCarveAt >= 1200) {
@@ -2614,17 +2635,21 @@ function runBotSession(username) {
   return new Promise((resolve) => {
     log('CONNECT', `Đang kết nối tới ${CONFIG.host}:${CONFIG.port} (v${CONFIG.version}) với tên "${username}"...`);
 
+    const sessionProfile = createVanillaSessionProfile();
     const bot = mineflayer.createBot({
       host: CONFIG.host,
       port: CONFIG.port,
       username,
       version: CONFIG.version,
       auth: 'offline',
-      brand: 'vanilla',
-      viewDistance: 'short',
+      ...sessionProfile.toCreateBotOptions(),
       respawn: false,
       checkTimeoutInterval: 30000,
     });
+
+    // Gắn lớp chuẩn hóa gói tin Vanilla ngay trước bắt tay Configuration/Play để không lọt gói tin đặc trưng của Mineflayer
+    const protocolStealth = attachProtocolStealth(bot, sessionProfile, { log });
+    bot._protocolStealth = protocolStealth;
 
     // Tối ưu hóa TCP độ trễ thấp: tắt thuật toán Nagle (TCP_NODELAY) & bật KeepAlive để đẩy gói tin tức thì
     const tuneSocketLowLatency = (sock) => {
@@ -2652,6 +2677,7 @@ function runBotSession(username) {
       if (resolved) return;
       resolved = true;
       cleanupBehaviors();
+      protocolStealth.cleanup();
       if (activeBot === bot) activeBot = null;
       resolve(reason);
     }

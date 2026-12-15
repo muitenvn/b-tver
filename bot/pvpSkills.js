@@ -336,6 +336,12 @@ function createPvpSkillsController(bot, deps) {
   let cobwebBackoffUntil = 0;
   let cobwebEscapeBusy = false;
   let lastCobwebEscapeAt = 0;
+  let boxEscapeBusy = false;
+  let lastBoxEscapeAt = 0;
+  let boxWaterClimbUntil = 0;
+  let boxWaterClimbYaw = 0;
+  let boxPillarFailCount = 0;
+  let boxPillarFailResetAt = 0;
   let ninjaBridgeBusy = false;
   let lastNinjaBridgeAt = 0;
   let lastCrystalAt = 0;
@@ -1109,9 +1115,18 @@ function createPvpSkillsController(bot, deps) {
       pendingBucketScoop = null;
     }
 
+    // Khi đang dùng nước làm thang bơi thoát hố bị giam -> CHỜ bot bơi vượt thành hố xong mới múc lại nước!
+    const deferredForWaterClimb = Boolean(
+      pendingBucketScoop &&
+      typeof pendingBucketScoop.minExitY === 'number' &&
+      pos.y < pendingBucketScoop.minExitY &&
+      now - pendingBucketScoop.placedAt < 4200
+    );
+
     // Xử lý múc lại xô nước/tuyết bột ngay cả khi bot khẽ nảy trong nước hoặc bị đẩy nhẹ (miễn không đang rơi tự do!)
     const canProcessScoopNow =
       Boolean(pendingBucketScoop) &&
+      !deferredForWaterClimb &&
       (onGround ||
         inWater ||
         inPowderSnow ||
@@ -2336,6 +2351,617 @@ function createPvpSkillsController(bot, deps) {
       if (typeof setManualLookLock === 'function') setManualLookLock(false);
       cobwebEscapeBusy = false;
       if (!pendingBucketScoop && typeof equipBestWeapon === 'function') {
+        Promise.resolve(equipBestWeapon()).catch(() => {});
+      }
+    }
+  }
+
+  // ===========================================================================
+  // PHÁT HIỆN & THOÁT HỐ / LỒNG BLOCK BỊ GIAM (Pillar-Up -> Xô nước bơi ra -> Pearl -> Đập khối thoát!)
+  // ===========================================================================
+  const BOX_UNBREAKABLE_NAMES = new Set([
+    'bedrock',
+    'barrier',
+    'command_block',
+    'repeating_command_block',
+    'chain_command_block',
+    'structure_block',
+    'jigsaw',
+    'end_portal_frame',
+    'end_portal',
+    'nether_portal',
+    'reinforced_deepslate',
+  ]);
+
+  const BOX_PILLAR_EXCLUDE_NAMES = new Set([
+    'tnt',
+    'sand',
+    'red_sand',
+    'gravel',
+    'anvil',
+    'chipped_anvil',
+    'damaged_anvil',
+    'cactus',
+    'magma_block',
+    'campfire',
+    'soul_campfire',
+    'powder_snow',
+    'scaffolding',
+    'slime_block',
+    'honey_block',
+    'respawn_anchor',
+    'chest',
+    'trapped_chest',
+    'ender_chest',
+    'shulker_box',
+    'crafting_table',
+    'furnace',
+    'blast_furnace',
+    'smoker',
+    'enchanting_table',
+    'brewing_stand',
+    'bed',
+    'cobweb',
+  ]);
+
+  function findEscapePillarBlock(botRef) {
+    if (!botRef?.inventory || typeof botRef.inventory.items !== 'function') return null;
+    const items = botRef.inventory.items();
+    let best = null;
+    let bestScore = -1;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name || it.count <= 0) continue;
+      const n = it.name;
+      if (BOX_PILLAR_EXCLUDE_NAMES.has(n)) continue;
+      if (
+        n.includes('slab') ||
+        n.includes('stairs') ||
+        n.includes('fence') ||
+        n.includes('wall') ||
+        n.includes('door') ||
+        n.includes('trapdoor') ||
+        n.includes('sign') ||
+        n.includes('button') ||
+        n.includes('plate') ||
+        n.includes('torch') ||
+        n.includes('carpet') ||
+        n.includes('glass_pane') ||
+        n.includes('bed') ||
+        n.includes('shulker_box') ||
+        n.includes('banner') ||
+        n.includes('rail') ||
+        n.includes('sapling') ||
+        n.includes('flower') ||
+        n.includes('seed') ||
+        n.includes('bucket') ||
+        n.includes('sword') ||
+        n.includes('pickaxe') ||
+        n.includes('axe') ||
+        n.includes('shovel') ||
+        n.includes('hoe') ||
+        n.includes('bow') ||
+        n.includes('apple') ||
+        n.includes('potion') ||
+        n.includes('pearl') ||
+        n.includes('crystal') ||
+        n.includes('totem') ||
+        n.includes('shield') ||
+        n.includes('helmet') ||
+        n.includes('chestplate') ||
+        n.includes('leggings') ||
+        n.includes('boots')
+      ) {
+        continue;
+      }
+      // Xác nhận thật sự là khối rắn trong registry (hoặc nằm trong danh sách khối xây dựng phổ biến)
+      const blkDef = botRef.registry?.blocksByName?.[n];
+      const isCommonSolid =
+        CHEAP_ANCHOR_SHIELD_BLOCKS.has(n) ||
+        n.endsWith('_planks') ||
+        n.endsWith('_log') ||
+        n.endsWith('_wool') ||
+        n.endsWith('_concrete') ||
+        n.endsWith('_terracotta') ||
+        n.endsWith('_bricks') ||
+        n === 'obsidian' ||
+        n === 'crying_obsidian' ||
+        n === 'stone' ||
+        n === 'end_stone' ||
+        n === 'basalt' ||
+        n === 'smooth_stone' ||
+        n === 'sandstone';
+      if (!isCommonSolid && (!blkDef || blkDef.boundingBox !== 'block')) continue;
+
+      let score = CHEAP_ANCHOR_SHIELD_BLOCKS.has(n) ? 100 : n === 'obsidian' ? 35 : 70;
+      if (it.slot >= 36 && it.slot <= 44) score += 20; // ưu tiên ô hotbar để đổi 0-tick!
+      score += Math.min(15, it.count);
+      if (score > bestScore) {
+        bestScore = score;
+        best = it;
+      }
+    }
+    return best;
+  }
+
+  function findBestEscapeToolForBlock(botRef, block) {
+    if (!botRef?.inventory || typeof botRef.inventory.items !== 'function' || !block?.name) return null;
+    const n = block.name;
+    const items = botRef.inventory.items();
+    let wantedSuffix = null;
+    if (
+      n.includes('stone') ||
+      n.includes('cobble') ||
+      n.includes('deepslate') ||
+      n.includes('brick') ||
+      n.includes('obsidian') ||
+      n.includes('netherrack') ||
+      n.includes('basalt') ||
+      n.includes('concrete') ||
+      n.includes('terracotta') ||
+      n.includes('andesite') ||
+      n.includes('granite') ||
+      n.includes('diorite') ||
+      n.includes('iron_block') ||
+      n.includes('gold_block') ||
+      n.includes('diamond_block') ||
+      n.includes('ice')
+    ) {
+      wantedSuffix = '_pickaxe';
+    } else if (n.includes('plank') || n.includes('log') || n.includes('wood') || n.includes('fence') || n.includes('chest') || n.includes('barrel')) {
+      wantedSuffix = '_axe';
+    } else if (n.includes('dirt') || n.includes('grass') || n.includes('sand') || n.includes('gravel') || n.includes('clay') || n.includes('snow') || n.includes('soul')) {
+      wantedSuffix = '_shovel';
+    } else if (n.includes('wool') || n.includes('leaves')) {
+      wantedSuffix = 'shears';
+    }
+    if (!wantedSuffix) return null;
+
+    const tierScore = (name) => {
+      if (name === 'shears') return 50;
+      if (name.startsWith('netherite_')) return 60;
+      if (name.startsWith('diamond_')) return 50;
+      if (name.startsWith('iron_')) return 40;
+      if (name.startsWith('stone_')) return 30;
+      if (name.startsWith('golden_')) return 35;
+      if (name.startsWith('wooden_')) return 20;
+      return 10;
+    };
+
+    let best = null;
+    let bestScore = -1;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || !it.name) continue;
+      const matches = wantedSuffix === 'shears' ? it.name === 'shears' : it.name.endsWith(wantedSuffix);
+      if (!matches) continue;
+      const sc = tierScore(it.name) + (it.slot >= 36 && it.slot <= 44 ? 5 : 0);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = it;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Nhận diện O(1) bot có đang bị giam/nhốt trong hố block hoặc lồng 4 vách hay không.
+   * Trả về: { isBoxedIn, blockedSides, canClimbUp, roofedIn, bestRimYaw, lowestWallHeight, sideWalls }
+   */
+  function detectEnclosedBoxTrap(pos) {
+    if (!pos) {
+      return { isBoxedIn: false, blockedSides: 0, canClimbUp: true, roofedIn: false, bestRimYaw: 0, lowestWallHeight: 0, sideWalls: [] };
+    }
+    const bx = Math.floor(pos.x);
+    const by = Math.floor(pos.y + 0.15);
+    const bz = Math.floor(pos.z);
+
+    const headAbove = getBlockSafe(bot, bx, by + 2, bz);
+    const canClimbUp = Boolean(!headAbove || isPassableBlock(headAbove) || isWaterBlock(headAbove));
+    const roofedIn = !canClimbUp;
+
+    const dirs = [
+      { dx: 1, dz: 0, yaw: -Math.PI / 2, faceIntoBot: new Vec3(-1, 0, 0) },
+      { dx: -1, dz: 0, yaw: Math.PI / 2, faceIntoBot: new Vec3(1, 0, 0) },
+      { dx: 0, dz: 1, yaw: Math.PI, faceIntoBot: new Vec3(0, 0, -1) },
+      { dx: 0, dz: -1, yaw: 0, faceIntoBot: new Vec3(0, 0, 1) },
+    ];
+
+    let blockedSides = 0;
+    let lowestWallHeight = 99;
+    let bestRimYaw = bot.entity?.yaw || 0;
+    const sideWalls = [];
+
+    for (let i = 0; i < dirs.length; i++) {
+      const d = dirs[i];
+      const nx = bx + d.dx;
+      const nz = bz + d.dz;
+      const b0 = getBlockSafe(bot, nx, by, nz);
+      const b1 = getBlockSafe(bot, nx, by + 1, nz);
+      const b2 = getBlockSafe(bot, nx, by + 2, nz);
+      const b3 = getBlockSafe(bot, nx, by + 3, nz);
+      const floorOut = getBlockSafe(bot, nx, by - 1, nz);
+
+      const p0 = !b0 || isPassableBlock(b0);
+      const p1 = !b1 || isPassableBlock(b1);
+      const p2 = !b2 || isPassableBlock(b2);
+      const isDangerousOut =
+        b0?.name === 'lava' ||
+        b0?.name === 'flowing_lava' ||
+        floorOut?.name === 'lava' ||
+        floorOut?.name === 'flowing_lava';
+
+      // Có thể đi thẳng ra ngoài (2 ô trống) HOẶC nhảy bước lên 1 block (b0 rắn, b1 & b2 & headAbove trống)
+      const canWalkOut = p0 && p1 && !isDangerousOut;
+      const canStep1Out = !p0 && p1 && p2 && canClimbUp && !isDangerousOut;
+
+      if (!canWalkOut && !canStep1Out) {
+        blockedSides++;
+        let wallH = 2;
+        if (!p2) wallH = !b3 || isPassableBlock(b3) ? 3 : 4;
+        if (wallH < lowestWallHeight) {
+          lowestWallHeight = wallH;
+          bestRimYaw = d.yaw;
+        }
+        sideWalls.push({
+          dx: d.dx,
+          dz: d.dz,
+          nx,
+          nz,
+          yaw: d.yaw,
+          faceIntoBot: d.faceIntoBot,
+          wallHeight: wallH,
+          b0,
+          b1,
+          b2,
+          isDangerousOut,
+        });
+      }
+    }
+
+    return {
+      isBoxedIn: blockedSides >= 4,
+      mostlyEnclosed: blockedSides >= 3,
+      blockedSides,
+      canClimbUp,
+      roofedIn,
+      headAbove,
+      bestRimYaw,
+      lowestWallHeight: lowestWallHeight === 99 ? 0 : lowestWallHeight,
+      sideWalls,
+      bx,
+      by,
+      bz,
+    };
+  }
+
+  /**
+   * Khi bot vừa tự xả nước trong hố bị giam: giữ phím nhảy + bơi hướng về phía thành thấp nhất để vọt ra khỏi hố!
+   * Trả về true nếu đang chủ động điều khiển bơi thoát hố (không khóa tay cầm nên vẫn CHÉM PHẢN CÔNG được trong lúc bơi!).
+   */
+  function tickBoxWaterSwimOut(pos, now = Date.now(), options = {}) {
+    if (!pos || now >= boxWaterClimbUntil) return false;
+    const feetBlk = getBlockSafe(bot, pos.x, pos.y, pos.z);
+    const headBlk = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
+    const inWaterNow = Boolean(bot.entity?.isInWater || isWaterBlock(feetBlk) || isWaterBlock(headBlk));
+    const trap = detectEnclosedBoxTrap(pos);
+    if (!inWaterNow && !trap.isBoxedIn) {
+      boxWaterClimbUntil = 0;
+      try {
+        bot.setControlState('jump', false);
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+    try {
+      if (options.steerLook && typeof setLookTarget === 'function') {
+        const rimYaw = Number.isFinite(boxWaterClimbYaw) ? boxWaterClimbYaw : trap.bestRimYaw;
+        setLookTarget(rimYaw, -0.18);
+      }
+      bot.setControlState('sneak', false);
+      bot.setControlState('back', false);
+      bot.setControlState('left', false);
+      bot.setControlState('right', false);
+      bot.setControlState('sprint', false);
+      bot.setControlState('jump', true);
+      bot.setControlState('forward', true);
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
+  /**
+   * Thoát khỏi lồng/hố block bị giam siêu nhanh & chủ động:
+   *  1. Đầu thoáng + có Block -> Nhảy đặt block dưới chân (Pillar-Up chống knockback!) leo vọt lên trên thành hố!
+   *  2. Đầu thoáng + có Xô nước (hết block hoặc pillar vướng) -> Đổ nước lên thành hố rồi giữ nhảy BƠI VỌT RA + tự múc nước lại sau khi thoát!
+   *  3. Đang PvP + có Ender Pearl + hở trời/khe -> Ném Pearl vọt ra ngoài!
+   *  4. Bị đậy nắp kín đầu HOẶC không có block & không có nước -> Đập xuyên khối vách/mái mềm nhất bằng đúng công cụ để thoát ra!
+   * KHÔNG BAO GIỜ đứng yên chờ chết!
+   */
+  async function tryEscapeBoxTrapAsync(target = null, now = Date.now(), opts = {}) {
+    if (
+      boxEscapeBusy ||
+      cobwebEscapeBusy ||
+      clutchBusy ||
+      crystalBusy ||
+      anchorBusy ||
+      pearlBusy ||
+      ninjaBridgeBusy ||
+      !isAlive() ||
+      isShuttingDown() ||
+      !bot.entity?.position
+    ) {
+      return false;
+    }
+    if (now - lastBoxEscapeAt < 280) return false;
+
+    const pos = bot.entity.position;
+    const trap = detectEnclosedBoxTrap(pos);
+    const allowMostly = Boolean(opts.forceWhenStuck && trap.mostlyEnclosed);
+    if (!trap.isBoxedIn && !allowMostly) return false;
+
+    // Nếu đang nằm sẵn trong nước ở hố hở đầu -> chỉ cần giữ nhảy bơi lên, không xả thêm nước nữa!
+    const feetNow = getBlockSafe(bot, pos.x, pos.y, pos.z);
+    const headNow = getBlockSafe(bot, pos.x, pos.y + 1, pos.z);
+    const alreadyInWater = Boolean(bot.entity.isInWater || isWaterBlock(feetNow) || isWaterBlock(headNow));
+    if (alreadyInWater && trap.canClimbUp) {
+      boxWaterClimbYaw = trap.bestRimYaw;
+      boxWaterClimbUntil = now + 2200;
+      tickBoxWaterSwimOut(pos, now);
+      return true;
+    }
+
+    if (now > boxPillarFailResetAt) {
+      boxPillarFailCount = 0;
+    }
+
+    boxEscapeBusy = true;
+    lastBoxEscapeAt = now;
+    try {
+      if (typeof setManualLookLock === 'function') setManualLookLock(true);
+
+      const { bx, by, bz } = trap;
+      const inNether = String(bot.game?.dimension || '').toLowerCase().includes('nether');
+
+      // === CÁCH 1: ĐẦU THOÁNG + CÓ BLOCK RẮN -> NHẢY ĐẶT BLOCK DƯỚI CHÂN (PILLAR-UP CHỐNG KNOCKBACK!) ===
+      const pillarItem = trap.canClimbUp && boxPillarFailCount < 2 ? findEscapePillarBlock(bot) : null;
+      const floorUnder = getBlockSafe(bot, bx, by - 1, bz);
+      if (pillarItem && floorUnder && isSolidBlock(floorUnder)) {
+        await fastEquipHandItem(pillarItem);
+        if (isAlive() && !isShuttingDown() && bot.heldItem?.name === pillarItem.name) {
+          const curYaw = bot.entity.yaw || 0;
+          const downPitch = -Math.PI / 2;
+          setLookTarget(curYaw, downPitch);
+          if (typeof bot.look === 'function') {
+            await bot.look(curYaw, downPitch, true).catch(() => {});
+          }
+          flushServerLookPacket(curYaw, downPitch);
+          await waitOnePhysicsTick(55);
+
+          if (isAlive() && !isShuttingDown() && bot.entity?.position) {
+            try {
+              bot.setControlState('sneak', false);
+              bot.setControlState('forward', false);
+              bot.setControlState('back', false);
+              bot.setControlState('left', false);
+              bot.setControlState('right', false);
+              bot.setControlState('jump', true);
+            } catch {
+              // ignore
+            }
+
+            const targetTopY = by + 1.0;
+            const jumpStart = Date.now();
+            let placedOk = false;
+            while (Date.now() - jumpStart < 560) {
+              await waitOnePhysicsTick(45);
+              if (!isAlive() || isShuttingDown() || !bot.entity?.position) break;
+              const livePos = bot.entity.position;
+              const liveBlk = getBlockSafe(bot, bx, by, bz);
+              if (liveBlk && isSolidBlock(liveBlk)) {
+                placedOk = true;
+                break;
+              }
+              if (livePos.y >= targetTopY + 0.03) {
+                if (bot.heldItem?.name !== pillarItem.name) {
+                  await fastEquipHandItem(pillarItem);
+                }
+                flushServerLookPacket(bot.entity.yaw || curYaw, downPitch);
+                await placeFaceFastNoHang(floorUnder, new Vec3(0, 1, 0), 140, { forceLook: 'ignore' });
+                await new Promise((r) => setTimeout(r, 35));
+                const checkBlk = getBlockSafe(bot, bx, by, bz);
+                if (checkBlk && isSolidBlock(checkBlk)) {
+                  placedOk = true;
+                  break;
+                }
+              }
+            }
+            try {
+              bot.setControlState('jump', false);
+            } catch {
+              // ignore
+            }
+            if (placedOk) {
+              boxPillarFailCount = 0;
+              log('PVP', `Bị giam trong hố block — đã nhảy đặt ${pillarItem.name} dưới chân leo thoát lên!`);
+              return true;
+            }
+            boxPillarFailCount++;
+            boxPillarFailResetAt = Date.now() + 4500;
+          }
+        }
+      }
+
+      // === CÁCH 2: ĐẦU THOÁNG + CÓ XÔ NƯỚC -> ĐỔ NƯỚC LÊN THÀNH HỐ & BƠI VỌT RA (TỰ MÚC LẠI SAU KHI THOÁT!) ===
+      const waterBucket = !inNether && trap.canClimbUp ? findItemByName(bot, 'water_bucket') : null;
+      if (waterBucket && isAlive() && !isShuttingDown() && bot.entity?.position) {
+        await fastEquipHandItem(waterBucket);
+        if (bot.heldItem?.name === 'water_bucket') {
+          // Ưu tiên đổ nước vào mặt trong thành hố ở độ cao đầu (by+1) để tạo thác nước bơi vượt lên hẳn thành 2-3 block!
+          let waterRef = null;
+          let waterFace = new Vec3(0, 1, 0);
+          let waterDest = { x: bx, y: by, z: bz };
+
+          for (let i = 0; i < trap.sideWalls.length; i++) {
+            const w = trap.sideWalls[i];
+            if (w.b1 && isSolidBlock(w.b1)) {
+              waterRef = w.b1;
+              waterFace = w.faceIntoBot;
+              waterDest = { x: bx, y: by + 1, z: bz };
+              break;
+            }
+          }
+          if (!waterRef && floorUnder && isSolidBlock(floorUnder)) {
+            waterRef = floorUnder;
+            waterFace = new Vec3(0, 1, 0);
+            waterDest = { x: bx, y: by, z: bz };
+          }
+
+          if (waterRef) {
+            await aimAndFlushBlockFace(waterRef, waterFace);
+            const beforeWaterCount = countItemsByName('water_bucket');
+            await placeFaceFastNoHang(waterRef, waterFace, 100, { forceLook: 'ignore' });
+            if (bot.heldItem?.name === 'water_bucket' && typeof bot.activateItem === 'function') {
+              try {
+                bot.activateItem();
+                bot.usingHeldItem = false;
+              } catch {
+                // ignore
+              }
+            }
+            await new Promise((r) => setTimeout(r, 70));
+
+            const afterWaterCount = countItemsByName('water_bucket');
+            const chkW0 = getBlockSafe(bot, bx, by, bz);
+            const chkW1 = getBlockSafe(bot, bx, by + 1, bz);
+            const waterPlaced =
+              afterWaterCount < beforeWaterCount || isWaterBlock(chkW0) || isWaterBlock(chkW1);
+
+            if (waterPlaced) {
+              // Hẹn múc lại xô nước CHỈ SAU KHI bot đã bơi vượt lên cao hơn mặt hố (minExitY = by + 1.45)!
+              pendingBucketScoop = {
+                x: waterDest.x,
+                y: waterDest.y,
+                z: waterDest.z,
+                bucketType: 'water_bucket',
+                placedAt: Date.now(),
+                landedAt: 0,
+                attempts: 0,
+                minExitY: by + 1.45,
+              };
+              boxWaterClimbYaw = trap.bestRimYaw;
+              boxWaterClimbUntil = Date.now() + 2600;
+              setLookTarget(trap.bestRimYaw, 0.35);
+              tickBoxWaterSwimOut(bot.entity.position, Date.now());
+              log('PVP', 'Bị giam trong hố block — đã xả xô nước bơi vọt lên thoát ra (sẽ tự múc nước lại sau khi ra ngoài)!');
+              return true;
+            }
+          }
+        }
+      }
+
+      // === CÁCH 3: ĐANG PvP + CÓ ENDER PEARL + ĐẦU THOÁNG -> NÉM PEARL VỌT RA NGOÀI ===
+      if (opts.inPvp && trap.canClimbUp && pvpConfig.skills.pearl && findItemByName(bot, 'ender_pearl')) {
+        if (typeof setManualLookLock === 'function') setManualLookLock(false);
+        boxEscapeBusy = false;
+        const pearled = await tryPearlEscapeAsync(target?.position || null, Date.now(), {
+          reason: 'thoát hố bị giam block khi PvP',
+        });
+        if (pearled) return true;
+        boxEscapeBusy = true;
+        if (typeof setManualLookLock === 'function') setManualLookLock(true);
+      }
+
+      // === CÁCH 4: BỊ ĐẬY NẮP KÍN ĐẦU HOẶC KHÔNG CÓ BLOCK & XÔ NƯỚC -> ĐẬP XUYÊN KHỐI MỀM NHẤT ĐỂ THOÁT! ===
+      const digCandidates = [];
+      const evalDigCandidate = (blk, priorityBonus) => {
+        if (!blk || !blk.name || isPassableBlock(blk) || isWaterBlock(blk)) return;
+        if (BOX_UNBREAKABLE_NAMES.has(blk.name)) return;
+        if (blk.name === 'lava' || blk.name === 'flowing_lava' || blk.name === 'fire') return;
+        const bestTool = findBestEscapeToolForBlock(bot, blk);
+        // Ước lượng thời gian đập (ưu tiên khối vỡ nhanh: gỗ, đất, len, kính, đá cuội có cúp; tránh đập tay vào obsidian 250 giây!)
+        let estMs = 1500;
+        if (blk.name === 'obsidian' || blk.name === 'crying_obsidian' || blk.name === 'ancient_debris' || blk.name === 'respawn_anchor') {
+          if (!bestTool || (!bestTool.name.startsWith('diamond_') && !bestTool.name.startsWith('netherite_'))) {
+            return; // Không có cúp Kim Cương/Netherite -> tuyệt đối không đứng đập obsidian vô vọng!
+          }
+          estMs = 9500;
+        } else if (typeof bot.digTime === 'function') {
+          try {
+            const rawT = Number(bot.digTime(blk));
+            if (Number.isFinite(rawT) && rawT > 0) estMs = rawT;
+          } catch {
+            // ignore
+          }
+        }
+        // Nếu có đúng công cụ trong túi thì thời gian thực tế nhanh hơn rất nhiều so với tay không
+        if (bestTool && bot.heldItem?.name !== bestTool.name) {
+          estMs = Math.min(estMs, estMs * 0.25);
+        }
+        if (estMs > 12000) return;
+        digCandidates.push({ blk, tool: bestTool, score: priorityBonus - estMs * 0.01 });
+      };
+
+      // Nếu bị đậy nắp kín đầu -> ưu tiên cao đập nắp nếu có block/xô nước để vọt lên, hoặc vẫn xét làm phương án dự phòng nếu 4 vách quá cứng
+      if (trap.roofedIn && trap.headAbove) {
+        const canClimbAfterRoofBreak = Boolean(findEscapePillarBlock(bot) || (!inNether && findItemByName(bot, 'water_bucket')));
+        evalDigCandidate(trap.headAbove, canClimbAfterRoofBreak ? 45 : 18);
+      }
+
+      // Đánh giá 4 vách xung quanh (ưu tiên hoàn thành vách đã đục sẵn 1 ô để mở cửa ra ngay; tránh vách tiếp giáp lava)
+      for (let i = 0; i < trap.sideWalls.length; i++) {
+        const w = trap.sideWalls[i];
+        if (w.isDangerousOut) continue;
+        const b1Open = !w.b1 || isPassableBlock(w.b1);
+        const b0Open = !w.b0 || isPassableBlock(w.b0);
+        if (!b1Open) evalDigCandidate(w.b1, b0Open ? 55 : 30);
+        if (!b0Open) evalDigCandidate(w.b0, b1Open ? 55 : 26);
+      }
+
+      if (digCandidates.length > 0) {
+        digCandidates.sort((a, b) => b.score - a.score);
+        const pick = digCandidates[0];
+        if (pick.tool) {
+          await fastEquipHandItem(pick.tool);
+        }
+        if (!isAlive() || isShuttingDown()) return false;
+        const bxDig = pick.blk.position.x;
+        const byDig = pick.blk.position.y;
+        const bzDig = pick.blk.position.z;
+        log('PVP', `Bị giam kín block — đang phá ${pick.blk.name} bằng ${pick.tool ? pick.tool.name : 'tay'} để mở đường thoát!`);
+        const digRes = await digBlockReliably(bot, pick.blk, {
+          isAlive,
+          isShuttingDown,
+          getBlockSafe,
+          isPassableBlock,
+          setManualLookLock,
+          shouldAbort: () => {
+            const livePos = bot.entity?.position;
+            if (!livePos) return true;
+            // Chỉ hủy ngang nếu bot đã thực sự thoát khỏi hố bị giam TRƯỚC khi khối mục tiêu vỡ
+            const curBlk = getBlockSafe(bot, bxDig, byDig, bzDig);
+            if (!curBlk || isPassableBlock(curBlk)) return false;
+            if (!detectEnclosedBoxTrap(livePos).isBoxedIn) return true;
+            return false;
+          },
+          hardMaxMs: 6500,
+          maxAttempts: 1,
+        });
+        if (digRes.broken || !getBlockSafe(bot, bxDig, byDig, bzDig) || isPassableBlock(getBlockSafe(bot, bxDig, byDig, bzDig))) {
+          return true;
+        }
+      }
+
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (typeof setManualLookLock === 'function') setManualLookLock(false);
+      boxEscapeBusy = false;
+      const scoopDeferredForClimb = Boolean(pendingBucketScoop && typeof pendingBucketScoop.minExitY === 'number');
+      if ((!pendingBucketScoop || scoopDeferredForClimb) && typeof equipBestWeapon === 'function') {
         Promise.resolve(equipBestWeapon()).catch(() => {});
       }
     }
@@ -3747,6 +4373,14 @@ function createPvpSkillsController(bot, deps) {
     if (typeof bot.look === 'function') {
       await bot.look(yaw, pitch, true).catch(() => {});
     }
+    const stealth = bot._protocolStealth;
+    if (stealth && typeof stealth.isLookSyncedOnWire === 'function') {
+      const targetYawDeg = toNotchianYawDeg(yaw);
+      const targetPitchDeg = toNotchianPitchDeg(pitch);
+      if (!stealth.isLookSyncedOnWire(targetYawDeg, targetPitchDeg, 2.2)) {
+        await waitOnePhysicsTick(55);
+      }
+    }
     flushServerLookPacket(yaw, pitch);
   }
 
@@ -4866,6 +5500,10 @@ function createPvpSkillsController(bot, deps) {
     cobwebBusy = false;
     cobwebBackoffUntil = 0;
     cobwebEscapeBusy = false;
+    boxEscapeBusy = false;
+    lastBoxEscapeAt = 0;
+    boxWaterClimbUntil = 0;
+    boxPillarFailCount = 0;
     ninjaBridgeBusy = false;
     crystalBusy = false;
     crystalFailStreak = 0;
@@ -4887,7 +5525,18 @@ function createPvpSkillsController(bot, deps) {
   }
 
   function isHandUtilityBusy() {
-    const scoopActive = Boolean(pendingBucketScoop && Date.now() - pendingBucketScoop.placedAt <= BUCKET_SCOOP_MAX_WINDOW_MS);
+    const now = Date.now();
+    const pos = bot.entity?.position;
+    const deferredClimb = Boolean(
+      pendingBucketScoop &&
+      typeof pendingBucketScoop.minExitY === 'number' &&
+      pos &&
+      pos.y < pendingBucketScoop.minExitY &&
+      now - pendingBucketScoop.placedAt < 4200
+    );
+    const scoopActive = Boolean(
+      pendingBucketScoop && !deferredClimb && now - pendingBucketScoop.placedAt <= BUCKET_SCOOP_MAX_WINDOW_MS
+    );
     return (
       clutchBusy ||
       scoopActive ||
@@ -4895,6 +5544,7 @@ function createPvpSkillsController(bot, deps) {
       anchorBusy ||
       cobwebBusy ||
       cobwebEscapeBusy ||
+      boxEscapeBusy ||
       ninjaBridgeBusy ||
       pearlBusy ||
       potionBusy ||
@@ -4915,6 +5565,9 @@ function createPvpSkillsController(bot, deps) {
     cancelBowCharge,
     evaluateAndRunPvpTricks,
     tryEscapeCobwebWithWaterAsync,
+    detectEnclosedBoxTrap,
+    tickBoxWaterSwimOut,
+    tryEscapeBoxTrapAsync,
     tryUsePvpSplashPotionAsync,
     tryExtinguishFireWithWaterAsync,
     getSplashPotionKind,

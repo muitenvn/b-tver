@@ -1412,15 +1412,11 @@ function createSurvivalController(bot, deps) {
     return true;
   }
 
-  function hasLineOfSightFromPoint(fromPos, targetPos, targetHeight = 1.8) {
-    if (!getBlockSafe || !isPassableBlock || !fromPos || !targetPos) return true;
+  function hasLineOfSightToPoint3D(fromPos, tgtX, tgtY, tgtZ) {
+    if (!getBlockSafe || !isPassableBlock || !fromPos) return true;
     const eyeX = fromPos.x;
     const eyeY = fromPos.y + 1.62;
     const eyeZ = fromPos.z;
-    const tgtX = targetPos.x;
-    const tgtY = targetPos.y + targetHeight * 0.55;
-    const tgtZ = targetPos.z;
-
     const samples = [0.18, 0.34, 0.5, 0.66, 0.82, 0.92];
     for (let i = 0; i < samples.length; i++) {
       const t = samples[i];
@@ -1436,7 +1432,27 @@ function createSurvivalController(bot, deps) {
   }
 
   /**
-   * Kiểm tra tầm nhìn 3D nhanh (4 điểm mẫu) tránh đánh xuyên tường gạch/đá, nhưng không chặn ở cự ly cận mặt.
+   * Kiểm tra tầm nhìn 3D đa điểm (ngực 0.55 -> đầu 0.88 -> chân 0.22):
+   * Khi bị giam trong hố/lồng mà đối thủ thò đầu hoặc chân qua mép/khe hở 1 block, bot vẫn nhìn thấy & đánh trả tức thì!
+   */
+  function findVisibleAimHeightRatio(fromPos, targetPos, targetHeight = 1.8) {
+    if (!getBlockSafe || !isPassableBlock || !fromPos || !targetPos) return 0.55;
+    const ratios = [0.55, 0.88, 0.22];
+    for (let i = 0; i < ratios.length; i++) {
+      const r = ratios[i];
+      if (hasLineOfSightToPoint3D(fromPos, targetPos.x, targetPos.y + targetHeight * r, targetPos.z)) {
+        return r;
+      }
+    }
+    return null;
+  }
+
+  function hasLineOfSightFromPoint(fromPos, targetPos, targetHeight = 1.8) {
+    return findVisibleAimHeightRatio(fromPos, targetPos, targetHeight) !== null;
+  }
+
+  /**
+   * Kiểm tra tầm nhìn 3D đa điểm (ngực/đầu/chân) tránh đánh xuyên tường kín, nhưng luôn phản công qua khe/mép hố.
    */
   function hasLineOfSightToEntity(pos, target) {
     if (!target || !target.position) return true;
@@ -2126,6 +2142,9 @@ function createSurvivalController(bot, deps) {
     if (pvpEnemy && pvpEnemy.dist <= 14.0) {
       allNear.push(pvpEnemy);
     }
+    if (pvpSkills.tickBoxWaterSwimOut(pos, now, { steerLook: true })) {
+      return;
+    }
     if (allNear.length > 0) {
       let escapeYaw = computeMultiThreatAwayYaw(pos, allNear);
       if (threats.rangedActive.length > 0 || threats.incomingProjectile || pvpEnemy) {
@@ -2764,9 +2783,10 @@ function createSurvivalController(bot, deps) {
         awayAllYaw = normalizeAngle(awayAllYaw + rangedZigZagDir * 0.65);
       }
 
-      const steered = steerTowardYaw3D(awayAllYaw, true, !shieldActive && !peelState, false);
+      const boxedWhileRetreat = pvpSkills.detectEnclosedBoxTrap(pos).isBoxedIn;
+      const steered = boxedWhileRetreat ? false : steerTowardYaw3D(awayAllYaw, true, !shieldActive && !peelState, false);
       if (!steered) {
-        // Đường rút bị bịt kín -> hủy rút ngay lập tức, quay lại đánh phá vòng vây!
+        // Đường rút bị bịt kín hoặc bị giam block -> hủy rút ngay lập tức, quay lại đánh phản công & phá lồng thoát ra!
         retreatUntil = 0;
         corneredFightUntil = now + 3500;
       } else {
@@ -3025,12 +3045,22 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // 6. Ngắm chính xác vào bề mặt AABB mục tiêu kèm dự đoán vận tốc 3D (X, Y, Z) & đầy đủ góc ngẩng/cúi ±87°
+    // 6. Ngắm chính xác vào bề mặt AABB mục tiêu kèm dự đoán vận tốc 3D (X, Y, Z) & tầm nhìn đa điểm (ngực/đầu/chân)
     const aim = computeOptimalHitboxAim(pos, target, isBaby);
-    const aimYaw = normalizeAngle(aim.aimYaw + randomBetween(-0.015, 0.015));
-    const aimPitch = Math.max(-1.52, Math.min(1.52, aim.aimPitch + randomBetween(-0.012, 0.012)));
+    const targetHeightForLos = isBaby ? 0.92 : (typeof target.height === 'number' && target.height > 0.3 ? target.height : 1.8);
     const targetDyAbsPre = Math.abs(target.position.y - pos.y);
-    const los = dist <= 1.35 && targetDyAbsPre <= 0.9 ? true : hasLineOfSightToEntity(pos, target);
+    const visibleAimRatio =
+      dist <= 1.35 && targetDyAbsPre <= 0.9 ? 0.55 : findVisibleAimHeightRatio(pos, target.position, targetHeightForLos);
+    const los = visibleAimRatio !== null;
+    let resolvedAimPitch = aim.aimPitch;
+    if (visibleAimRatio !== null && visibleAimRatio !== 0.55) {
+      // Nếu phần ngực bị tường/mép hố che, chỉnh tâm ngắm thẳng vào phần đầu (0.88) hoặc chân (0.22) đang lộ qua khe!
+      const visDy = target.position.y + targetHeightForLos * visibleAimRatio - (pos.y + 1.62);
+      const visHoriz = Math.max(0.08, Math.hypot(target.position.x - pos.x, target.position.z - pos.z));
+      resolvedAimPitch = Math.atan2(visDy, visHoriz);
+    }
+    const aimYaw = normalizeAngle(aim.aimYaw + randomBetween(-0.015, 0.015));
+    const aimPitch = Math.max(-1.52, Math.min(1.52, resolvedAimPitch + randomBetween(-0.012, 0.012)));
 
     // 6b. Kích hoạt kỹ năng PvP nâng cao khi đủ đồ:
     //  - Giơ Khiên đỡ End Crystal nguy hiểm của đối thủ!
@@ -3098,7 +3128,7 @@ function createSurvivalController(bot, deps) {
       pathExecutor.abortCurrentAction();
     }
 
-    // 7. Điều khiển chân chuẩn PvP (chỉ chạy thẳng Sprint-Strafe/đấu cận chiến khi cùng cao độ; mục tiêu còn đứng cao hơn -> giữ lộ trình leo 3D để không lách rơi khỏi cầu thang!)
+    // 7. Điều khiển chân chuẩn PvP + Phát hiện bị giam block / bơi thoát hố chủ động (KHÔNG BAO GIỜ đứng đơ!)
     const targetAboveDy = target.position.y - pos.y;
     const needVerticalClimb = targetAboveDy > 1.15 || (!bot.entity.onGround && targetAboveDy > 0.75);
     const botVy = typeof bot.entity?.velocity?.y === 'number' ? bot.entity.velocity.y : 0;
@@ -3106,7 +3136,15 @@ function createSurvivalController(bot, deps) {
     if (bot.entity.onGround || inFluid) {
       critJumpAirStartAt = 0;
     }
-    if (!los || aim.surfaceDist3D > 3.05 || needVerticalClimb) {
+    const boxTrap = pvpSkills.detectEnclosedBoxTrap(pos);
+    const swimmingOutBox = pvpSkills.tickBoxWaterSwimOut(pos, now, {
+      steerLook: !los || aim.surfaceDist3D > 3.35,
+    });
+    let movementBlockedInCombat = false;
+    if (swimmingOutBox) {
+      // Đang bơi vọt lên khỏi hố nước bị giam: giữ nguyên phím jump+forward để thoát hố, đồng thời VẪN chạy tiếp mục 8 để chém phản công!
+      clearChasePath();
+    } else if (!los || aim.surfaceDist3D > 3.05 || needVerticalClimb) {
       clearShieldIfAttackReady(now);
       if ((isRangedTarget || isPlayerTarget) && los && targetDyAbs <= 1.35 && !needVerticalClimb) {
         // SPRINT-STRAFE PvP THẬT (cùng mặt phẳng): Nhìn thẳng vào mục tiêu + giữ W + Sprint + lách A/D liên tục!
@@ -3127,11 +3165,13 @@ function createSurvivalController(bot, deps) {
           }
         } else {
           // Bị cây/đá/vách cao chắn trước mặt -> Truy đuổi 3D (cầu thang/nhảy/leo/bắc cầu/đập khối)
-          steerTowardPointSmart(target.position, true, false);
+          const movedOk = steerTowardPointSmart(target.position, true, false);
+          if (!movedOk) movementBlockedInCombat = true;
         }
       } else {
         const shouldSprintApproach = dist > 3.2 && !isPackFight && targetDyAbs <= 1.35;
-        steerTowardPointSmart(target.position, shouldSprintApproach, los && targetDyAbs <= 1.35);
+        const movedOk = steerTowardPointSmart(target.position, shouldSprintApproach, los && targetDyAbs <= 1.35);
+        if (!movedOk) movementBlockedInCombat = true;
       }
     } else if (isRangedTarget) {
       // ĐÃ ÁP SÁT XẠ THỦ (<= 3.05 block): Quấn vòng tròn gắt quanh xạ thủ + W-tap dứt điểm nhanh!
@@ -3390,6 +3430,15 @@ function createSurvivalController(bot, deps) {
       }
     }
 
+    // 9. Thoát lồng/hố block CHỦ ĐỘNG ngay sau khi kiểm tra phản công:
+    // Nếu bị giam 4 phía hoặc kẹt cứng không còn hướng đi -> nhảy đặt block leo lên / đổ nước bơi ra (kèm tự múc) / đập phá vách!
+    if ((boxTrap.isBoxedIn || movementBlockedInCombat) && !swimmingOutBox && !handUtilityBusy) {
+      void pvpSkills.tryEscapeBoxTrapAsync(target, now, {
+        inPvp: isInActivePvp(now),
+        forceWhenStuck: movementBlockedInCombat,
+      });
+    }
+
     return true;
   }
 
@@ -3638,6 +3687,13 @@ function createSurvivalController(bot, deps) {
     tickSafeLanding: () => pvpSkills.tickSafeLanding(Date.now(), { inPvp: isInActivePvp(Date.now()) }),
     tickReactiveCrystalShield: () => pvpSkills.tickReactiveCrystalShield(Date.now()),
     tickWaterSurvival: () => tickWaterSurvival(Date.now()),
+    detectEnclosedBoxTrap: () =>
+      bot.entity?.position
+        ? pvpSkills.detectEnclosedBoxTrap(bot.entity.position)
+        : { isBoxedIn: false, blockedSides: 0, canClimbUp: true, roofedIn: false },
+    tickBoxWaterSwimOut: (opts = {}) =>
+      bot.entity?.position ? pvpSkills.tickBoxWaterSwimOut(bot.entity.position, Date.now(), opts) : false,
+    tryEscapeBoxTrap: (now = Date.now(), opts = {}) => pvpSkills.tryEscapeBoxTrapAsync(null, now, opts),
     resetOnSpawn,
     stop,
     setPvpMode,

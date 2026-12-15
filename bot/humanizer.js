@@ -52,10 +52,14 @@ function normalizeAngle(angle) {
 /**
  * Khởi tạo bộ giả lập người chơi thật riêng cho từng phiên bot.
  */
-function createHumanizer(bot) {
-  // Mỗi phiên chọn 1 mức độ nhạy chuột cố định như người chơi thật (tương đương 84% - 120% trong Settings)
-  const mouseSensitivity = randomBetween(0.42, 0.6);
+function createHumanizer(bot, options = {}) {
+  // Dùng chung đúng 1 độ nhạy chuột với lớp protocolStealth để MỌI gói xoay đầu cùng chung 1 lưới GCD duy nhất
+  const mouseSensitivity =
+    typeof options.mouseSensitivity === 'number' && Number.isFinite(options.mouseSensitivity)
+      ? Math.max(0.15, Math.min(0.85, options.mouseSensitivity))
+      : randomBetween(0.42, 0.6);
   const gcdRad = computeMinecraftMouseGcdRad(mouseSensitivity);
+  const skipSpawnSettings = Boolean(options.skipSpawnSettings);
 
   let spawnWarmupUntil = 0;
   let lastMicroActionAt = 0;
@@ -65,6 +69,7 @@ function createHumanizer(bot) {
   let nextDriftChangeAt = 0;
 
   function applyRealisticClientSettings() {
+    if (skipSpawnSettings) return;
     try {
       if (typeof bot.setSettings === 'function') {
         bot.setSettings({
