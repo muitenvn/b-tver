@@ -776,6 +776,7 @@ function createSurvivalController(bot, deps) {
     findUnderwaterAirEscape,
     findBestShoreDirection,
     isDirectionSafeStep,
+    checkDirectGroundPath,
     isWaypointReached,
     evaluateStepUpSteering,
     findPath3D,
@@ -2076,16 +2077,20 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // Quét ĐỦ 360° để khi gặp gốc cây hoặc góc tường thì lập tức lách vòng qua, tuyệt đối không đâm đầu vô cây!
+    // Quét ĐỦ 360° nhưng cắt sớm ngay khi hướng thẳng 0° hoàn toàn phẳng 3 bước (tiết kiệm >90% probe trên địa hình thoáng, kết quả toán học giống hệt!)
     const offsetsDeg = [0, 24, -24, 50, -50, 82, -82, 115, -115, 148, -148, 180];
     let best = null;
 
     for (let i = 0; i < offsetsDeg.length; i++) {
+      const absOff = Math.abs(offsetsDeg[i]);
+      const maxPossibleScore = 72 - absOff * 0.42;
+      if (best && maxPossibleScore <= best.score) break;
+
       const yaw = normalizeAngle(desiredYaw + (offsetsDeg[i] * Math.PI) / 180);
       const fx = -Math.sin(yaw);
       const fz = -Math.cos(yaw);
       let simY = Math.floor(pos.y + 0.15);
-      let score = -Math.abs(offsetsDeg[i]) * 0.42;
+      let score = -absOff * 0.42;
       let firstKind = 'flat';
       let steps = 0;
 
@@ -2121,6 +2126,7 @@ function createSurvivalController(bot, deps) {
 
       if (!best || score > best.score) {
         best = { yaw, score, firstKind, steps };
+        if (i === 0 && steps === 3 && score === 72) break;
       }
     }
 
@@ -2185,6 +2191,38 @@ function createSurvivalController(bot, deps) {
     // Nếu PathExecutor đang hoàn tất bước leo/bắc cầu/đào khi truy đuổi mục tiêu xa/trên cao/bị chắn
     if (!isCloseMeleeLos && pathExecutor && pathExecutor.isBusy()) {
       return true;
+    }
+
+    // Fast-path 0-A* cho truy đuổi cận chiến PvP khi đường thẳng mặt đất hoàn toàn thông thoáng:
+    // KHÔNG cấp phát Map/Set/Heap của A*, giữ 20 TPS mượt tuyệt đối trên host yếu 0.1 vCPU!
+    const currentWpAct =
+      chasePath.length > 0 && chasePathIdx < chasePath.length
+        ? chasePath[chasePathIdx].action || 'walk'
+        : 'walk';
+    const hasSpecialMeleeWp =
+      currentWpAct === 'open_door' || currentWpAct === 'climb_up' || currentWpAct === 'climb_down';
+    if (isCloseMeleeLos && !hasSpecialMeleeWp && typeof checkDirectGroundPath === 'function') {
+      const direct = checkDirectGroundPath(bot, pos, targetPos, {
+        maxDist: 5.8,
+        stepSize: 0.65,
+        allowSingleStep: true,
+      });
+      if (direct.clear) {
+        clearChasePath();
+        const directYaw = Math.atan2(-(targetPos.x - pos.x), -(targetPos.z - pos.z));
+        const directStepUp = direct.firstKind === 'step_up';
+        if (!keepAimAtTarget || Math.abs(normalizeAngle(directYaw - bot.entity.yaw)) > 0.85) {
+          setLookTarget(directYaw, directStepUp ? 0.16 : 0);
+        }
+        applyNonStopMovement(
+          pos,
+          directYaw,
+          direct.firstKind,
+          allowSprint && direct.firstKind === 'flat',
+          false
+        );
+        return true;
+      }
     }
 
     const isVerticalOrFarChase = !isCloseMeleeLos && (dyToGoal > 1.35 || distToGoal > 7.5);
@@ -3614,7 +3652,11 @@ function createSurvivalController(bot, deps) {
       const leftSafe = isDirectionSafeStep(bot, pos, leftYaw, 0.9, false).safe;
       const rightSafe = isDirectionSafeStep(bot, pos, rightYaw, 0.9, false).safe;
       const goLeft = leftSafe && (!rightSafe || rangedZigZagDir < 0);
-      bot.setControlState('back', dist < minSafeDist);
+      const wantBackRanged = dist < minSafeDist;
+      const backSafeRanged = wantBackRanged
+        ? isDirectionSafeStep(bot, pos, normalizeAngle(bot.entity.yaw + Math.PI), 0.9, false).safe
+        : false;
+      bot.setControlState('back', wantBackRanged && backSafeRanged);
       bot.setControlState('forward', dist > 2.15);
       bot.setControlState('sprint', now < wTapUntil && dist > 1.9);
       bot.setControlState('left', goLeft && leftSafe);
@@ -3622,7 +3664,11 @@ function createSurvivalController(bot, deps) {
     } else if (isCreeperTarget) {
       // ĐÃ VÀO TẦM CHÉM CREEPER (<= 3.05 block): Đứng mép tầm với, chuẩn bị tung đòn W-tap hất văng!
       clearChasePath();
-      bot.setControlState('back', dist < 2.5);
+      const wantBackCreeper = dist < 2.5;
+      const backSafeCreeper = wantBackCreeper
+        ? isDirectionSafeStep(bot, pos, normalizeAngle(bot.entity.yaw + Math.PI), 0.9, false).safe
+        : false;
+      bot.setControlState('back', wantBackCreeper && backSafeCreeper);
       bot.setControlState('forward', dist > 2.8);
       bot.setControlState('sprint', true);
       bot.setControlState('left', false);
@@ -3673,35 +3719,40 @@ function createSurvivalController(bot, deps) {
         now - lastAttackAt >= nextAttackCooldownMs * 0.8;
       const steepElevationFight = Math.abs(targetAboveDy) >= 1.25;
 
+      let wantBackPlayer = false;
       if (steepElevationFight) {
         // Đánh lệch trục Y (đối thủ đứng cao hơn hoặc thấp hơn >= 1.25 block):
         // TUYỆT ĐỐI không lùi theo khoảng cách ngang 2D < 1.95 (sẽ tụt khỏi mép/mất tầm với dọc)!
-        bot.setControlState('back', false);
         bot.setControlState('forward', dist > 1.25 && isDirectionSafeStep(bot, pos, bot.entity.yaw, 0.9, false).safe);
         bot.setControlState('sprint', false);
       } else if (inSprintReset) {
         // W-tap sprint-reset chuẩn Java: nhả sprint ~1.5 tick sau cú chém để cú chém tiếp theo tiếp tục đẩy lùi tối đa!
         bot.setControlState('sprint', false);
         bot.setControlState('forward', dist > 2.55);
-        bot.setControlState('back', now < postHitBackUntil && dist < 2.05);
+        wantBackPlayer = now < postHitBackUntil && dist < 2.05;
       } else if (dist < 1.95) {
-        // Quá sát dính người -> lùi nhẹ + lách vòng để giữ góc chém và tránh đối thủ xuyên qua sau lưng
+        // Quá sát dính người -> lùi nhẹ (chỉ khi sau lưng an toàn) + lách vòng để giữ góc chém và tránh rơi vực/kẹt góc
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
-        bot.setControlState('back', true);
+        wantBackPlayer = true;
       } else if (dist > 2.45) {
         // Hơi giãn cự ly -> LUÔN tiến áp sát + sprint-strafe, không bao giờ đứng đực chờ wTap!
-        bot.setControlState('back', false);
         bot.setControlState('forward', true);
         bot.setControlState('sprint', !shieldActive && !preparingCritDescent);
       } else {
         // Vùng combo vàng 1.95–2.45 block: W-tap nhịp nhàng + tiến nhẹ nếu không lách ngang được
-        bot.setControlState('back', now < postHitBackUntil && dist < 2.2);
+        wantBackPlayer = now < postHitBackUntil && dist < 2.2;
         bot.setControlState('forward', wTapping || (!goLeft && !goRight) || dist > 2.25);
         bot.setControlState('sprint', !shieldActive && !preparingCritDescent && (wTapping || dist > 2.28));
       }
-      bot.setControlState('left', !steepElevationFight && goLeft);
-      bot.setControlState('right', !steepElevationFight && goRight);
+      const backSafePlayer = wantBackPlayer
+        ? isDirectionSafeStep(bot, pos, normalizeAngle(bot.entity.yaw + Math.PI), 0.92, false).safe
+        : false;
+      bot.setControlState('back', wantBackPlayer && backSafePlayer);
+      // Nếu muốn lùi nhưng sau lưng nguy hiểm/tường -> chuyển mượt sang lách ngang an toàn thay vì kẹt lưng
+      const pivotSideSafe = wantBackPlayer && !backSafePlayer && !goLeft && !goRight;
+      bot.setControlState('left', !steepElevationFight && (goLeft || (pivotSideSafe && leftSafe)));
+      bot.setControlState('right', !steepElevationFight && (goRight || (pivotSideSafe && !leftSafe && rightSafe)));
 
       if (trickState.wantCritJump && !steepElevationFight && now - lastAttackAt >= nextAttackCooldownMs * 0.65) {
         critJumpAirStartAt = now;

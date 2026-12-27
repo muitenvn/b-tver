@@ -39,6 +39,7 @@ const {
   hasFluidOrHazardAdjacent,
   probeColumn3D,
   isDirectionSafeStep,
+  checkDirectGroundPath,
   isWaypointReached,
   evaluateStepUpSteering,
   findPath3D,
@@ -1356,6 +1357,7 @@ function attachSmartBehaviors(bot) {
     findUnderwaterAirEscape,
     findBestShoreDirection,
     isDirectionSafeStep,
+    checkDirectGroundPath,
     isWaypointReached,
     evaluateStepUpSteering,
     findPath3D,
@@ -1544,6 +1546,20 @@ function attachSmartBehaviors(bot) {
       const wp = activePath[pathIndex];
       const act = wp.action || 'walk';
       const nextForReach = activePath[pathIndex + 1] || null;
+      const distWpNow = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+      let sharpTurnAhead = false;
+      if (nextForReach && (act === 'walk' || act === 'step_up')) {
+        const nextAct = nextForReach.action || 'walk';
+        if (nextAct !== 'walk' || Math.abs(nextForReach.y - wp.y) >= 0.8) {
+          sharpTurnAhead = true;
+        } else if (distWpNow > 0.2) {
+          const yawIn = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+          const yawOut = Math.atan2(-(nextForReach.x - wp.x), -(nextForReach.z - wp.z));
+          if (Math.abs(normalizeAngle(yawOut - yawIn)) > 0.65) {
+            sharpTurnAhead = true;
+          }
+        }
+      }
       const elevChangeAdjacent = Boolean(
         nextForReach &&
           (nextForReach.action === 'step_up' || Math.abs(nextForReach.y - wp.y) >= 0.55)
@@ -1551,6 +1567,7 @@ function attachSmartBehaviors(bot) {
       const reached = isWaypointReached(wp, pos, {
         onGround: Boolean(bot.entity.onGround),
         isLast: pathIndex === activePath.length - 1,
+        sharpTurnAhead,
         elevChangeAdjacent,
       });
       if (reached) {
@@ -1606,34 +1623,65 @@ function attachSmartBehaviors(bot) {
       bot.entity.yaw
     );
 
-    // Pure Pursuit Look-Ahead: CHỈ pha trộn khi cùng cao độ và KHÔNG tiếp cận/đang leo bậc +1
+    // Pure Pursuit Look-Ahead: CHỈ pha trộn khi cùng cao độ, góc cua nhẹ (< 37°) và KHÔNG tiếp cận/đang leo bậc +1
     let steerX = wp.x;
     let steerZ = wp.z;
+    let usedLookAhead = false;
     if (
       !stepCtrl.disableLookAhead &&
       nextWp &&
       act === 'walk' &&
       (!nextWp.action || nextWp.action === 'walk') &&
       distToWp < 1.5 &&
+      distToWp > 0.2 &&
       Math.abs(nextWp.y - wp.y) < 0.55
     ) {
-      const blend = Math.max(0, Math.min(0.55, (1.5 - distToWp) / 1.5));
-      const candX = wp.x + (nextWp.x - wp.x) * blend;
-      const candZ = wp.z + (nextWp.z - wp.z) * blend;
-      const candYaw = Math.atan2(-(candX - pos.x), -(candZ - pos.z));
-      if (isDirectionSafeStep(bot, pos, candYaw, 0.9, requireOpenSky).safe) {
-        steerX = candX;
-        steerZ = candZ;
+      const yawIn = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+      const yawOut = Math.atan2(-(nextWp.x - wp.x), -(nextWp.z - wp.z));
+      if (Math.abs(normalizeAngle(yawOut - yawIn)) < 0.65) {
+        const blend = Math.max(0, Math.min(0.55, (1.5 - distToWp) / 1.5));
+        const candX = wp.x + (nextWp.x - wp.x) * blend;
+        const candZ = wp.z + (nextWp.z - wp.z) * blend;
+        const candYaw = Math.atan2(-(candX - pos.x), -(candZ - pos.z));
+        if (isDirectionSafeStep(bot, pos, candYaw, 0.9, requireOpenSky).safe) {
+          steerX = candX;
+          steerZ = candZ;
+          usedLookAhead = true;
+        }
       }
     }
 
-    const dx = steerX - pos.x;
-    const dz = steerZ - pos.z;
-    const moveYaw = Math.atan2(-dx, -dz);
+    let dx = steerX - pos.x;
+    let dz = steerZ - pos.z;
+    let moveYaw = Math.atan2(-dx, -dz);
 
-    // Phanh phản xạ tức thời: kiểm tra bước sát chân (0.72 và 1.15 block)
-    const nearCheck = isDirectionSafeStep(bot, pos, moveYaw, 0.72, requireOpenSky);
-    const midCheck = isDirectionSafeStep(bot, pos, moveYaw, 1.15, requireOpenSky);
+    // Phanh phản xạ tức thời: nếu pha trộn look-ahead cọ nhẹ góc tường thì lùi về tâm ô wp trước khi hủy đường A*!
+    let nearCheck = isDirectionSafeStep(bot, pos, moveYaw, 0.72, requireOpenSky);
+    if (!nearCheck.safe && usedLookAhead) {
+      steerX = wp.x;
+      steerZ = wp.z;
+      dx = steerX - pos.x;
+      dz = steerZ - pos.z;
+      moveYaw = Math.atan2(-dx, -dz);
+      nearCheck = isDirectionSafeStep(bot, pos, moveYaw, 0.72, requireOpenSky);
+    }
+
+    // Trên cầu thang/lối hẹp 1 block: chỉ giữ nguyên đường khi KHÔNG phải lava/vực sâu sát chân và ô đốt A* vẫn hợp lệ!
+    if (
+      !nearCheck.safe &&
+      nearCheck.kind !== 'hazard' &&
+      nearCheck.kind !== 'deep_drop' &&
+      !stepCtrl.allowAirborneCarry &&
+      distToWp <= 1.55
+    ) {
+      const colWp = probeColumn3D(bot, wp.x, Math.floor(pos.y + 0.15), wp.z);
+      if (
+        (colWp.kind === 'flat' || colWp.kind === 'step_up' || colWp.kind === 'step_down') &&
+        (!requireOpenSky || isOpenToSky(bot, Math.floor(wp.x), colWp.nextY, Math.floor(wp.z)))
+      ) {
+        nearCheck = { safe: true, kind: colWp.kind };
+      }
+    }
 
     // Đang bay giữa không trung thực hiện bước leo bậc +1: không tự hủy đường vì cao độ tạm thời lệch mặt đất
     if (!nearCheck.safe && !stepCtrl.allowAirborneCarry) {
@@ -1643,6 +1691,8 @@ function attachSmartBehaviors(bot) {
       return 'blocked';
     }
 
+    // Chỉ kiểm tra midCheck sau khi nearCheck đã vượt qua (tránh tốn probe thừa khi bị chặn)
+    const midCheck = isDirectionSafeStep(bot, pos, moveYaw, 1.15, requireOpenSky);
     if (!midCheck.safe && !stepCtrl.allowAirborneCarry && (midCheck.kind === 'hazard' || midCheck.kind === 'deep_drop' || midCheck.kind === 'cave')) {
       bot.setControlState('sprint', false);
       clearActivePath();
@@ -1709,19 +1759,21 @@ function attachSmartBehaviors(bot) {
       triggerShortJump(stepCtrl.jumpHoldMs);
     }
 
-    // Phong cách Cân bằng: đi bộ chủ đạo, tắt sprint khi sắp hoặc đang leo bậc +1 để đáp chắc lên mặt trên
+    // Giữ nhịp chạy nhanh ổn định trên đoạn phẳng thẳng thoáng, tự tắt sprint khi sắp/đang leo bậc +1 hoặc cua gắt
     const remainingWaypoints = activePath.length - pathIndex;
     const canSprint =
       allowSprint &&
       !stepCtrl.disableSprint &&
-      remainingWaypoints >= 2 &&
+      (remainingWaypoints >= 2 || distToWp > 1.8) &&
       nearCheck.kind === 'flat' &&
       midCheck.kind === 'flat' &&
       !needJump &&
-      yawErr < 0.3;
+      yawErr < 0.34;
 
-    if (canSprint && now > sprintUntil && Math.random() < 0.065) {
-      sprintUntil = now + randomInt(1200, 2600);
+    if (canSprint && (remainingWaypoints >= 3 || distToWp > 2.2) && now > sprintUntil) {
+      sprintUntil = now + randomInt(1800, 3200);
+    } else if (canSprint && now > sprintUntil && Math.random() < 0.14) {
+      sprintUntil = now + randomInt(1400, 2600);
     }
     bot.setControlState('sprint', canSprint && now < sprintUntil);
 

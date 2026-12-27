@@ -1063,7 +1063,7 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
   const dx = p2.x - p1.x;
   const dz = p2.z - p1.z;
   const dist = Math.hypot(dx, dz);
-  if (dist < 0.8 || dist > 8.2) return false;
+  if (dist < 0.8 || dist > 12.0) return false;
   if (Math.abs(p2.y - p1.y) > 0) return false;
 
   const steps = Math.ceil(dist / 0.5);
@@ -1109,7 +1109,80 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
 }
 
 /**
- * Làm mượt quỹ đạo dạng lưới thành đường thẳng/chéo tối ưu (String Pulling mở rộng tới 6 đốt).
+ * Kiểm tra cực nhẹ đường thẳng trực tiếp trên mặt đất (KHÔNG tạo Map/Heap A*).
+ * Dùng cho truy đuổi cận chiến PvP và đoạn ngắn thông thoáng để tiết kiệm CPU/RAM tối đa.
+ * Trả về { clear: boolean, firstKind: string, steps: number }.
+ */
+function checkDirectGroundPath(bot, fromPos, toPos, options = {}) {
+  if (!fromPos || !toPos) return { clear: false, firstKind: 'blocked', steps: 0 };
+  const dx = toPos.x - fromPos.x;
+  const dz = toPos.z - fromPos.z;
+  const dist = Math.hypot(dx, dz);
+  const maxDist = options.maxDist ?? 6.0;
+  if (dist < 0.35) return { clear: true, firstKind: 'flat', steps: 1 };
+  if (dist > maxDist) return { clear: false, firstKind: 'blocked', steps: 0 };
+
+  const stepSize = options.stepSize ?? 0.65;
+  const allowSingleStep = options.allowSingleStep !== false;
+  const steps = Math.max(1, Math.min(10, Math.ceil(dist / stepSize)));
+  let simY = Math.floor(fromPos.y + 0.15);
+  let prevBx = Math.floor(fromPos.x);
+  let prevBz = Math.floor(fromPos.z);
+  let firstKind = 'flat';
+  let elevChanges = 0;
+
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const sx = fromPos.x + dx * t;
+    const sz = fromPos.z + dz * t;
+    const curBx = Math.floor(sx);
+    const curBz = Math.floor(sz);
+
+    // Chặn lách chéo kẹt góc khi cả X và Z cùng đổi ô
+    if (curBx !== prevBx && curBz !== prevBz) {
+      const s1f = getBlockSafe(bot, curBx, simY, prevBz);
+      const s1h = getBlockSafe(bot, curBx, simY + 1, prevBz);
+      const s2f = getBlockSafe(bot, prevBx, simY, curBz);
+      const s2h = getBlockSafe(bot, prevBx, simY + 1, curBz);
+      if (
+        !isPassableBlock(s1f) ||
+        !isPassableBlock(s1h) ||
+        !isPassableBlock(s2f) ||
+        !isPassableBlock(s2h)
+      ) {
+        return { clear: false, firstKind: 'blocked', steps: i - 1 };
+      }
+    }
+
+    const col = probeColumn3D(bot, sx, simY, sz);
+    if (i === 1) firstKind = col.kind;
+
+    if (col.kind === 'flat') {
+      simY = col.nextY;
+    } else if (
+      allowSingleStep &&
+      (col.kind === 'step_up' || col.kind === 'step_down') &&
+      elevChanges === 0
+    ) {
+      elevChanges++;
+      simY = col.nextY;
+    } else {
+      return { clear: false, firstKind: col.kind, steps: i - 1 };
+    }
+
+    prevBx = curBx;
+    prevBz = curBz;
+  }
+
+  const targetFloorY = Math.floor((toPos.y ?? fromPos.y) + 0.15);
+  if (Math.abs(simY - targetFloorY) > 1.25) {
+    return { clear: false, firstKind: 'blocked', steps };
+  }
+  return { clear: true, firstKind, steps };
+}
+
+/**
+ * Làm mượt quỹ đạo dạng lưới thành đường thẳng/chéo tối ưu (String Pulling mở rộng tới 10 đốt).
  * TUYỆT ĐỐI KHÔNG cắt bỏ các đốt hành động đặc biệt (step_up, pillar_up, bridge, dig_move, dig_step_up, parkour, mlg_drop)!
  */
 function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky, blockFn = null) {
@@ -1120,7 +1193,7 @@ function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D
   while (anchor < rawWaypoints.length - 1) {
     let furthest = anchor + 1;
     if (isPlainWalkWaypoint(rawWaypoints[anchor])) {
-      const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 6);
+      const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 10);
       // Không được nhảy qua bất kỳ đốt hành động đặc biệt nào (kể cả step_up) nằm giữa anchor và test
       let safeUpper = anchor + 1;
       for (let k = anchor + 1; k <= maxLookAhead; k++) {
@@ -1362,9 +1435,10 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     open.push(node);
   }
 
+  const timeCheckMask = maxMs <= 6 ? 7 : 15;
   while (open.size > 0 && nodesExpanded < maxNodes) {
-    // Kiểm tra ngân sách CPU mỗi 16 nút để không bao giờ gây lag vòng lặp 50ms PvP!
-    if ((nodesExpanded & 15) === 15 && Date.now() - tStart >= maxMs) {
+    // Kiểm tra ngân sách CPU sát hơn khi maxMs thấp (PvP / host yếu 0.1 vCPU)
+    if ((nodesExpanded & timeCheckMask) === timeCheckMask && Date.now() - tStart >= maxMs) {
       timedOut = true;
       break;
     }
@@ -2284,6 +2358,7 @@ module.exports = {
   probeColumn3D,
   canStepBetween,
   isDirectionSafeStep,
+  checkDirectGroundPath,
   isWaypointReached,
   evaluateStepUpSteering,
   findPath3D,

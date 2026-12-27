@@ -1025,8 +1025,7 @@ function createBlockPlacer(bot, deps) {
       const { dir, gapCells } = opportunity;
       let anchorPos = { ...opportunity.anchor };
 
-      bot.setControlState('sneak', true);
-      log('BUILD', `Dùng ${item.name} bắc cầu nhanh ${gapCells.length} khối vượt khe hở...`);
+      log('BUILD', `Dùng ${item.name} bắc cầu Ninja ${gapCells.length} khối vượt khe hở...`);
 
       for (let i = 0; i < gapCells.length; i++) {
         if (!isAlive() || isShuttingDown()) return false;
@@ -1042,19 +1041,21 @@ function createBlockPlacer(bot, deps) {
           return false;
         }
 
-        // Rướn nhanh sát mép khối (sneak khóa rơi, giới hạn 360ms / 2 tick kìm là đặt ngay)
+        // Tap-sneak sát mép: chỉ giữ sneak đúng nhịp rướn qua mép và đặt khối, không ngồi lì suốt cả đoạn cầu
         const edgeX = anchorPos.x + 0.5 + dir.dx * 0.68;
         const edgeZ = anchorPos.z + 0.5 + dir.dz * 0.68;
-        if (Math.hypot(edgeX - bot.entity.position.x, edgeZ - bot.entity.position.z) > 0.26) {
+        const distToEdge = Math.hypot(edgeX - bot.entity.position.x, edgeZ - bot.entity.position.z);
+        bot.setControlState('sneak', true);
+        if (distToEdge > 0.26) {
           const walkYaw = Math.atan2(-(edgeX - bot.entity.position.x), -(edgeZ - bot.entity.position.z));
           await bot.look(walkYaw, -0.65, true).catch(() => {});
           bot.setControlState('forward', true);
           let prevPosX = bot.entity.position.x;
           let prevPosZ = bot.entity.position.z;
           let stalledTicks = 0;
-          const edgeDeadline = Date.now() + 360;
+          const edgeDeadline = Date.now() + 300;
           while (Date.now() < edgeDeadline && bot.entity?.position) {
-            await sleep(15);
+            await sleep(14);
             const curP = bot.entity.position;
             const rem = Math.hypot(edgeX - curP.x, edgeZ - curP.z);
             if (rem <= 0.26) break;
@@ -1069,7 +1070,7 @@ function createBlockPlacer(bot, deps) {
             }
           }
           bot.setControlState('forward', false);
-          await sleep(20);
+          await sleep(15);
         }
 
         let confirmed = false;
@@ -1079,11 +1080,11 @@ function createBlockPlacer(bot, deps) {
           if (typeof bot.lookAt === 'function') {
             await bot.lookAt(sup.faceCenter, true).catch(() => {});
           }
-          await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 300, true);
-          confirmed = await waitForSolidBlockAt(bot, cell.x, cell.y, cell.z, 180);
+          await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 280, true);
+          confirmed = await waitForSolidBlockAt(bot, cell.x, cell.y, cell.z, 160);
           if (confirmed) break;
           if (attempt + 1 < maxAttempts) {
-            await sleep(25);
+            await sleep(20);
           }
         }
         if (!confirmed) {
@@ -1092,15 +1093,16 @@ function createBlockPlacer(bot, deps) {
         }
         recordSuccess();
 
-        // Bước nhanh sang khối cầu ngay sau khi server xác nhận
+        // Đứng dậy ngay sau khi server xác nhận khối đặc để bước nhanh sang khối mới kiểu Ninja Bridge!
+        bot.setControlState('sneak', false);
         anchorPos = { x: cell.x, y: cell.y, z: cell.z };
         const nextCenterX = cell.x + 0.5;
         const nextCenterZ = cell.z + 0.5;
         await bot.look(dir.yaw, -0.15, true).catch(() => {});
         bot.setControlState('forward', true);
-        const stepDeadline = Date.now() + 280;
+        const stepDeadline = Date.now() + 210;
         while (Date.now() < stepDeadline && bot.entity?.position) {
-          await sleep(15);
+          await sleep(14);
           if (Math.hypot(nextCenterX - bot.entity.position.x, nextCenterZ - bot.entity.position.z) <= 0.34) {
             break;
           }
