@@ -205,38 +205,42 @@ function createPathExecutor(bot, deps) {
       setLookTarget(rimYaw, -0.55);
       await bot.look(rimYaw, -0.55, true).catch(() => {});
 
-      // Rón rén tiến sát mép khối, dừng khi tới điểm mép hoặc bị sneak kìm lại 2 nhịp liên tiếp
+      // Tiến nhanh sát mép khối (sneak khóa rơi, giới hạn 380ms / 2 tick kìm là đặt khối ngay)
       const approachStart = Date.now();
       let prevX = pos.x;
       let prevZ = pos.z;
       let stalledTicks = 0;
       const initialRimDist = Math.hypot(rimX - pos.x, rimZ - pos.z);
-      if (initialRimDist > 0.16) {
+      if (initialRimDist > 0.26) {
         bot.setControlState('forward', true);
-        while (Date.now() - approachStart < 1050) {
+        let lastAimYaw = rimYaw;
+        while (Date.now() - approachStart < 380) {
           if (myToken !== actionToken || !isAlive() || isShuttingDown() || !bot.entity?.position) break;
-          await sleep(35);
+          await sleep(15);
           const cur = bot.entity?.position;
           if (!cur) break;
           const rimDist = Math.hypot(rimX - cur.x, rimZ - cur.z);
-          if (rimDist <= 0.16) break;
+          if (rimDist <= 0.26) break;
           const moved = Math.hypot(cur.x - prevX, cur.z - prevZ);
           if (moved < 0.012) {
             stalledTicks++;
-            if (stalledTicks >= 3) break;
+            if (stalledTicks >= 2) break;
           } else {
             stalledTicks = 0;
           }
           prevX = cur.x;
           prevZ = cur.z;
           const stepYaw = Math.atan2(-(rimX - cur.x), -(rimZ - cur.z));
-          await bot.look(stepYaw, -0.55, true).catch(() => {});
+          if (Math.abs(normalizeAngle(stepYaw - lastAimYaw)) > 0.18) {
+            lastAimYaw = stepYaw;
+            await bot.look(stepYaw, -0.55, true).catch(() => {});
+          }
         }
         bot.setControlState('forward', false);
       }
 
-      // Chờ tắt quán tính trượt ngang (~1.5 tick) trước khi xoay mặt đặt khối
-      await sleep(75);
+      // Chờ tắt quán tính cực ngắn trước khi đặt trực tiếp
+      await sleep(20);
       if (myToken !== actionToken || !isAlive() || isShuttingDown()) return;
 
       const placed = await blockPlacer.tryPlaceBlockAt(wp.placePos, {
@@ -244,6 +248,7 @@ function createPathExecutor(bot, deps) {
         sneak: true,
         keepSneak: true,
         preferAnchor,
+        confirmTimeoutMs: 180,
       });
       if (myToken !== actionToken) return;
 
@@ -261,12 +266,12 @@ function createPathExecutor(bot, deps) {
         bot.setControlState('forward', true);
 
         const walkStart = Date.now();
-        while (Date.now() - walkStart < 480) {
+        while (Date.now() - walkStart < 320) {
           if (myToken !== actionToken || !isAlive() || isShuttingDown() || !bot.entity?.position) break;
-          await sleep(30);
+          await sleep(15);
           const cur = bot.entity?.position;
           if (!cur) break;
-          if (Math.hypot(targetX - cur.x, targetZ - cur.z) <= 0.34) break;
+          if (Math.hypot(targetX - cur.x, targetZ - cur.z) <= 0.36) break;
         }
         bot.setControlState('forward', false);
         bot.setControlState('sneak', false);
@@ -593,7 +598,7 @@ function createPathExecutor(bot, deps) {
         // Tiến từ tốn về sát tâm khối cần leo trước khi nhảy đặt khối dưới chân
         const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
         setLookTarget(moveYaw, 0);
-        bot.setControlState('sneak', distXZ < 0.7);
+        bot.setControlState('sneak', distXZ < 0.32);
         bot.setControlState('sprint', false);
         bot.setControlState('forward', true);
         return 'steering';
