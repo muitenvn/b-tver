@@ -281,29 +281,177 @@ function isSolidBlock(block) {
   return block.boundingBox === 'block' || isPartialHeightSolid(block);
 }
 
+// Bộ đệm cột trời/trần cố định (tối đa 192 cột mỗi bot, TTL 1.2s) giúp quét tới 48 tầng
+// mà gần như không tốn thêm RAM/CPU trên Render Free (0.1 vCPU / 512MB) hoặc Raspberry Pi.
+const MAX_SKY_COL_CACHE = 192;
+const SKY_COL_CACHE_TTL_MS = 1200;
+const DEFAULT_SKY_MAX_CHECK = 48;
+const _botSkyColCaches = new WeakMap();
+const _skyCacheStats = { hits: 0, misses: 0, blockReads: 0 };
+
+function getBotSkyCache(bot) {
+  if (!bot || (typeof bot !== 'object' && typeof bot !== 'function')) return null;
+  let cache = _botSkyColCaches.get(bot);
+  if (!cache) {
+    cache = new Map();
+    _botSkyColCaches.set(bot, cache);
+  }
+  return cache;
+}
+
+function clearVerticalScanCache(bot) {
+  if (bot) {
+    const cache = _botSkyColCaches.get(bot);
+    if (cache) cache.clear();
+  }
+  _skyCacheStats.hits = 0;
+  _skyCacheStats.misses = 0;
+  _skyCacheStats.blockReads = 0;
+}
+
+function getVerticalScanStats(bot) {
+  const cache = bot ? _botSkyColCaches.get(bot) : null;
+  return {
+    hits: _skyCacheStats.hits,
+    misses: _skyCacheStats.misses,
+    blockReads: _skyCacheStats.blockReads,
+    entries: cache ? cache.size : 0,
+    maxEntries: MAX_SKY_COL_CACHE,
+  };
+}
+
+function pruneAndSetSkyCol(cache, key, entry) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_SKY_COL_CACHE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, entry);
+}
+
 /**
- * Quét tia dọc lên trời (mặc định 22 block, bỏ qua lá cây/tuyết mỏng)
- * để phân biệt chính xác mặt đất thoáng trời và hang động/mái đá che kín.
+ * Quét tia dọc lên trời (mở rộng mặc định 48 block, bỏ qua lá cây/tuyết mỏng)
+ * kết hợp bộ nhớ cột (ceilingY / openUpToY) để phân biệt mặt đất thoáng trời và mái đá/hang
+ * với chi phí CPU & RAM tối thiểu.
  */
-function isOpenToSky(bot, x, baseY, z, maxCheck = 22, blockFn = null) {
+function isOpenToSky(bot, x, baseY, z, maxCheck = DEFAULT_SKY_MAX_CHECK, blockFn = null) {
   const bx = Math.floor(x);
   const by = Math.floor(baseY);
   const bz = Math.floor(z);
-  for (let dy = 2; dy <= maxCheck; dy++) {
-    const b = blockFn ? blockFn(bx, by + dy, bz) : getBlockSafe(bot, bx, by + dy, bz);
+  const startY = by + 2;
+  const topY = by + maxCheck;
+
+  const useGlobalCache = !blockFn;
+  const cache = useGlobalCache ? getBotSkyCache(bot) : null;
+  const colKey = useGlobalCache ? `${bx},${bz}` : null;
+  const now = useGlobalCache ? Date.now() : 0;
+  let cached = null;
+
+  if (cache) {
+    const raw = cache.get(colKey);
+    if (raw && now - raw.at <= SKY_COL_CACHE_TTL_MS) {
+      cached = raw;
+      // Đã biết chắc có trần đặc nằm trong khoảng [startY, topY] -> trả false ngay O(1)
+      if (raw.ceilingY !== null && raw.ceilingY >= startY && raw.ceilingY <= topY) {
+        _skyCacheStats.hits++;
+        return false;
+      }
+      // Đã biết chắc thông thoáng vượt qua topY (và bắt đầu <= startY) -> trả true ngay O(1)
+      if (raw.minCheckedY <= startY && raw.openUpToY >= topY) {
+        _skyCacheStats.hits++;
+        return true;
+      }
+    } else if (raw) {
+      cache.delete(colKey);
+    }
+    _skyCacheStats.misses++;
+  }
+
+  let scanFromY = startY;
+  // Nếu đoạn [startY .. cached.openUpToY] đã quét trống, nhảy thẳng lên trên để không quét lặp
+  if (cached && cached.minCheckedY <= startY && cached.openUpToY >= startY) {
+    scanFromY = cached.openUpToY + 1;
+  }
+
+  let foundCeilingY = null;
+  for (let y = scanFromY; y <= topY; y++) {
+    const b = blockFn ? blockFn(bx, y, bz) : getBlockSafe(bot, bx, y, bz);
+    if (useGlobalCache) _skyCacheStats.blockReads++;
     if (!b) continue;
     if (isPassableBlock(b) || isFoliageBlock(b) || isWaterBlock(b)) continue;
     if (isSolidBlock(b)) {
-      return false;
+      foundCeilingY = y;
+      break;
     }
   }
-  return true;
+
+  if (cache) {
+    if (foundCeilingY !== null) {
+      // Giữ lại ceilingY thấp hơn (gần chân hơn) nếu đang nằm trên vùng đã biết
+      const nextCeilingY =
+        cached && cached.ceilingY !== null && cached.ceilingY < foundCeilingY && cached.ceilingY >= startY
+          ? cached.ceilingY
+          : foundCeilingY;
+      const nextMinY = cached ? Math.min(cached.minCheckedY, startY) : startY;
+      const nextOpenUpToY = Math.max(
+        cached ? cached.openUpToY : startY - 1,
+        foundCeilingY - 1
+      );
+      pruneAndSetSkyCol(cache, colKey, {
+        ceilingY: nextCeilingY,
+        minCheckedY: nextMinY,
+        openUpToY: nextOpenUpToY,
+        at: now,
+      });
+    } else {
+      const mergedMinY = cached ? Math.min(cached.minCheckedY, startY) : startY;
+      const mergedOpenUpToY = cached ? Math.max(cached.openUpToY, topY) : topY;
+      const mergedCeilingY =
+        cached && cached.ceilingY !== null && cached.ceilingY > mergedOpenUpToY
+          ? cached.ceilingY
+          : null;
+      pruneAndSetSkyCol(cache, colKey, {
+        ceilingY: mergedCeilingY,
+        minCheckedY: mergedMinY,
+        openUpToY: mergedOpenUpToY,
+        at: now,
+      });
+    }
+  }
+
+  return foundCeilingY === null;
+}
+
+/**
+ * Quét sâu có chủ đích theo yêu cầu (mặc định 24 block, dừng sớm ngay khi chạm nền/nước/nguy hiểm).
+ * Chỉ gọi khi gặp mép vực sâu hoặc tìm đường MLG, không chạy trong vòng lặp đi phẳng.
+ */
+function probeDropDepth(bot, x, startY, z, maxDrop = 24, blockFn = null) {
+  const bx = Math.floor(x);
+  const by = Math.floor(startY);
+  const bz = Math.floor(z);
+  for (let d = 1; d <= maxDrop; d++) {
+    const y = by - d;
+    const b = blockFn ? blockFn(bx, y, bz) : getBlockSafe(bot, bx, y, bz);
+    if (!b || isPassableBlock(b)) continue;
+    if (isHazardBlock(b)) {
+      return { depth: d, kind: 'hazard', landY: y + 1 };
+    }
+    if (isWaterBlock(b)) {
+      return { depth: d, kind: 'water', landY: y + 1 };
+    }
+    if (isSolidBlock(b)) {
+      return { depth: d, kind: 'solid', landY: y + 1 };
+    }
+  }
+  return { depth: maxDrop, kind: 'open', landY: by - maxDrop };
 }
 
 /**
  * Đếm độ dày lớp mái che phía trên (dùng để chọn hướng đào thoát hang mỏng nhất).
  */
-function estimateRoofThickness(bot, x, baseY, z, maxCheck = 18) {
+function estimateRoofThickness(bot, x, baseY, z, maxCheck = 24) {
   const bx = Math.floor(x);
   const by = Math.floor(baseY);
   const bz = Math.floor(z);
@@ -322,8 +470,8 @@ function estimateRoofThickness(bot, x, baseY, z, maxCheck = 18) {
  * Phát hiện miệng hang dốc xuống: nếu cột đất thấp hơn nhưng ngay sát nó có mái đá che.
  */
 function isCaveMouthTrap(bot, bx, by, bz) {
-  if (!isOpenToSky(bot, bx, by, bz, 18)) return true;
-  // Kiểm tra 4 ô kề ở tầng đầu/trên: nếu 2+ phía bị mái đá che kín thì rất dễ là cửa hang
+  if (!isOpenToSky(bot, bx, by, bz, 32)) return true;
+  // Kiểm tra 4 ô kề ở tầng đầu/trên: nếu 3+ phía bị mái đá che kín thì rất dễ là cửa hang
   const dirs = [
     [1, 0],
     [-1, 0],
@@ -332,7 +480,7 @@ function isCaveMouthTrap(bot, bx, by, bz) {
   ];
   let coveredNeighbors = 0;
   for (let i = 0; i < dirs.length; i++) {
-    if (!isOpenToSky(bot, bx + dirs[i][0], by, bz + dirs[i][1], 14)) {
+    if (!isOpenToSky(bot, bx + dirs[i][0], by, bz + dirs[i][1], 28)) {
       coveredNeighbors++;
     }
   }
@@ -614,7 +762,8 @@ function isDirectionSafeStep(bot, pos, yaw, dist = 0.95, requireOpenSky = true) 
     }
   }
 
-  const openSky = isOpenToSky(bot, tx, col.nextY, tz, 18);
+  // Chỉ quét tia trời khi requireOpenSky=true (tránh quét thừa hàng chục blockAt mỗi nhịp PvP/lệnh!)
+  const openSky = requireOpenSky ? isOpenToSky(bot, tx, col.nextY, tz, DEFAULT_SKY_MAX_CHECK) : true;
   if (requireOpenSky && !openSky) {
     return { safe: false, kind: 'cave', nextY: col.nextY, openSky: false };
   }
@@ -821,17 +970,104 @@ function isPlainWalkWaypoint(wp) {
 }
 
 /**
- * Kiểm tra đường thẳng nối giữa 2 điểm trên mặt phẳng có an toàn để cắt góc (String Pulling) không.
+ * Chuẩn hóa kiểm tra "đã chạm tới đốt đường" dùng chung cho đi dạo, lệnh và PvP:
+ * - step_up BẮT BUỘC chân đã đặt vững lên mặt bậc trên (onGround && pos.y >= wp.y - 0.12),
+ *   KHÔNG cho phép lướt qua khi đang bay giữa không trung gây hụt/nhảy vọt qua bậc!
+ * - walk sát cạnh chỗ đổi cao độ siết chặt dung sai đứng để tránh bỏ qua đốt tiếp cận bậc.
  */
-function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky) {
+function isWaypointReached(wp, pos, options = {}) {
+  if (!wp || !pos) return true;
+  const act = wp.action || 'walk';
+  const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+  const dy = Math.abs(wp.y - pos.y);
+  const onGround = Boolean(options.onGround);
+  const isLast = Boolean(options.isLast);
+  const sharpTurnAhead = Boolean(options.sharpTurnAhead);
+  const elevChangeAdjacent = Boolean(options.elevChangeAdjacent);
+
+  if (act === 'pillar_up') {
+    return distXZ <= 0.95 && pos.y >= wp.y - 0.35;
+  }
+  if (act === 'climb_up') {
+    return distXZ <= 0.95 && pos.y >= wp.y - 0.2;
+  }
+  if (act === 'climb_down') {
+    return distXZ <= 0.95 && pos.y <= wp.y + 0.35;
+  }
+  if (act === 'step_up') {
+    // Tuyệt đối không chốt đốt step_up khi còn lơ lửng dưới mép bậc!
+    if (onGround && pos.y >= wp.y - 0.12 && distXZ <= 0.62) return true;
+    // Trường hợp biên: chân đã vượt hẳn lên mặt bậc trên (slab/jitter nhẹ) và ở sát tâm ô
+    return pos.y >= wp.y + 0.05 && distXZ <= 0.42;
+  }
+  if (act === 'walk') {
+    if (elevChangeAdjacent) {
+      return distXZ <= (isLast ? 0.66 : 0.6) && dy <= 0.58 && (onGround || dy <= 0.32);
+    }
+    const maxFlat = sharpTurnAhead ? 0.56 : isLast ? 0.86 : 0.86;
+    const maxDy = sharpTurnAhead ? 0.78 : 0.85;
+    return distXZ <= maxFlat && dy <= maxDy;
+  }
+  return distXZ <= 0.85 && dy <= 0.92;
+}
+
+/**
+ * Tính toán điều khiển bám tâm bậc +1 block dùng chung cho đi dạo, lệnh và PvP:
+ * - Tắt pha trộn look-ahead & tắt sprint khi tiếp cận hoặc đang leo bậc +1 để tránh bay lố mép.
+ * - Chỉ nhảy đúng cửa sổ cự ly tối ưu (0.22..1.12 block) và khi đã xoay mặt tương đối thẳng vào tâm bậc.
+ * - Giữ thời lượng nhấn nhảy 320ms để ổn định qua dao động ping/TPS trên host yếu (Render/RPi).
+ */
+function evaluateStepUpSteering(pos, wp, nextWp, onGround, currentYaw) {
+  const act = (wp && wp.action) || 'walk';
+  const distXZ = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+  const moveYaw = Math.atan2(-(wp.x - pos.x), -(wp.z - pos.z));
+  const yawErr = Math.abs(normalizeAngle(moveYaw - (currentYaw || 0)));
+
+  const climbingThisWp = act === 'step_up' || wp.y > pos.y + 0.42;
+  const approachingElevation = Boolean(
+    nextWp &&
+      ((nextWp.action && nextWp.action === 'step_up') ||
+        Math.abs(nextWp.y - wp.y) >= 0.55)
+  );
+  const isStepUpContext = climbingThisWp || approachingElevation;
+  const nearApproach = approachingElevation && distXZ <= 1.75;
+
+  const shouldJump = Boolean(
+    climbingThisWp &&
+      onGround &&
+      distXZ >= 0.22 &&
+      distXZ <= 1.12 &&
+      yawErr <= 0.78
+  );
+
+  return {
+    climbingThisWp,
+    approachingElevation,
+    isStepUpContext,
+    disableLookAhead: climbingThisWp || approachingElevation,
+    disableSprint: climbingThisWp || nearApproach,
+    distXZ,
+    moveYaw,
+    yawErr,
+    shouldJump,
+    jumpHoldMs: 320,
+    allowAirborneCarry: climbingThisWp && !onGround && distXZ <= 1.35,
+  };
+}
+
+/**
+ * Kiểm tra đường thẳng nối giữa 2 điểm trên mặt phẳng có an toàn để cắt góc (String Pulling) không.
+ * TUYỆT ĐỐI không gộp ngang qua điểm đổi cao độ (step_up / step_down) để giữ nguyên tâm bậc +1!
+ */
+function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky, blockFn = null) {
   const dx = p2.x - p1.x;
   const dz = p2.z - p1.z;
   const dist = Math.hypot(dx, dz);
   if (dist < 0.8 || dist > 8.2) return false;
-  if (Math.abs(p2.y - p1.y) > 1) return false;
+  if (Math.abs(p2.y - p1.y) > 0) return false;
 
   const steps = Math.ceil(dist / 0.5);
-  let simY = Math.floor(p1.y);
+  const baseY = Math.floor(p1.y);
   let prevBx = Math.floor(p1.x);
   let prevBz = Math.floor(p1.z);
 
@@ -844,10 +1080,10 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
 
     // Chặn cắt chéo qua góc tường (corner-clip) khi cả X và Z cùng đổi ô trong 1 bước
     if (curBx !== prevBx && curBz !== prevBz) {
-      const side1Feet = getBlockSafe(bot, curBx, simY, prevBz);
-      const side1Head = getBlockSafe(bot, curBx, simY + 1, prevBz);
-      const side2Feet = getBlockSafe(bot, prevBx, simY, curBz);
-      const side2Head = getBlockSafe(bot, prevBx, simY + 1, curBz);
+      const side1Feet = blockFn ? blockFn(curBx, baseY, prevBz) : getBlockSafe(bot, curBx, baseY, prevBz);
+      const side1Head = blockFn ? blockFn(curBx, baseY + 1, prevBz) : getBlockSafe(bot, curBx, baseY + 1, prevBz);
+      const side2Feet = blockFn ? blockFn(prevBx, baseY, curBz) : getBlockSafe(bot, prevBx, baseY, curBz);
+      const side2Head = blockFn ? blockFn(prevBx, baseY + 1, curBz) : getBlockSafe(bot, prevBx, baseY + 1, curBz);
       if (
         !isPassableBlock(side1Feet) ||
         !isPassableBlock(side1Head) ||
@@ -858,38 +1094,25 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
       }
     }
 
-    const col = probeFn(bot, curBx, simY, curBz);
-    if (
-      col.kind === 'hazard' ||
-      col.kind === 'blocked' ||
-      col.kind === 'deep_drop' ||
-      col.kind === 'water'
-    ) {
+    const col = probeFn(bot, curBx, baseY, curBz);
+    if (col.kind !== 'flat') {
       return false;
     }
-    if (col.kind === 'step_up') {
-      const prevX = p1.x + dx * ((i - 1) / steps);
-      const prevZ = p1.z + dz * ((i - 1) / steps);
-      if (!isPassableBlock(getBlockSafe(bot, prevX, simY + 2, prevZ))) {
-        return false;
-      }
-    }
-    if (requireOpenSky && !skyFn(bot, curBx, col.nextY, curBz, 18)) {
+    if (requireOpenSky && !skyFn(bot, curBx, col.nextY, curBz, DEFAULT_SKY_MAX_CHECK)) {
       return false;
     }
-    simY = col.nextY;
     prevBx = curBx;
     prevBz = curBz;
   }
 
-  return Math.abs(simY - Math.floor(p2.y)) <= 1;
+  return baseY === Math.floor(p2.y);
 }
 
 /**
  * Làm mượt quỹ đạo dạng lưới thành đường thẳng/chéo tối ưu (String Pulling mở rộng tới 6 đốt).
- * TUYỆT ĐỐI KHÔNG cắt bỏ các đốt hành động đặc biệt (pillar_up, bridge, dig_move, dig_step_up, parkour, mlg_drop)!
+ * TUYỆT ĐỐI KHÔNG cắt bỏ các đốt hành động đặc biệt (step_up, pillar_up, bridge, dig_move, dig_step_up, parkour, mlg_drop)!
  */
-function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky) {
+function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky, blockFn = null) {
   if (!rawWaypoints || rawWaypoints.length <= 2) return rawWaypoints || [];
   const smoothed = [rawWaypoints[0]];
   let anchor = 0;
@@ -898,14 +1121,15 @@ function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D
     let furthest = anchor + 1;
     if (isPlainWalkWaypoint(rawWaypoints[anchor])) {
       const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 6);
-      // Không được nhảy qua bất kỳ đốt hành động đặc biệt nào nằm giữa anchor và test
+      // Không được nhảy qua bất kỳ đốt hành động đặc biệt nào (kể cả step_up) nằm giữa anchor và test
       let safeUpper = anchor + 1;
       for (let k = anchor + 1; k <= maxLookAhead; k++) {
         if (!isPlainWalkWaypoint(rawWaypoints[k])) break;
+        if (Math.abs(rawWaypoints[k].y - rawWaypoints[anchor].y) > 0) break;
         safeUpper = k;
       }
       for (let test = safeUpper; test > anchor + 1; test--) {
-        if (hasSafeStraightWalk(bot, rawWaypoints[anchor], rawWaypoints[test], requireOpenSky, probeFn, skyFn)) {
+        if (hasSafeStraightWalk(bot, rawWaypoints[anchor], rawWaypoints[test], requireOpenSky, probeFn, skyFn, blockFn)) {
           furthest = test;
           break;
         }
@@ -977,6 +1201,13 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   }
 
   function blockCached(x, y, z) {
+    if (
+      Math.abs(x - sx) >= KEY_OFFSET ||
+      Math.abs(y - sy) >= KEY_OFFSET ||
+      Math.abs(z - sz) >= KEY_OFFSET
+    ) {
+      return getBlockSafe(bot, x, y, z);
+    }
     const k = packRelKey(x, y, z);
     let b = blockCache.get(k);
     if (b === undefined) {
@@ -996,17 +1227,59 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     return res;
   }
 
-  function skyCached(b, x, y, z, maxCheck = 20) {
-    const k = packRelKey(x, y, z);
-    let res = skyCache.get(k);
-    if (res === undefined) {
-      res = isOpenToSky(b, x, y, z, maxCheck, blockCached);
-      skyCache.set(k, res);
+  function skyCached(b, x, y, z, maxCheck = DEFAULT_SKY_MAX_CHECK) {
+    // Lưu theo cột 2D (rx, rz) thay vì (x, y, z) để mọi độ cao trên cùng 1 cột tái dùng chung kết quả quét trần!
+    const bx = Math.floor(x);
+    const by = Math.floor(y);
+    const bz = Math.floor(z);
+    const colKey = (bx - sx + KEY_OFFSET) * STRIDE_Z + (bz - sz + KEY_OFFSET);
+    const startY = by + 2;
+    const topY = by + maxCheck;
+    const entry = skyCache.get(colKey);
+    if (entry) {
+      if (entry.ceilingY !== null && entry.ceilingY >= startY && entry.ceilingY <= topY) {
+        return false;
+      }
+      if (entry.minCheckedY <= startY && entry.openUpToY >= topY) {
+        return true;
+      }
     }
-    return res;
+    const scanFromY =
+      entry && entry.minCheckedY <= startY && entry.openUpToY >= startY
+        ? entry.openUpToY + 1
+        : startY;
+    let foundCeilingY = null;
+    for (let cy = scanFromY; cy <= topY; cy++) {
+      const blk = blockCached(bx, cy, bz);
+      if (!blk) continue;
+      if (isPassableBlock(blk) || isFoliageBlock(blk) || isWaterBlock(blk)) continue;
+      if (isSolidBlock(blk)) {
+        foundCeilingY = cy;
+        break;
+      }
+    }
+    if (foundCeilingY !== null) {
+      const nextCeilingY =
+        entry && entry.ceilingY !== null && entry.ceilingY < foundCeilingY && entry.ceilingY >= startY
+          ? entry.ceilingY
+          : foundCeilingY;
+      skyCache.set(colKey, {
+        ceilingY: nextCeilingY,
+        minCheckedY: entry ? Math.min(entry.minCheckedY, startY) : startY,
+        openUpToY: Math.max(entry ? entry.openUpToY : startY - 1, foundCeilingY - 1),
+      });
+      return false;
+    }
+    const mergedOpen = entry ? Math.max(entry.openUpToY, topY) : topY;
+    skyCache.set(colKey, {
+      ceilingY: entry && entry.ceilingY !== null && entry.ceilingY > mergedOpen ? entry.ceilingY : null,
+      minCheckedY: entry ? Math.min(entry.minCheckedY, startY) : startY,
+      openUpToY: mergedOpen,
+    });
+    return true;
   }
 
-  const startUnderSky = !escapeMode && skyCached(bot, sx, sy, sz, 20);
+  const startUnderSky = !escapeMode && skyCached(bot, sx, sy, sz, DEFAULT_SKY_MAX_CHECK);
 
   const open = new MinHeap();
   const gScore = new Map();
@@ -1062,7 +1335,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   };
 
   function tryPushCandidate(cur, nx, ny, nz, stepCost, openSky, action, extra = null) {
-    if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange || Math.abs(ny - sy) > 40) {
+    if (Math.abs(nx - sx) > maxRange || Math.abs(nz - sz) > maxRange || Math.abs(ny - sy) > 44) {
       return;
     }
     const nKey = packRelKey(nx, ny, nz);
@@ -1524,7 +1797,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   }
   raw.reverse();
 
-  const smoothed = smoothPath3D(bot, raw, startUnderSky && avoidCaves, probeCached, skyCached);
+  const smoothed = smoothPath3D(bot, raw, startUnderSky && avoidCaves, probeCached, skyCached, blockCached);
 
   // Chỉ thêm độ lệch nhỏ cho đốt đi bộ thường ở chế độ đi dạo tự nhiên
   const waypoints = humanJitter
@@ -2000,6 +2273,9 @@ module.exports = {
   isPassableBlock,
   isSolidBlock,
   isOpenToSky,
+  probeDropDepth,
+  clearVerticalScanCache,
+  getVerticalScanStats,
   isCaveMouthTrap,
   isSafeToDigTerrain,
   isSafeNaturalDigBlock,
@@ -2008,6 +2284,8 @@ module.exports = {
   probeColumn3D,
   canStepBetween,
   isDirectionSafeStep,
+  isWaypointReached,
+  evaluateStepUpSteering,
   findPath3D,
   smoothPath3D,
   pickSmartSurfaceWaypoint,

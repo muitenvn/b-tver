@@ -32,6 +32,8 @@ const {
   hasFluidOrHazardAdjacent,
   findPath3D,
   isDirectionSafeStep,
+  isWaypointReached,
+  evaluateStepUpSteering,
 } = require('./navigation3d');
 
 const { isPlayerCreativeOrSpectator } = require('./pvpSkills');
@@ -3017,21 +3019,17 @@ function createCommandEngine(bot, deps) {
     if (activePath.length > 0 && pathIndex < activePath.length) {
       while (pathIndex < activePath.length) {
         const wp = activePath[pathIndex];
-        const d = Math.hypot(wp.x - pos.x, wp.z - pos.z);
-        const dy = Math.abs(wp.y - pos.y);
         const act = wp.action || 'walk';
-        const reached =
-          act === 'pillar_up'
-            ? d <= 0.95 && pos.y >= wp.y - 0.35
-            : act === 'climb_up'
-              ? d <= 0.95 && pos.y >= wp.y - 0.2
-              : act === 'climb_down'
-                ? d <= 0.95 && pos.y <= wp.y + 0.35
-                : act === 'step_up'
-                  ? d <= 0.48 && pos.y >= wp.y - 0.15 && (bot.entity.onGround || d <= 0.34)
-                  : act === 'walk'
-                    ? d <= 0.85 && dy <= 1.15
-                    : d <= 0.88 && dy <= 0.95;
+        const nextForReach = activePath[pathIndex + 1] || null;
+        const elevChangeAdjacent = Boolean(
+          nextForReach &&
+            (nextForReach.action === 'step_up' || Math.abs(nextForReach.y - wp.y) >= 0.55)
+        );
+        const reached = isWaypointReached(wp, pos, {
+          onGround: Boolean(bot.entity.onGround),
+          isLast: pathIndex === activePath.length - 1,
+          elevChangeAdjacent,
+        });
         if (reached) {
           if (act === 'climb_up') {
             try { bot.setControlState('jump', false); } catch { /* ignore */ }
@@ -3070,17 +3068,23 @@ function createCommandEngine(bot, deps) {
             }
           }
 
-          // 2. Đốt đi bộ / bước bậc 1 block thường
-          const wdx = wp.x - pos.x;
-          const wdz = wp.z - pos.z;
-          const moveYaw = Math.atan2(-wdx, -wdz);
+          // 2. Đốt đi bộ / bước bậc 1 block thường (tắt sprint, bám tâm bậc và giữ nhịp nhảy chuẩn)
+          const nextWp = activePath[pathIndex + 1] || null;
+          const stepCtrl = evaluateStepUpSteering(
+            pos,
+            wp,
+            nextWp,
+            Boolean(bot.entity.onGround),
+            bot.entity.yaw
+          );
+          const moveYaw = stepCtrl.moveYaw;
           const nearCheck = isDirectionSafeStep(bot, pos, moveYaw, 0.72, false);
 
-          if (!nearCheck.safe) {
+          if (!nearCheck.safe && !stepCtrl.allowAirborneCarry) {
             clearCmdPath(false);
           } else {
             setLookTarget(moveYaw, Math.max(-0.4, Math.min(0.4, (wp.y - pos.y) * 0.28)));
-            const yawErr = Math.abs(normalizeAngle(moveYaw - bot.entity.yaw));
+            const yawErr = stepCtrl.yawErr;
             if (yawErr > 1.15) {
               bot.setControlState('forward', false);
               bot.setControlState('sprint', false);
@@ -3089,13 +3093,23 @@ function createCommandEngine(bot, deps) {
             bot.setControlState('sneak', false);
             bot.setControlState('back', false);
             bot.setControlState('forward', true);
-            bot.setControlState('sprint', distXZ > 5.5 && nearCheck.kind === 'flat' && yawErr < 0.35);
+            const canSprintCmd =
+              !stepCtrl.disableSprint &&
+              distXZ > 5.5 &&
+              nearCheck.safe &&
+              nearCheck.kind === 'flat' &&
+              yawErr < 0.35;
+            bot.setControlState('sprint', canSprintCmd);
 
-            if (
-              (nearCheck.kind === 'step_up' || act === 'step_up' || wp.y > pos.y + 0.45) &&
-              bot.entity.onGround
-            ) {
-              triggerShortJump(240);
+            const dynamicNearStep =
+              nearCheck.safe &&
+              nearCheck.kind === 'step_up' &&
+              stepCtrl.distXZ <= 1.12 &&
+              yawErr <= 0.78 &&
+              !stepCtrl.approachingElevation;
+            if ((stepCtrl.shouldJump || dynamicNearStep) && bot.entity.onGround) {
+              bot.setControlState('sprint', false);
+              triggerShortJump(stepCtrl.jumpHoldMs);
             }
             return 'moving';
           }

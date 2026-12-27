@@ -776,6 +776,8 @@ function createSurvivalController(bot, deps) {
     findUnderwaterAirEscape,
     findBestShoreDirection,
     isDirectionSafeStep,
+    isWaypointReached,
+    evaluateStepUpSteering,
     findPath3D,
     carveEscapeStep3D,
     equipBestToolForBlock,
@@ -1545,9 +1547,10 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // Chỉ nhảy khi thực sự cần leo bậc cao 1 khối (và KHÔNG nhảy nếu đang ăn mà gần quái để tránh mất đà ngang)
-    if (firstKind === 'step_up' && bot.entity.onGround && absErr < 1.1) {
-      triggerShortJump(230);
+    // Chỉ nhảy khi thực sự cần leo bậc cao 1 khối và đã xoay mặt đủ thẳng về tâm bậc
+    if (firstKind === 'step_up' && bot.entity.onGround && absErr < 0.78) {
+      bot.setControlState('sprint', false);
+      triggerShortJump(320);
     }
   }
 
@@ -2254,20 +2257,22 @@ function createSurvivalController(bot, deps) {
         }
       }
 
+      const nextForReach = chasePath[chasePathIdx + 1] || null;
+      const elevChangeAdjacent = Boolean(
+        nextForReach &&
+          (nextForReach.action === 'step_up' || Math.abs(nextForReach.y - wp.y) >= 0.55)
+      );
       const reached =
-        act === 'pillar_up'
-          ? distWp <= 0.95 && pos.y >= wp.y - 0.35
-          : act === 'climb_up'
-            ? distWp <= 0.95 && pos.y >= wp.y - 0.2
-            : act === 'climb_down'
-              ? distWp <= 0.95 && pos.y <= wp.y + 0.35
-              : act === 'step_up'
-                ? distWp <= 0.46 && pos.y >= wp.y - 0.15 && (bot.entity.onGround || distWp <= 0.32)
-                : act === 'walk'
-                  ? sharpTurnAhead
-                    ? distWp <= 0.56 && dyWp <= 0.85
-                    : distWp <= 0.88 && dyWp <= 1.25
-                  : distWp <= 0.85 && dyWp <= 0.95;
+        typeof isWaypointReached === 'function'
+          ? isWaypointReached(wp, pos, {
+              onGround: Boolean(bot.entity.onGround),
+              isLast: chasePathIdx === chasePath.length - 1,
+              sharpTurnAhead,
+              elevChangeAdjacent,
+            })
+          : act === 'step_up'
+            ? distWp <= 0.62 && pos.y >= wp.y - 0.12 && Boolean(bot.entity.onGround)
+            : distWp <= 0.85 && dyWp <= 0.85;
       if (reached) {
         if (act === 'climb_up') {
           try { bot.setControlState('jump', false); } catch { /* ignore */ }
@@ -2304,11 +2309,23 @@ function createSurvivalController(bot, deps) {
 
       const nextWp = chasePath[chasePathIdx + 1] || null;
       const distWp = Math.hypot(wp.x - pos.x, wp.z - pos.z);
+      const stepCtrl =
+        typeof evaluateStepUpSteering === 'function'
+          ? evaluateStepUpSteering(pos, wp, nextWp, Boolean(bot.entity.onGround), bot.entity.yaw)
+          : {
+              climbingThisWp: act === 'step_up' || wp.y > pos.y + 0.42,
+              approachingElevation: Boolean(nextWp && (nextWp.action === 'step_up' || Math.abs(nextWp.y - wp.y) >= 0.55)),
+              disableLookAhead: act === 'step_up' || Boolean(nextWp && nextWp.action === 'step_up'),
+              disableSprint: act === 'step_up',
+              shouldJump: act === 'step_up' && Boolean(bot.entity.onGround) && distWp <= 1.12,
+              allowAirborneCarry: act === 'step_up' && !bot.entity.onGround && distWp <= 1.35,
+            };
 
-      // Pha trộn mềm (look-ahead) CHỈ khi cùng cao độ, góc cua nhẹ (< 37°) VÀ hướng pha trộn thực sự an toàn (không cắt xuyên tường cua chữ U!)
+      // Pha trộn mềm (look-ahead) CHỈ khi cùng cao độ, KHÔNG gần bậc +1, góc cua nhẹ (< 37°) VÀ hướng pha trộn an toàn
       let steerX = wp.x;
       let steerZ = wp.z;
       if (
+        !stepCtrl.disableLookAhead &&
         nextWp &&
         act === 'walk' &&
         (!nextWp.action || nextWp.action === 'walk') &&
@@ -2349,25 +2366,28 @@ function createSurvivalController(bot, deps) {
         }
       }
 
-      if (nearSafe.safe || tightSafe.safe || wpColumnValid) {
+      if (nearSafe.safe || tightSafe.safe || wpColumnValid || stepCtrl.allowAirborneCarry) {
         const activeKind = nearSafe.safe ? nearSafe.kind : tightSafe.safe ? tightSafe.kind : wpColKind;
-        const isStepUp = activeKind === 'step_up' || act === 'step_up' || wp.y > pos.y + 0.45;
+        const isStepUp = stepCtrl.climbingThisWp || (activeKind === 'step_up' && distWp <= 1.12);
         if (!keepAimAtTarget) {
           setLookTarget(moveYaw, isStepUp ? 0.18 : 0.0);
         } else if (Math.abs(normalizeAngle(moveYaw - bot.entity.yaw)) > 0.85) {
           setLookTarget(moveYaw, isStepUp ? 0.16 : 0);
         }
 
+        // Chỉ phát lệnh step_up vào applyNonStopMovement khi đã vào cửa sổ nhảy hợp lý (tránh nhảy non từ xa!)
         const firstKind =
-          isStepUp || (midSafe.safe && midSafe.kind === 'step_up')
+          stepCtrl.shouldJump || (activeKind === 'step_up' && distWp <= 1.12 && !stepCtrl.approachingElevation)
             ? 'step_up'
-            : activeKind;
+            : activeKind === 'step_up'
+              ? 'flat'
+              : activeKind;
 
         applyNonStopMovement(
           pos,
           moveYaw,
           firstKind,
-          allowSprint && midSafe.safe && midSafe.kind === 'flat' && !isStepUp,
+          allowSprint && !stepCtrl.disableSprint && midSafe.safe && midSafe.kind === 'flat' && !isStepUp,
           false
         );
         return true;

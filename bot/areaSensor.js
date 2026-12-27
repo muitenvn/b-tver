@@ -97,7 +97,7 @@ function scanOverhead3x3(bot, bx, by, bz) {
   for (let dx = -1; dx <= 1; dx++) {
     for (let dz = -1; dz <= 1; dz++) {
       let blocked = false;
-      for (let dy = 2; dy <= 16; dy++) {
+      for (let dy = 2; dy <= 32; dy++) {
         const blk = getBlockSafe(bot, bx + dx, by + dy, bz + dz);
         if (!blk || isPassableBlock(blk)) continue;
         if (isFoliageBlock(blk)) {
