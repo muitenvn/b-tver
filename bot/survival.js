@@ -798,9 +798,13 @@ function createSurvivalController(bot, deps) {
     onPvpHuntEnded,
   } = deps;
 
+  function normalizeOwnerKey(name) {
+    return String(name || '').trim().replace(/^\.+/, '').toLowerCase();
+  }
+
   const adminOwnerSet = new Set(
     (Array.isArray(allowedChatOwners) ? allowedChatOwners : [])
-      .map((s) => String(s || '').trim().toLowerCase())
+      .map((s) => normalizeOwnerKey(s))
       .filter(Boolean)
   );
   let bodyguardOwnerName = null;
@@ -872,25 +876,29 @@ function createSurvivalController(bot, deps) {
 
   function isAdminPlayer(name) {
     if (!name || adminOwnerSet.size === 0) return false;
-    return adminOwnerSet.has(String(name).toLowerCase());
+    return adminOwnerSet.has(normalizeOwnerKey(name));
   }
 
   function addAdminOwner(name) {
-    const clean = String(name || '').trim().toLowerCase();
+    const clean = normalizeOwnerKey(name);
     if (!clean) return false;
     adminOwnerSet.add(clean);
     return true;
   }
 
   function removeAdminOwner(name) {
-    const clean = String(name || '').trim().toLowerCase();
+    const clean = normalizeOwnerKey(name);
     if (!clean) return false;
     return adminOwnerSet.delete(clean);
   }
 
   function setBodyguardTarget(playerName) {
     bodyguardOwnerName = playerName ? String(playerName).trim() : null;
-    if (bodyguardOwnerName && pvpRetaliateTargetName && pvpRetaliateTargetName.toLowerCase() === bodyguardOwnerName.toLowerCase()) {
+    if (
+      bodyguardOwnerName &&
+      pvpRetaliateTargetName &&
+      normalizeOwnerKey(pvpRetaliateTargetName) === normalizeOwnerKey(bodyguardOwnerName)
+    ) {
       pvpRetaliateTargetName = null;
       pvpRetaliateUntil = 0;
     }

@@ -39,7 +39,18 @@ const {
 const { isPlayerCreativeOrSpectator } = require('./pvpSkills');
 
 const BLOCK_NAME_REGEX = /^[a-z0-9_]{1,48}$/;
-const PLAYER_NAME_REGEX = /^[A-Za-z0-9_]{3,16}$/;
+// Hỗ trợ cả tên Java và Bedrock/Geyser có dấu "." ở đầu (VD: Ngocmuiten hoặc .Ngocmuiten)
+const PLAYER_NAME_REGEX = /^\.?[A-Za-z0-9_]{3,16}$/;
+
+function normalizePlayerNameKey(name) {
+  return String(name || '').trim().replace(/^\.+/, '').toLowerCase();
+}
+
+function isSamePlayerName(a, b) {
+  const ka = normalizePlayerNameKey(a);
+  const kb = normalizePlayerNameKey(b);
+  return Boolean(ka && kb && ka === kb);
+}
 
 const KNOWN_COMMAND_VERBS = new Set([
   'dung',
@@ -77,9 +88,12 @@ const KNOWN_COMMAND_VERBS = new Set([
   'move',
   'dao',
   'mine',
-  'chat',
+  'chatgo',
   'lay',
   'farm',
+  'chat',
+  'noi',
+  'say',
   'tpa',
   'dichtuyen',
   'tpaccept',
@@ -107,6 +121,10 @@ const KNOWN_COMMAND_VERBS = new Set([
   'donrac',
   'trado',
   'xado',
+  'catdo',
+  'cattu',
+  'store',
+  'chest',
   'auth',
   'hove',
   'baove',
@@ -158,12 +176,12 @@ const COMMAND_HELP_CATALOG = [
   {
     key: 'items',
     adminOnly: false,
-    line: '[Lệnh 2/4] Túi & Đào: !tui (xem đồ) | !an (ăn táo/hồi máu) | !macdo (mặc giáp/vũ khí) | !dao <block> [số] | !ve | !vutdo',
+    line: '[Lệnh 2/4] Túi & Đào: !tui | !an | !macdo | !dao <block> [số] | !ve | !vutdo | !catdo',
   },
   {
     key: 'core',
     adminOnly: false,
-    line: '[Lệnh 3/4] Điều khiển: !stop | !tiep | !ping | !hud | !ngoi | !nhay | !trangthai | !help',
+    line: '[Lệnh 3/4] Điều khiển: !stop | !tiep | !chat <nội_dung> | !ping | !hud | !ngoi | !nhay | !trangthai | !help',
   },
   {
     key: 'pvp',
@@ -189,15 +207,15 @@ function parseIncomingWhisperLine(rawMessage, botUsername = '') {
   const optPrefix = '(?:[✉★•▪▸\\[\\(][^\\]!\\r\\n]{0,32}[\\]\\)]\\s*)*';
 
   const patterns = [
-    new RegExp(`^\\[[^\\]]*?\\b([A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:me|you|tôi|bạn)\\]\\s*(![^\\r\\n]+)$`, 'i'),
-    new RegExp(`^${optPrefix}([A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:me|you|tôi|bạn)\\s*[:\\]\\)]?\\s*(![^\\r\\n]+)$`, 'i'),
-    new RegExp(`^${optPrefix}([A-Za-z0-9_]{3,16})\\s+(?:whispers to you|whispers|nhắn cho bạn|nhắn riêng cho bạn|nhắn riêng|thì thầm với bạn)\\s*[:\\-]\\s*(![^\\r\\n]+)$`, 'i'),
-    new RegExp(`^[\\[\\(](?:Từ|From|PM|MSG)\\s+(?:\\[[^\\]]+\\]\\s*)?([A-Za-z0-9_]{3,16})[\\]\\)]\\s*:?\\s*(![^\\r\\n]+)$`, 'i'),
-    new RegExp(`^\\[(?:PM|MSG|Whisper|Riêng)\\]\\s*(?:\\[[^\\]]+\\]\\s*)?([A-Za-z0-9_]{3,16})\\s*:?\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^\\[[^\\]]*?\\b(\\.?[A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:me|you|tôi|bạn)\\]\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^${optPrefix}(\\.?[A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:me|you|tôi|bạn)\\s*[:\\]\\)]?\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^${optPrefix}(\\.?[A-Za-z0-9_]{3,16})\\s+(?:whispers to you|whispers|nhắn cho bạn|nhắn riêng cho bạn|nhắn riêng|thì thầm với bạn)\\s*[:\\-]\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^[\\[\\(](?:Từ|From|PM|MSG)\\s+(?:\\[[^\\]]+\\]\\s*)?(\\.?[A-Za-z0-9_]{3,16})[\\]\\)]\\s*:?\\s*(![^\\r\\n]+)$`, 'i'),
+    new RegExp(`^\\[(?:PM|MSG|Whisper|Riêng)\\]\\s*(?:\\[[^\\]]+\\]\\s*)?(\\.?[A-Za-z0-9_]{3,16})\\s*:?\\s*(![^\\r\\n]+)$`, 'i'),
   ];
   if (botNameEscaped) {
     patterns.push(
-      new RegExp(`^${optPrefix}([A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:\\[[^\\]]+\\]\\s*)?${botNameEscaped}\\s*[:\\]\\)]?\\s*(![^\\r\\n]+)$`, 'i')
+      new RegExp(`^${optPrefix}(\\.?[A-Za-z0-9_]{3,16})\\s*${arrow}\\s*(?:\\[[^\\]]+\\]\\s*)?${botNameEscaped}\\s*[:\\]\\)]?\\s*(![^\\r\\n]+)$`, 'i')
     );
   }
 
@@ -468,14 +486,24 @@ function parseIntStrict(token, min, max) {
  * Bộ phân tích cú pháp lệnh tường minh, dùng chung cho Web Console và Chat Minecraft.
  */
 function parseCommandText(rawInput, context = {}) {
-  const trimmed = String(rawInput || '').trim();
-  if (!trimmed || trimmed.length > 160) {
-    return { ok: false, error: 'Lệnh trống hoặc quá dài (tối đa 160 ký tự).' };
+  const trimmed = String(rawInput || '').replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
+  if (!trimmed || trimmed.length > 256) {
+    return { ok: false, error: 'Lệnh trống hoặc quá dài (tối đa 256 ký tự).' };
   }
 
   // Nếu từ chat Minecraft thì bắt buộc có dấu ! ở đầu để không bắt nhầm hội thoại bình thường
   if (context.fromChat && !trimmed.startsWith('!')) {
     return { ok: false, ignore: true };
+  }
+
+  // Cho phép gửi thẳng lệnh chat / slash command thông qua !chat <nội_dung> (giữ nguyên khoảng trắng & dấu "/" đầu)
+  const rawChatMatch = trimmed.match(/^[!/]?(?:chat|noi|say)(?:\s+([\s\S]*))?$/i);
+  if (rawChatMatch && /^!?(?:chat|noi|say)(?:\s|$)/i.test(trimmed)) {
+    const text = String(rawChatMatch[1] || '').trim();
+    if (!text) {
+      return { ok: false, error: 'Thiếu nội dung chat. Dùng: !chat <nội_dung> hoặc !chat /tpa <tên>' };
+    }
+    return { ok: true, action: 'raw_chat', text: text.slice(0, 256) };
   }
 
   const withoutPrefix = trimmed.replace(/^[!/]+/, '').trim();
@@ -686,6 +714,14 @@ function parseCommandText(rawInput, context = {}) {
     };
   }
 
+  // 2d. Cất đồ dư/không dùng vào rương gần nhất (!catdo, !cattu, !store, !chest)
+  if (verb === 'catdo' || verb === 'cattu' || verb === 'store' || verb === 'chest') {
+    return {
+      ok: true,
+      action: 'store_chest',
+    };
+  }
+
   // 3. Dừng đào & về giao đồ
   if (verb === 've' || verb === 'tra' || verb === 'giao' || verb === 'deliver' || verb === 'return') {
     const targetPlayer = tokens[1] ? String(tokens[1]).trim() : '';
@@ -871,8 +907,8 @@ function parseCommandText(rawInput, context = {}) {
     };
   }
 
-  // 7. Tìm & đào block theo đúng tên gạch dưới (!dao oak_log 32 | !dao oak_log | !mine stone 16)
-  if (verb === 'dao' || verb === 'mine' || verb === 'chat' || verb === 'lay' || verb === 'farm') {
+  // 7. Tìm & đào block theo đúng tên gạch dưới (!dao oak_log 32 | !dao oak_log | !mine stone 16 | !chatgo oak_log 16)
+  if (verb === 'dao' || verb === 'mine' || verb === 'chatgo' || verb === 'lay' || verb === 'farm') {
     if (tokens.length < 2) {
       return {
         ok: false,
@@ -944,15 +980,20 @@ function createCommandEngine(bot, deps) {
 
   const ownerSet = new Set(
     allowedChatOwners
-      .map((s) => String(s || '').trim().toLowerCase())
+      .map((s) => normalizePlayerNameKey(s))
       .filter(Boolean)
   );
   const ownerDisplayNames = new Map();
   for (const rawOwner of allowedChatOwners) {
     const clean = String(rawOwner || '').trim();
-    if (clean) ownerDisplayNames.set(clean.toLowerCase(), clean);
+    if (clean) ownerDisplayNames.set(normalizePlayerNameKey(clean), clean);
   }
   let primaryOwnerName = allowedChatOwners[0] || null;
+
+  function hasOwnerMatch(name) {
+    const key = normalizePlayerNameKey(name);
+    return Boolean(key && ownerSet.has(key));
+  }
 
   function syncOwnerChange() {
     const list = Array.from(ownerDisplayNames.values());
@@ -964,10 +1005,10 @@ function createCommandEngine(bot, deps) {
   function addOwnerRuntime(name) {
     const clean = String(name || '').trim();
     if (!clean || !PLAYER_NAME_REGEX.test(clean)) return false;
-    const lower = clean.toLowerCase();
-    const existed = ownerSet.has(lower);
-    ownerSet.add(lower);
-    ownerDisplayNames.set(lower, clean);
+    const key = normalizePlayerNameKey(clean);
+    const existed = ownerSet.has(key);
+    ownerSet.add(key);
+    ownerDisplayNames.set(key, clean);
     if (!primaryOwnerName) primaryOwnerName = clean;
     const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
     surv?.addAdminOwner?.(clean);
@@ -978,10 +1019,10 @@ function createCommandEngine(bot, deps) {
   function removeOwnerRuntime(name) {
     const clean = String(name || '').trim();
     if (!clean || !PLAYER_NAME_REGEX.test(clean)) return false;
-    const lower = clean.toLowerCase();
-    const removed = ownerSet.delete(lower);
-    ownerDisplayNames.delete(lower);
-    if (primaryOwnerName && primaryOwnerName.toLowerCase() === lower) {
+    const key = normalizePlayerNameKey(clean);
+    const removed = ownerSet.delete(key);
+    ownerDisplayNames.delete(key);
+    if (primaryOwnerName && isSamePlayerName(primaryOwnerName, clean)) {
       primaryOwnerName = ownerDisplayNames.values().next().value || null;
     }
     const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
@@ -1050,15 +1091,14 @@ function createCommandEngine(bot, deps) {
 
   function isTrustedForTpa(playerName) {
     if (!playerName || !PLAYER_NAME_REGEX.test(playerName)) return false;
-    const lower = playerName.toLowerCase();
-    // 1. Luôn tin cậy chủ bot được khai báo trong COMMAND_OWNERS
-    if (ownerSet.size > 0 && ownerSet.has(lower)) return true;
+    // 1. Luôn tin cậy chủ bot được khai báo trong COMMAND_OWNERS (khớp linh hoạt tên Bedrock có/không dấu .)
+    if (ownerSet.size > 0 && hasOwnerMatch(playerName)) return true;
     // 2. Tin cậy người đang có nhiệm vụ hoạt động với bot (VD: đang nhờ đào hoặc gọi đến)
-    if (activeTask?.requester && activeTask.requester.toLowerCase() === lower) return true;
+    if (activeTask?.requester && isSamePlayerName(activeTask.requester, playerName)) return true;
     // 3. Tin cậy người vừa gửi lệnh hợp lệ gần nhất trong vòng 10 phút (kể cả khi COMMAND_OWNERS để trống)
     if (
       lastTrustedRequester &&
-      lastTrustedRequester.lower === lower &&
+      isSamePlayerName(lastTrustedRequester.name, playerName) &&
       Date.now() - lastTrustedRequester.at <= 10 * 60 * 1000
     ) {
       return true;
@@ -1277,6 +1317,7 @@ function createCommandEngine(bot, deps) {
     const dimRaw = String(bot.game?.dimension || 'overworld').replace(/^minecraft:/, '');
     return {
       username: bot.username || '',
+      bot_username: bot.username || '',
       alive: Boolean(isAlive()),
       hp: hpVal,
       maxHp: 20,
@@ -1363,7 +1404,7 @@ function createCommandEngine(bot, deps) {
       if (!name || name === bot.username) continue;
       const p = bot.players[name];
       if (p && p.entity && p.entity.position) {
-        lastKnownPlayerPositions.set(name.toLowerCase(), {
+        lastKnownPlayerPositions.set(normalizePlayerNameKey(name), {
           name,
           x: p.entity.position.x,
           y: p.entity.position.y,
@@ -1388,6 +1429,23 @@ function createCommandEngine(bot, deps) {
     }
   }
 
+  function collectInventoryListForMod() {
+    const counts = new Map();
+    try {
+      const items = bot.inventory && typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it || !it.name) continue;
+        counts.set(it.name, (counts.get(it.name) || 0) + Number(it.count || 0));
+      }
+    } catch {
+      // ignore
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count);
+  }
+
   function summarizeInventoryForMod() {
     const hpVal = typeof bot.health === 'number' ? Math.round(bot.health) : 20;
     let totem = 0;
@@ -1396,44 +1454,51 @@ function createCommandEngine(bot, deps) {
     let crystal = 0;
     let obs = 0;
     let blocks = 0;
-    try {
-      const items = bot.inventory && typeof bot.inventory.items === 'function' ? bot.inventory.items() : [];
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        if (!it || !it.name) continue;
-        const c = Number(it.count || 0);
-        if (it.name === 'totem_of_undying') totem += c;
-        else if (it.name === 'golden_apple' || it.name === 'enchanted_golden_apple') gapple += c;
-        else if (it.name === 'ender_pearl') pearl += c;
-        else if (it.name === 'end_crystal') crystal += c;
-        else if (it.name === 'obsidian') obs += c;
-        else if (
-          it.name === 'cobblestone' ||
-          it.name === 'cobbled_deepslate' ||
-          it.name === 'stone' ||
-          it.name === 'dirt' ||
-          it.name === 'netherrack' ||
-          it.name.endsWith('_planks')
-        ) {
-          blocks += c;
-        }
+    const itemList = collectInventoryListForMod();
+    for (let i = 0; i < itemList.length; i++) {
+      const it = itemList[i];
+      if (it.name === 'totem_of_undying') totem += it.count;
+      else if (it.name === 'golden_apple' || it.name === 'enchanted_golden_apple') gapple += it.count;
+      else if (it.name === 'ender_pearl') pearl += it.count;
+      else if (it.name === 'end_crystal') crystal += it.count;
+      else if (it.name === 'obsidian') obs += it.count;
+      else if (
+        it.name === 'cobblestone' ||
+        it.name === 'cobbled_deepslate' ||
+        it.name === 'stone' ||
+        it.name === 'dirt' ||
+        it.name === 'netherrack' ||
+        it.name.endsWith('_planks')
+      ) {
+        blocks += it.count;
       }
-    } catch {
-      // ignore
     }
     const emptySlots =
       bot.inventory && typeof bot.inventory.emptySlotCount === 'function'
         ? bot.inventory.emptySlotCount()
         : 0;
-    return `HP: ${hpVal} | Totem: ${totem} | Táo: ${gapple} | Ngọc: ${pearl} | Crys: ${crystal} | Obs: ${obs} | Block: ${blocks} | Trống: ${emptySlots}`;
+    const preview =
+      itemList.length > 0
+        ? itemList.slice(0, 8).map((it) => `${it.name} x${it.count}`).join(', ') +
+          (itemList.length > 8 ? ` (+${itemList.length - 8} loại)` : '')
+        : 'Túi trống';
+    return `HP:${hpVal} | Totem:${totem} Táo:${gapple} Ngọc:${pearl} Crys:${crystal} Obs:${obs} Block:${blocks} Trống:${emptySlots} | Đồ: ${preview}`;
   }
 
   function findOnlinePlayerEntry(nameHint) {
     if (!bot.players) return null;
     if (nameHint) {
-      const lower = nameHint.toLowerCase();
+      const lowerExact = String(nameHint).trim().toLowerCase();
+      // Ưu tiên khớp chính xác (không phân biệt hoa/thường) trước
       for (const [name, p] of Object.entries(bot.players)) {
-        if (name.toLowerCase() === lower) {
+        if (name.toLowerCase() === lowerExact) {
+          return { name, player: p };
+        }
+      }
+      // Sau đó tự khớp linh hoạt tên Bedrock (có hoặc không có dấu . ở đầu)
+      const targetKey = normalizePlayerNameKey(nameHint);
+      for (const [name, p] of Object.entries(bot.players)) {
+        if (normalizePlayerNameKey(name) === targetKey) {
           return { name, player: p };
         }
       }
@@ -1591,15 +1656,16 @@ function createCommandEngine(bot, deps) {
     notifyChanged();
   }
 
-  function isAdminAuthorizedForPvp(fromChat, sender) {
-    if (!fromChat) return { ok: true };
+  function isAdminAuthorizedForPvp(fromChat, sender, source = '') {
+    // Lệnh đi qua /api/mod/command (đã xác thực MOD_API_KEY) hoặc Web Console luôn được phép thực thi
+    if (!fromChat || source === 'mod_bridge' || source === 'web') return { ok: true };
     if (ownerSet.size === 0) {
       return {
         ok: false,
         error: 'Chưa có tài khoản chủ bot (gửi /msg <tên_bot> !auth TouchSMP hoặc cấu hình COMMAND_OWNERS trên web).',
       };
     }
-    if (!sender || !ownerSet.has(sender.toLowerCase())) {
+    if (!sender || !hasOwnerMatch(sender)) {
       return {
         ok: false,
         error: 'Chỉ chủ sở hữu / quản trị viên mới được phép sử dụng lệnh này.',
@@ -1610,7 +1676,7 @@ function createCommandEngine(bot, deps) {
 
   function onPvpHuntEnded(targetName, reason) {
     if (!activeTask || activeTask.type !== 'pvp') return;
-    if (targetName && activeTask.targetPlayer && targetName.toLowerCase() !== activeTask.targetPlayer.toLowerCase()) {
+    if (targetName && activeTask.targetPlayer && !isSamePlayerName(targetName, activeTask.targetPlayer)) {
       return;
     }
     const req = activeTask.requester;
@@ -1700,12 +1766,13 @@ function createCommandEngine(bot, deps) {
         PLAYER_NAME_REGEX.test(sender);
 
       // Nếu cấu hình có danh sách chủ sở hữu, chỉ cho phép người trong danh sách ra lệnh qua chat/nhắn riêng
-      if (!isModAuthWhisper && ownerSet.size > 0 && !ownerSet.has(sender.toLowerCase())) {
+      if (!isModAuthWhisper && ownerSet.size > 0 && !hasOwnerMatch(sender)) {
         if (isKnownBotCommand || (fromWhisper && trimmedCmd.startsWith('!'))) {
           const nowUnauth = Date.now();
-          const prevReject = lastUnauthRejectBySender.get(sender.toLowerCase()) || 0;
+          const senderKey = normalizePlayerNameKey(sender);
+          const prevReject = lastUnauthRejectBySender.get(senderKey) || 0;
           if (nowUnauth - prevReject >= 4000) {
-            lastUnauthRejectBySender.set(sender.toLowerCase(), nowUnauth);
+            lastUnauthRejectBySender.set(senderKey, nowUnauth);
             log('CMD', `Từ chối lệnh từ ${sender} (không nằm trong danh sách chủ bot).`);
             return {
               ok: false,
@@ -1718,15 +1785,15 @@ function createCommandEngine(bot, deps) {
 
       // Chống spam lệnh từ chat: Chủ bot / Mod qua tin nhắn riêng (/msg) được phản hồi siêu nhanh (260ms) để không rơi nút bấm!
       const now = Date.now();
-      const senderLower = sender.toLowerCase();
+      const senderKey = normalizePlayerNameKey(sender);
       const isTrustedModChannel =
-        fromWhisper && (verifiedModOwners.has(senderLower) || ownerSet.has(senderLower) || isModAuthWhisper);
+        fromWhisper && (verifiedModOwners.has(senderKey) || hasOwnerMatch(sender) || isModAuthWhisper);
       const minCmdIntervalMs = isTrustedModChannel ? 260 : 1200;
-      const prevAt = lastChatCmdBySender.get(senderLower) || 0;
+      const prevAt = lastChatCmdBySender.get(senderKey) || 0;
       if (now - prevAt < minCmdIntervalMs) {
         return { ok: false, ignore: true };
       }
-      lastChatCmdBySender.set(senderLower, now);
+      lastChatCmdBySender.set(senderKey, now);
     }
 
     const parsed = parseCommandText(rawText, { fromChat });
@@ -1747,12 +1814,12 @@ function createCommandEngine(bot, deps) {
     const pos = bot.entity.position;
     const now = Date.now();
     if (sender && PLAYER_NAME_REGEX.test(sender)) {
-      lastTrustedRequester = { name: sender, lower: sender.toLowerCase(), at: now };
+      lastTrustedRequester = { name: sender, lower: normalizePlayerNameKey(sender), at: now };
     }
 
     // Lệnh !help / !hap: tự động liệt kê đầy đủ toàn bộ lệnh hiện có (gửi kín qua /msg, không spam chat chung!)
     if (parsed.action === 'help') {
-      const isAdmin = !fromChat || (ownerSet.size > 0 && sender && ownerSet.has(sender.toLowerCase()));
+      const isAdmin = !fromChat || meta.source === 'mod_bridge' || (ownerSet.size > 0 && sender && hasOwnerMatch(sender));
       const entries = COMMAND_HELP_CATALOG.filter((entry) => {
         if (entry.adminOnly && !isAdmin) return false;
         if (parsed.topic) {
@@ -1807,7 +1874,7 @@ function createCommandEngine(bot, deps) {
         };
       }
       const isNewOwner = addOwnerRuntime(sender);
-      verifiedModOwners.add(sender.toLowerCase());
+      verifiedModOwners.add(normalizePlayerNameKey(sender));
       const verTag = parsed.modVersion ? ` v${parsed.modVersion}` : '';
       const confirmMsg = `Đã nhận diện mod TouchSMP${verTag}! Đã cấp quyền chủ sở hữu cho ${sender} (Bot: ${bot.username}).`;
       log(
@@ -1855,7 +1922,7 @@ function createCommandEngine(bot, deps) {
         (parsed.mode === 'toggle' &&
           isCurrentlyGuarding &&
           (!parsed.targetPlayer ||
-            (activeTask.targetPlayer && activeTask.targetPlayer.toLowerCase() === parsed.targetPlayer.toLowerCase())));
+            (activeTask.targetPlayer && isSamePlayerName(activeTask.targetPlayer, parsed.targetPlayer))));
 
       if (shouldTurnOff) {
         if (isCurrentlyGuarding) {
@@ -1878,7 +1945,7 @@ function createCommandEngine(bot, deps) {
       const found = findOnlinePlayerEntry(requestedTarget);
       const targetName = found ? found.name : requestedTarget;
       const targetEntPos =
-        found?.player?.entity?.position || lastKnownPlayerPositions.get(targetName.toLowerCase()) || null;
+        found?.player?.entity?.position || lastKnownPlayerPositions.get(normalizePlayerNameKey(targetName)) || null;
 
       clearCmdPath();
       surv?.setBodyguardTarget?.(targetName);
@@ -1913,7 +1980,7 @@ function createCommandEngine(bot, deps) {
       parsed.action === 'owner_remove' ||
       parsed.action === 'shutdown'
     ) {
-      const auth = isAdminAuthorizedForPvp(fromChat, sender);
+      const auth = isAdminAuthorizedForPvp(fromChat, sender, meta.source);
       if (!auth.ok) {
         log('CMD', `Từ chối lệnh quản trị (${parsed.action}) từ ${sender || 'không rõ'}: ${auth.error}`);
         return { ok: false, error: auth.error, bypassWhisperThrottle: true };
@@ -2034,7 +2101,7 @@ function createCommandEngine(bot, deps) {
       const targetEnt = found.player?.entity;
       const targetPos = targetEnt?.position
         ? { x: targetEnt.position.x, y: targetEnt.position.y, z: targetEnt.position.z }
-        : lastKnownPlayerPositions.get(found.name.toLowerCase()) || null;
+        : lastKnownPlayerPositions.get(normalizePlayerNameKey(found.name)) || null;
       const distToTarget = targetPos ? Math.hypot(targetPos.x - pos.x, targetPos.z - pos.z) : Infinity;
 
       clearCmdPath();
@@ -2107,14 +2174,79 @@ function createCommandEngine(bot, deps) {
       };
     }
 
-    // Lệnh PvP: CHỈ QUẢN TRỊ VIÊN (Web Console hoặc COMMAND_OWNERS)
+    // Lệnh !chat <nội_dung>: gọi thẳng bot.chat(...) — cho phép chuỗi bắt đầu bằng / (/tpa, /tpaccept, /spawn, /home...)
+    if (parsed.action === 'raw_chat') {
+      const auth = isAdminAuthorizedForPvp(fromChat, sender, meta.source);
+      if (!auth.ok) {
+        log('CMD', `Từ chối !chat từ ${sender || 'không rõ'}: ${auth.error}`);
+        return { ok: false, error: auth.error };
+      }
+      if (!bot || typeof bot.chat !== 'function') {
+        return { ok: false, error: 'Kết nối chat của bot chưa sẵn sàng.' };
+      }
+      const chatText = String(parsed.text || '').replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim().slice(0, 256);
+      if (!chatText) {
+        return { ok: false, error: 'Nội dung chat trống.' };
+      }
+      try {
+        bot.chat(chatText);
+        log('CMD', `Đã gửi chat${chatText.startsWith('/') ? ' (lệnh server)' : ''}: ${chatText}`);
+        return {
+          ok: true,
+          suppressDefaultAck: true,
+          rawWhisper: true,
+          bypassWhisperThrottle: true,
+          message: `Đã gửi: ${chatText}`,
+        };
+      } catch (err) {
+        return { ok: false, error: `Gửi chat thất bại: ${err?.message || err}` };
+      }
+    }
+
+    // Lệnh !catdo / !store / !chest: tìm rương gần nhất và cất đồ dư/không dùng vào rương
+    if (parsed.action === 'store_chest') {
+      const unusedItems = collectUnusedItemsToDump(bot);
+      if (unusedItems.length === 0) {
+        const emptyMsg = 'Không có đồ dư/không dùng nào để cất vào rương (giữ nguyên trang bị, thức ăn và đồ PvP).';
+        log('CMD', emptyMsg);
+        return { ok: true, message: emptyMsg };
+      }
+      const chestPos = findNearestStorageContainer(pos, 24);
+      if (!chestPos) {
+        const errMsg = 'Không tìm thấy rương hoặc thùng (chest / barrel) nào trong bán kính 24 block.';
+        log('CMD', errMsg);
+        return { ok: false, error: errMsg };
+      }
+      clearCmdPath();
+      const totalCount = unusedItems.reduce((acc, it) => acc + (it.count || 1), 0);
+      activeTask = {
+        id: nextTaskId++,
+        type: 'store_chest',
+        state: 'moving_to_chest',
+        summary: `Đang tới rương (${chestPos.x}, ${chestPos.y}, ${chestPos.z}) để cất ${totalCount} món đồ dư`,
+        requester: sender || primaryOwnerName || null,
+        chestPos: { x: chestPos.x, y: chestPos.y, z: chestPos.z },
+        goalPos: { x: chestPos.x + 0.5, y: chestPos.y, z: chestPos.z + 0.5 },
+        startedAt: now,
+        lastProgressAt: now,
+        lastProgressPos: { x: pos.x, z: pos.z },
+      };
+      log('CMD', `Bắt đầu: ${activeTask.summary}.`);
+      notifyChanged();
+      return {
+        ok: true,
+        message: `Đang đi tới rương (${chestPos.x}, ${chestPos.y}, ${chestPos.z}) để cất ${totalCount} món đồ dư.`,
+      };
+    }
+
+    // Lệnh PvP: CHỈ QUẢN TRỊ VIÊN (Web Console, /api/mod/command đã xác thực hoặc COMMAND_OWNERS)
     if (
       parsed.action === 'pvp_toggle' ||
       parsed.action === 'pvp_mode' ||
       parsed.action === 'pvp_attack' ||
       parsed.action === 'pvp_style'
     ) {
-      const auth = isAdminAuthorizedForPvp(fromChat, sender);
+      const auth = isAdminAuthorizedForPvp(fromChat, sender, meta.source);
       if (!auth.ok) {
         log('PVP', `Từ chối lệnh PvP từ ${sender || 'không rõ'}: ${auth.error}`);
         return { ok: false, error: auth.error };
@@ -2193,7 +2325,7 @@ function createCommandEngine(bot, deps) {
 
         clearCmdPath();
         surv.setPvpHuntTarget(found.name);
-        const targetEntPos = found.player?.entity?.position || lastKnownPlayerPositions.get(found.name.toLowerCase()) || null;
+        const targetEntPos = found.player?.entity?.position || lastKnownPlayerPositions.get(normalizePlayerNameKey(found.name)) || null;
         activeTask = {
           id: nextTaskId++,
           type: 'pvp',
@@ -2216,9 +2348,10 @@ function createCommandEngine(bot, deps) {
 
     // Các lệnh tiện ích nhanh hỗ trợ Mod TouchSMP (!tui, !an, !macdo, !ngoi, !nhay)
     if (parsed.action === 'inventory_summary') {
+      const items = collectInventoryListForMod();
       const msg = summarizeInventoryForMod();
       log('CMD', msg);
-      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: msg };
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, items, message: msg };
     }
 
     if (parsed.action === 'force_eat') {
@@ -2504,7 +2637,7 @@ function createCommandEngine(bot, deps) {
       const found = findOnlinePlayerEntry(requestedName);
 
       if (!found) {
-        const known = requestedName ? lastKnownPlayerPositions.get(requestedName.toLowerCase()) : null;
+        const known = requestedName ? lastKnownPlayerPositions.get(normalizePlayerNameKey(requestedName)) : null;
         if (known) {
           activeTask = {
             id: nextTaskId++,
@@ -2618,7 +2751,7 @@ function createCommandEngine(bot, deps) {
           const rp = onlineEntry.player.entity.position;
           requesterLastPos = { x: rp.x, y: rp.y, z: rp.z };
         } else {
-          const prevKnown = lastKnownPlayerPositions.get(requester.toLowerCase());
+          const prevKnown = lastKnownPlayerPositions.get(normalizePlayerNameKey(requester));
           if (prevKnown) {
             requesterLastPos = { x: prevKnown.x, y: prevKnown.y, z: prevKnown.z };
           }
@@ -2671,7 +2804,7 @@ function createCommandEngine(bot, deps) {
     if (
       activeTask.type === 'bodyguard' &&
       activeTask.targetPlayer &&
-      player.username.toLowerCase() === activeTask.targetPlayer.toLowerCase()
+      isSamePlayerName(player.username, activeTask.targetPlayer)
     ) {
       activeTask.waitingOffline = false;
       activeTask.state = 'guarding';
@@ -2684,7 +2817,7 @@ function createCommandEngine(bot, deps) {
     if (
       activeTask.waitingOffline &&
       activeTask.requester &&
-      player.username.toLowerCase() === activeTask.requester.toLowerCase()
+      isSamePlayerName(player.username, activeTask.requester)
     ) {
       activeTask.waitingOffline = false;
       activeTask.state = 'delivering';
@@ -2700,7 +2833,7 @@ function createCommandEngine(bot, deps) {
     if (
       activeTask.type === 'bodyguard' &&
       activeTask.targetPlayer &&
-      player.username.toLowerCase() === activeTask.targetPlayer.toLowerCase()
+      isSamePlayerName(player.username, activeTask.targetPlayer)
     ) {
       activeTask.waitingOffline = true;
       activeTask.state = 'guarding_offline';
@@ -2713,7 +2846,7 @@ function createCommandEngine(bot, deps) {
     if (
       activeTask.type === 'pvp' &&
       activeTask.targetPlayer &&
-      player.username.toLowerCase() === activeTask.targetPlayer.toLowerCase()
+      isSamePlayerName(player.username, activeTask.targetPlayer)
     ) {
       const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
       surv?.clearPvpTargets?.(`${activeTask.targetPlayer} đã thoát khỏi server`);
@@ -2722,7 +2855,7 @@ function createCommandEngine(bot, deps) {
     }
     if (
       activeTask.requester &&
-      player.username.toLowerCase() === activeTask.requester.toLowerCase()
+      isSamePlayerName(player.username, activeTask.requester)
     ) {
       if (activeTask.type === 'tpa_wait') {
         cancelTask(`${activeTask.requester} vừa thoát server — hủy chờ /tpa`);
@@ -2971,7 +3104,7 @@ function createCommandEngine(bot, deps) {
 
     const safeAnchor =
       activeTask.requesterLastPos ||
-      (activeTask.requester ? lastKnownPlayerPositions.get(activeTask.requester.toLowerCase()) : null) ||
+      (activeTask.requester ? lastKnownPlayerPositions.get(normalizePlayerNameKey(activeTask.requester)) : null) ||
       getHomePos?.() ||
       (bot.entity?.position
         ? { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z }
@@ -3482,6 +3615,116 @@ function createCommandEngine(bot, deps) {
    *  1) Lùi ra khoảng cách ném an toàn (2.3-3.2 block) & ngắm cao vào ngực người nhận trước khi ném + lùi thêm sau khi ném.
    *  2) Kích hoạt cờ suppressDroppedPickupUntil (9 giây) khóa sạch auto-nhặt đồ rơi xung quanh!
    */
+  function findNearestStorageContainer(pos, maxDist = 24) {
+    if (!pos || typeof bot.findBlocks !== 'function') return null;
+    const registry = bot.registry?.blocksByName || {};
+    const ids = ['chest', 'trapped_chest', 'barrel']
+      .map((name) => registry[name]?.id)
+      .filter((id) => typeof id === 'number');
+    if (ids.length === 0) return null;
+
+    const positions = bot.findBlocks({
+      matching: ids,
+      maxDistance: maxDist,
+      count: 16,
+    });
+    if (!positions || positions.length === 0) return null;
+
+    let bestPos = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < positions.length; i++) {
+      const bp = positions[i];
+      const dy = bp.y - pos.y;
+      if (dy > 5 || dy < -4) continue;
+      const dist = Math.hypot(bp.x + 0.5 - pos.x, bp.z + 0.5 - pos.z);
+      const score = dist + Math.abs(dy) * 1.4;
+      if (score < bestScore) {
+        bestScore = score;
+        bestPos = bp;
+      }
+    }
+    return bestPos;
+  }
+
+  async function depositUnusedItemsIntoChest(chestPos, requester) {
+    if (deliverBusy || !activeTask) return;
+    deliverBusy = true;
+    const taskId = activeTask.id;
+    let container = null;
+
+    try {
+      bot.clearControlStates();
+      setManualLookLock(true);
+      const block = getBlockSafe(bot, chestPos.x, chestPos.y, chestPos.z);
+      if (!block || !['chest', 'trapped_chest', 'barrel'].includes(String(block.name || ''))) {
+        if (requester) safeWhisper(requester, 'Rương không còn ở vị trí đã chọn.', true);
+        log('CMD', 'Không thể mở rương vì block đã thay đổi.');
+        return;
+      }
+
+      if (typeof bot.openContainer !== 'function') {
+        if (requester) safeWhisper(requester, 'Phiên bản bot hiện tại không hỗ trợ mở rương.', true);
+        log('CMD', 'bot.openContainer không khả dụng.');
+        return;
+      }
+
+      if (typeof bot.lookAt === 'function' && block.position && typeof block.position.offset === 'function') {
+        await bot.lookAt(block.position.offset(0.5, 0.5, 0.5), true).catch(() => {});
+      }
+      container = await bot.openContainer(block);
+      if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) return;
+
+      const unusedList = collectUnusedItemsToDump(bot);
+      let depositedCount = 0;
+      let depositedStacks = 0;
+      let failedFull = 0;
+
+      for (let i = 0; i < unusedList.length; i++) {
+        if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) break;
+        const item = unusedList[i];
+        if (!item || (item.count || 0) <= 0) continue;
+        try {
+          await container.deposit(item.type, item.metadata ?? null, item.count);
+          depositedCount += item.count;
+          depositedStacks += 1;
+        } catch {
+          failedFull += 1;
+        }
+      }
+
+      if (depositedCount > 0) {
+        const suffix = failedFull > 0 ? ` (còn ${failedFull} ô chưa cất được vì rương gần đầy)` : '';
+        const msg = `Đã cất ${depositedCount} món (${depositedStacks} ô) đồ dư vào rương${suffix}.`;
+        log('CMD', msg);
+        if (requester) safeWhisper(requester, msg, true);
+      } else {
+        const msg =
+          failedFull > 0
+            ? 'Rương đã đầy nên không cất thêm được món đồ nào.'
+            : 'Không có món đồ dư nào cần cất vào rương.';
+        log('CMD', msg);
+        if (requester) safeWhisper(requester, msg, true);
+      }
+    } catch (err) {
+      const msg = `Không mở được rương để cất đồ: ${err?.message || err}`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    } finally {
+      try {
+        container?.close?.();
+      } catch {
+        // ignore
+      }
+      setManualLookLock(false);
+      deliverBusy = false;
+      if (activeTask && activeTask.id === taskId) {
+        activeTask = null;
+        clearCmdPath();
+        notifyChanged();
+      }
+    }
+  }
+
   async function tossUnusedItemsToPlayer(targetPlayerEntity) {
     if (deliverBusy || !activeTask || !targetPlayerEntity || !targetPlayerEntity.position) return;
     deliverBusy = true;
@@ -3979,6 +4222,47 @@ function createCommandEngine(bot, deps) {
     }
 
     // -------------------------------------------------------------------------
+    // 0e. Lệnh cất đồ dư vào rương gần nhất (!catdo / !store / !chest)
+    // -------------------------------------------------------------------------
+    if (activeTask.type === 'store_chest') {
+      if (activeTask.state === 'storing') {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        return true;
+      }
+      const cp = activeTask.chestPos;
+      if (!cp) {
+        cancelTask('Không còn tọa độ rương hợp lệ');
+        return true;
+      }
+      const distChest = Math.hypot(cp.x + 0.5 - pos.x, cp.y + 0.5 - pos.y, cp.z + 0.5 - pos.z);
+      if (distChest <= 3.6) {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
+        activeTask.state = 'storing';
+        void depositUnusedItemsIntoChest(cp, activeTask.requester);
+        return true;
+      }
+      if (now - (activeTask.lastProgressAt || now) > 10000) {
+        const moved = Math.hypot(
+          pos.x - (activeTask.lastProgressPos?.x ?? pos.x),
+          pos.z - (activeTask.lastProgressPos?.z ?? pos.z)
+        );
+        if (moved < 0.7) {
+          if (activeTask.requester) {
+            safeWhisper(activeTask.requester, 'Đường tới rương bị chặn, đã dừng lệnh !catdo.', true);
+          }
+          cancelTask('Đường tới rương bị chặn');
+          return true;
+        }
+        activeTask.lastProgressAt = now;
+        activeTask.lastProgressPos = { x: pos.x, z: pos.z };
+      }
+      navigateTowardTarget(pos, activeTask.goalPos, now, 2.5);
+      return true;
+    }
+
+    // -------------------------------------------------------------------------
     // A. Lệnh đi tới tọa độ / hướng (!goto, !di)
     // -------------------------------------------------------------------------
     if (activeTask.type === 'goto') {
@@ -4367,6 +4651,9 @@ module.exports = {
   parseCommandText,
   parseIncomingWhisperLine,
   collectUnusedItemsToDump,
+  normalizePlayerNameKey,
+  isSamePlayerName,
+  PLAYER_NAME_REGEX,
   COMMAND_HELP_CATALOG,
   UNBREAKABLE_OR_INVALID_BLOCKS,
 };
