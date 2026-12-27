@@ -280,6 +280,178 @@ function getWeaponScore(item) {
   return (WEAPON_PRIORITY.length - idx) * 10 + getItemEnchantBonus(item);
 }
 
+const IMPROVISED_WEAPON_PRIORITY = [
+  'netherite_pickaxe',
+  'diamond_pickaxe',
+  'iron_pickaxe',
+  'stone_pickaxe',
+  'golden_pickaxe',
+  'wooden_pickaxe',
+  'netherite_shovel',
+  'diamond_shovel',
+  'iron_shovel',
+  'stone_shovel',
+  'golden_shovel',
+  'wooden_shovel',
+  'netherite_hoe',
+  'diamond_hoe',
+  'iron_hoe',
+  'stone_hoe',
+  'golden_hoe',
+  'wooden_hoe',
+];
+
+/**
+ * Điểm cầm tay chiến đấu:
+ * - Vũ khí thật (kiếm, rìu, giáo, đinh ba, mace) giữ nguyên điểm >= 10.
+ * - Khi KHÔNG có vũ khí thật, chọn tạm cúp/xẻng/cuốc (điểm 0.5..9) thay vì đấm bằng đất/đồ ăn/tay không.
+ * - Không làm sai lệch getWeaponTier (vẫn = 0 cho công cụ đào!).
+ */
+function getCombatHandScore(item) {
+  const realScore = getWeaponScore(item);
+  if (realScore >= 0) return realScore;
+  if (!item || !item.name) return -1;
+  const idx = IMPROVISED_WEAPON_PRIORITY.indexOf(item.name);
+  if (idx === -1) return -1;
+  return 0.5 + ((IMPROVISED_WEAPON_PRIORITY.length - idx) / IMPROVISED_WEAPON_PRIORITY.length) * 8.0;
+}
+
+const LOADOUT_NON_BLOCK_SUFFIXES = [
+  '_sword',
+  '_axe',
+  '_pickaxe',
+  '_shovel',
+  '_hoe',
+  '_spear',
+  '_helmet',
+  '_chestplate',
+  '_leggings',
+  '_boots',
+  '_bucket',
+  '_arrow',
+  '_potion',
+  '_ingot',
+  '_nugget',
+  '_dye',
+  '_seed',
+  '_seeds',
+  '_spawn_egg',
+];
+
+const LOADOUT_NON_BLOCK_EXACT = new Set([
+  'air',
+  'bow',
+  'crossbow',
+  'trident',
+  'mace',
+  'shield',
+  'totem_of_undying',
+  'elytra',
+  'ender_pearl',
+  'end_crystal',
+  'firework_rocket',
+  'wind_charge',
+  'shears',
+  'flint_and_steel',
+  'fishing_rod',
+  'stick',
+  'feather',
+  'bone',
+  'string',
+  'gunpowder',
+  'emerald',
+  'diamond',
+  'coal',
+  'charcoal',
+  'redstone',
+  'lapis_lazuli',
+  'quartz',
+  'blaze_rod',
+  'ghast_tear',
+  'gold_apple',
+  'golden_apple',
+  'enchanted_golden_apple',
+  'arrow',
+  'spectral_arrow',
+  'tipped_arrow',
+  'compass',
+  'clock',
+  'book',
+  'paper',
+  'glass_bottle',
+  'experience_bottle',
+  'tnt',
+  'obsidian',
+  'respawn_anchor',
+  'glowstone',
+  'cobweb',
+  'lava_bucket',
+  'water_bucket',
+  'powder_snow_bucket',
+  'bucket',
+]);
+
+function isSimpleBuildBlockItem(item, bot) {
+  if (!item || !item.name || (item.count || 0) <= 0) return false;
+  const n = item.name;
+  if (LOADOUT_NON_BLOCK_EXACT.has(n)) return false;
+  for (let i = 0; i < LOADOUT_NON_BLOCK_SUFFIXES.length; i++) {
+    if (n.endsWith(LOADOUT_NON_BLOCK_SUFFIXES[i])) return false;
+  }
+  if (bot?.registry?.foodsByName?.[n]) return false;
+  if (bot?.registry?.blocksByName) {
+    const blk = bot.registry.blocksByName[n];
+    return Boolean(blk && blk.boundingBox === 'block' && !n.includes('shulker_box') && !n.includes('bed'));
+  }
+  return (
+    n.includes('cobblestone') ||
+    n.includes('stone') ||
+    n.includes('dirt') ||
+    n.includes('planks') ||
+    n.includes('log') ||
+    n.includes('deepslate') ||
+    n.includes('netherrack') ||
+    n.includes('sandstone') ||
+    n.includes('terracotta') ||
+    n.includes('wool') ||
+    n.includes('bricks') ||
+    n.includes('basalt') ||
+    n.includes('end_stone') ||
+    n.includes('granite') ||
+    n.includes('diorite') ||
+    n.includes('andesite')
+  );
+}
+
+/**
+ * Ước lượng nhanh trang bị đối thủ (người chơi) nếu server có gửi gói equipment.
+ * Trả về { known, armorCount, armed, tier }.
+ */
+function assessEnemyThreatLevel(entity) {
+  if (!entity) return { known: false, armorCount: 0, armed: false, tier: 0 };
+  const eq = Array.isArray(entity.equipment) ? entity.equipment : null;
+  if (!eq) return { known: false, armorCount: 0, armed: false, tier: 0 };
+  let armorCount = 0;
+  let maxArmorVal = 0;
+  for (let i = 2; i <= 5; i++) {
+    const piece = eq[i];
+    if (piece && piece.name && ARMOR_VALUE_MAP[piece.name]) {
+      armorCount++;
+      maxArmorVal += ARMOR_VALUE_MAP[piece.name];
+    }
+  }
+  const held = eq[0] || null;
+  const wTier = getWeaponTier(held);
+  const heldName = held?.name || '';
+  const hasRanged = heldName === 'bow' || heldName === 'crossbow' || heldName === 'end_crystal';
+  const armed = wTier >= 1 || hasRanged;
+  let tier = 0;
+  if (maxArmorVal >= 15 || wTier >= 3) tier = 3;
+  else if (maxArmorVal >= 8 || wTier >= 2) tier = 2;
+  else if (armorCount >= 1 || armed) tier = 1;
+  return { known: true, armorCount, armed, tier };
+}
+
 const ARMOR_VALUE_MAP = {
   leather_helmet: 1, leather_chestplate: 3, leather_leggings: 2, leather_boots: 1,
   golden_helmet: 2, golden_chestplate: 5, golden_leggings: 3, golden_boots: 1,
@@ -379,6 +551,23 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
   let hasGoodFood = false;
   let bestInvWeapon = null;
   let bestInvWeaponScore = -1;
+  let bestInvHandScore = -1;
+  let hasWaterBucket = false;
+  let hasPowderSnowBucket = false;
+  let hasMlgItem = false;
+  let hasBlocks = false;
+  let blockCount = 0;
+  let hasBow = false;
+  let hasBowInfinity = false;
+  let hasCrossbow = false;
+  let hasArrow = false;
+  let hasFirework = false;
+  let hasPearl = false;
+  let hasEndCrystal = false;
+  let hasObsidian = false;
+  let hasAnchor = false;
+  let glowstoneCount = 0;
+  let hasCobweb = false;
 
   try {
     const slots = bot?.inventory?.slots;
@@ -404,6 +593,10 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
         if (offhand.name === 'shield') {
           shieldRemaining = getShieldRemainingDurability(offhand);
         }
+        if (offhand.name === 'water_bucket') {
+          hasWaterBucket = true;
+          hasMlgItem = true;
+        }
       }
     }
 
@@ -411,28 +604,68 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (!it || !it.name) continue;
-      if (it.name === 'totem_of_undying') {
+      const nm = it.name;
+      const cnt = it.count || 1;
+      if (nm === 'totem_of_undying') {
         // Tránh đếm trùng slot offhand nếu inventory.items() có bao gồm offhand
         if (it !== slots?.[45]) {
-          totemCount += it.count || 1;
+          totemCount += cnt;
         }
-      } else if (it.name === 'enchanted_golden_apple') {
-        enchantedGappleCount += it.count || 1;
+      } else if (nm === 'enchanted_golden_apple') {
+        enchantedGappleCount += cnt;
         hasGoldenApple = true;
         hasGoodFood = true;
-      } else if (it.name === 'golden_apple') {
-        gappleCount += it.count || 1;
+      } else if (nm === 'golden_apple') {
+        gappleCount += cnt;
         hasGoldenApple = true;
         hasGoodFood = true;
-      } else if (!HARMFUL_FOOD_NAMES.has(it.name) && !LAST_RESORT_FOOD_NAMES.has(it.name)) {
-        if (FALLBACK_SAFE_FOOD_PRIORITY[it.name] !== undefined || bot?.registry?.foodsByName?.[it.name]) {
+      } else if (nm === 'water_bucket') {
+        hasWaterBucket = true;
+        hasMlgItem = true;
+      } else if (nm === 'powder_snow_bucket') {
+        hasPowderSnowBucket = true;
+        hasMlgItem = true;
+      } else if (nm === 'hay_block' || nm === 'slime_block' || nm === 'twisting_vines' || nm === 'scaffolding') {
+        hasMlgItem = true;
+      } else if (nm === 'cobweb') {
+        hasCobweb = true;
+        hasMlgItem = true;
+      } else if (nm === 'bow') {
+        hasBow = true;
+        if (getItemEnchantLevel(it, 'infinity') > 0) hasBowInfinity = true;
+      } else if (nm === 'crossbow') {
+        hasCrossbow = true;
+      } else if (nm === 'arrow' || nm === 'spectral_arrow' || nm === 'tipped_arrow') {
+        hasArrow = true;
+      } else if (nm === 'firework_rocket') {
+        hasFirework = true;
+      } else if (nm === 'ender_pearl') {
+        hasPearl = true;
+      } else if (nm === 'end_crystal') {
+        hasEndCrystal = true;
+      } else if (nm === 'obsidian') {
+        hasObsidian = true;
+      } else if (nm === 'respawn_anchor') {
+        hasAnchor = true;
+      } else if (nm === 'glowstone') {
+        glowstoneCount += cnt;
+      } else if (!HARMFUL_FOOD_NAMES.has(nm) && !LAST_RESORT_FOOD_NAMES.has(nm)) {
+        if (FALLBACK_SAFE_FOOD_PRIORITY[nm] !== undefined || bot?.registry?.foodsByName?.[nm]) {
           hasGoodFood = true;
         }
+      }
+      if (isSimpleBuildBlockItem(it, bot)) {
+        hasBlocks = true;
+        blockCount += cnt;
       }
       const wSc = getWeaponScore(it);
       if (wSc > bestInvWeaponScore) {
         bestInvWeaponScore = wSc;
         bestInvWeapon = it;
+      }
+      const hSc = getCombatHandScore(it);
+      if (hSc > bestInvHandScore) {
+        bestInvHandScore = hSc;
       }
     }
   } catch {
@@ -441,6 +674,7 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
 
   const held = bot?.heldItem || null;
   const heldScore = getWeaponScore(held);
+  const heldHandScore = getCombatHandScore(held);
   const heldTier = getWeaponTier(held);
   const bestInvTier = getWeaponTier(bestInvWeapon);
   const bestWeaponItem = heldScore >= bestInvWeaponScore ? held : bestInvWeapon;
@@ -449,6 +683,23 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
   const weaponName = bestWeaponItem?.name || null;
   const isSword = Boolean(weaponName && weaponName.endsWith('_sword'));
   const hasWeapon = weaponTier >= 1;
+  const hasImprovisedTool = !hasWeapon && Math.max(heldHandScore, bestInvHandScore) > 0;
+  const hasRangedReady = Boolean(
+    (hasBow && (hasArrow || hasBowInfinity)) ||
+    (hasCrossbow && (hasArrow || hasFirework))
+  );
+  const hasAnchorPvp = Boolean(hasAnchor && glowstoneCount >= 1);
+  const hasCrystalPvp = Boolean(hasEndCrystal);
+  const hasAnyOffense = hasWeapon || hasRangedReady || hasCrystalPvp || hasAnchorPvp;
+  const hasArmor = armorPoints > 0;
+
+  const missingKey = [];
+  if (!hasWeapon) missingKey.push('vũ khí');
+  if (!hasArmor) missingKey.push('giáp');
+  if (!hasWaterBucket && !hasPowderSnowBucket) missingKey.push('xô nước');
+  if (!hasBlocks) missingKey.push('block');
+  if (!hasRangedReady) missingKey.push('cung/tên');
+  if (!hasGoodFood) missingKey.push('đồ ăn');
 
   const weaponEnchantPower = bestWeaponItem
     ? getItemEnchantLevel(bestWeaponItem, 'sharpness') * 1.0 +
@@ -519,12 +770,15 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
     armorEnchantBonus,
     armorProtLevels,
     effectiveArmor,
+    hasArmor,
     weaponName,
     weaponScore,
     weaponTier,
     weaponEnchantPower,
     isSword,
     hasWeapon,
+    hasImprovisedTool,
+    hasAnyOffense,
     hasTotem,
     hasTotemInOffhand,
     totemCount,
@@ -535,6 +789,18 @@ function assessCombatLoadout(bot, now = Date.now(), shieldDisabledUntil = 0) {
     gappleCount,
     enchantedGappleCount,
     hasGoodFood,
+    hasWaterBucket,
+    hasPowderSnowBucket,
+    hasMlgItem,
+    hasBlocks,
+    blockCount,
+    hasRangedReady,
+    hasPearl,
+    hasCrystalPvp,
+    hasObsidian,
+    hasAnchorPvp,
+    hasCobweb,
+    missingKey,
     tier,
     maxThreatWeight,
     maxBrawlThreats,
@@ -1270,11 +1536,11 @@ function createSurvivalController(bot, deps) {
     try {
       const items = bot.inventory.items();
       if (!items || items.length === 0) return false;
-      const heldScore = getWeaponScore(bot.heldItem);
+      const heldScore = getCombatHandScore(bot.heldItem);
       let bestWeapon = null;
       let bestWeaponScore = heldScore;
       for (let i = 0; i < items.length; i++) {
-        const sc = getWeaponScore(items[i]);
+        const sc = getCombatHandScore(items[i]);
         if (sc > bestWeaponScore) {
           bestWeaponScore = sc;
           bestWeapon = items[i];
@@ -1296,9 +1562,9 @@ function createSurvivalController(bot, deps) {
     try {
       const items = bot.inventory?.items?.();
       if (!items || items.length === 0) return false;
-      const heldScore = getWeaponScore(bot.heldItem);
+      const heldScore = getCombatHandScore(bot.heldItem);
       for (let i = 0; i < items.length; i++) {
-        if (getWeaponScore(items[i]) > heldScore) return true;
+        if (getCombatHandScore(items[i]) > heldScore) return true;
       }
     } catch {
       // ignore
@@ -1338,11 +1604,11 @@ function createSurvivalController(bot, deps) {
       const stillBusyAfterArmor = isMainHandProtected();
       const items = bot.inventory.items();
       if (includeWeapon && !stillBusyAfterArmor && items && items.length > 0) {
-        const heldScore = getWeaponScore(bot.heldItem);
+        const heldScore = getCombatHandScore(bot.heldItem);
         let bestWeapon = null;
         let bestWeaponScore = heldScore;
         for (let i = 0; i < items.length; i++) {
-          const sc = getWeaponScore(items[i]);
+          const sc = getCombatHandScore(items[i]);
           if (sc > bestWeaponScore) {
             bestWeaponScore = sc;
             bestWeapon = items[i];
@@ -1350,7 +1616,7 @@ function createSurvivalController(bot, deps) {
         }
         if (bestWeapon) {
           await bot.equip(bestWeapon, 'hand');
-          log('GEAR', `Đã trang bị vũ khí tốt nhất: ${bestWeapon.name}.`);
+          log('GEAR', `Đã trang bị ${getWeaponTier(bestWeapon) >= 1 ? 'vũ khí' : 'công cụ tạm thay vũ khí'}: ${bestWeapon.name}.`);
         }
       }
 
@@ -3168,15 +3434,63 @@ function createSurvivalController(bot, deps) {
       retreatProgressAt = 0;
     }
 
+    const activePvpEnemyNow = getActivePvpEnemyEntry(pos);
+    const enemyGearNow = activePvpEnemyNow ? assessEnemyThreatLevel(activePvpEnemyNow.entity) : { known: false, armorCount: 0, armed: false, tier: 0 };
+
+    // Thiếu đồ nghiêm trọng khi gặp quái hoặc người chơi có vũ khí: chủ động câu giờ/rút lui né đòn thay vì lao vô thí mạng!
+    const unarmedDisadvantagedMob =
+      !loadout.hasAnyOffense &&
+      !activePvpEnemyNow &&
+      (threats.rangedActive.length > 0 ||
+        threats.meleeClose.length >= 2 ||
+        (threats.meleeClose.length >= 1 && (health <= 14 || !loadout.hasArmor)));
+
+    const unarmedDisadvantagedPvp = Boolean(
+      activePvpEnemyNow &&
+      !loadout.hasAnyOffense &&
+      !loadout.hasTotem &&
+      !loadout.hasArmor &&
+      (health <= 14 || enemyGearNow.armed || !pvpHuntTargetName)
+    );
+
+    const lowHpNoSustainRetreat = Boolean(
+      !hasEdibleFoodNow &&
+      !loadout.hasTotem &&
+      health <= 8.5 &&
+      (activePackCount >= 1 || (activePvpEnemyNow && enemyGearNow.tier >= 2 && !loadout.hasUsableShield))
+    );
+
     const canTriggerRetreat =
       now >= corneredFightUntil &&
-      (shouldFleeLethalMelee || shouldAvoidWitchInPack || isOverwhelmedPack || needSpaceToEat || unreachableShooter);
+      (shouldFleeLethalMelee ||
+        shouldAvoidWitchInPack ||
+        isOverwhelmedPack ||
+        needSpaceToEat ||
+        unreachableShooter ||
+        unarmedDisadvantagedMob ||
+        unarmedDisadvantagedPvp ||
+        lowHpNoSustainRetreat);
 
     if (canTriggerRetreat) {
       if (now >= retreatUntil) {
         retreatUntil = now + (needSpaceToEat ? 1400 : loadout.tier === 'fragile' ? 2300 : 1700);
         if (needSpaceToEat) {
           logStageOnce('RETREAT_EAT', `Máu thấp (${Math.round(health)}/20) — tách khoảng trống ăn hồi máu.`);
+        } else if (unarmedDisadvantagedPvp) {
+          logStageOnce(
+            'EVADE_UNARMED_PVP',
+            `Thiếu vũ khí & giáp${loadout.missingKey.length ? ` (${loadout.missingKey.join(', ')})` : ''} — né đòn câu giờ, chỉ đánh đẩy lùi khi bị áp sát!`
+          );
+        } else if (unarmedDisadvantagedMob) {
+          logStageOnce(
+            'EVADE_UNARMED_MOB',
+            `Không có vũ khí${loadout.hasImprovisedTool ? ' (chỉ có công cụ tạm)' : ''} — giữ khoảng cách né quái, không lao vào đánh tay không!`
+          );
+        } else if (lowHpNoSustainRetreat) {
+          logStageOnce(
+            'RETREAT_NO_FOOD',
+            `Máu nguy hiểm (${Math.round(health)}/20) nhưng hết đồ ăn & Totem — rút lui giữ mạng, chỉ phản công khi bị dồn góc!`
+          );
         } else if (shouldFleeLethalMelee) {
           logStageOnce(
             'FLEE_LETHAL',
@@ -3447,14 +3761,24 @@ function createSurvivalController(bot, deps) {
       nextAttackCooldownMs = computeNextCooldownMs();
       const modeDesc =
         combatMode === 'pvp_duel'
-          ? 'PvP toàn diện (Mace / Elytra / Riptide / phá khiên Rìu / W-tap)'
+          ? !loadout.hasAnyOffense
+            ? loadout.hasImprovisedTool
+              ? 'PvP thiếu vũ khí (dùng tạm công cụ + strafe/W-tap giữ mạng)'
+              : 'PvP tay không (strafe/W-tap né đòn linh hoạt)'
+            : loadout.missingKey.length > 0
+              ? `PvP thích ứng (đang thiếu: ${loadout.missingKey.slice(0, 4).join(', ')})`
+              : 'PvP toàn diện (Mace / Elytra / Riptide / phá khiên Rìu / W-tap)'
           : combatMode === 'ranged_rush'
             ? 'sprint chéo áp sát tiêu diệt xạ thủ'
             : combatMode === 'creeper_kite'
               ? 'đánh W-tap đẩy lùi ngắt ngòi nổ Creeper'
               : combatMode === 'mixed_peel'
                 ? 'hạ quái cận chiến trước trong khi đi ngang né tên'
-                : 'combo W-tap đẩy lùi chuẩn PvP';
+                : !loadout.hasWeapon
+                  ? loadout.hasImprovisedTool
+                    ? 'đánh tạm bằng công cụ + W-tap giữ khoảng cách'
+                    : 'đánh tay không W-tap né đòn'
+                  : 'combo W-tap đẩy lùi chuẩn PvP';
       log(
         'COMBAT',
         `Khóa mục tiêu ${targetDisplayName} (cách ${dist.toFixed(1)} block) — ${modeDesc}.`

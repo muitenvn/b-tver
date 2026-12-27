@@ -2175,19 +2175,22 @@ function createPvpSkillsController(bot, deps) {
     }
     if (hasActiveBotEffect('fire_resistance')) return false;
     const dim = String(bot.game?.dimension || '').toLowerCase();
-    if (dim.includes('nether')) return false;
+    const inNether = dim.includes('nether');
 
-    const waterBucket = findItemByName(bot, 'water_bucket');
-    if (!waterBucket) return false;
+    const waterBucket = !inNether ? findItemByName(bot, 'water_bucket') : null;
+    const powderBucket = !waterBucket ? findItemByName(bot, 'powder_snow_bucket') : null;
+    const chosenBucket = waterBucket || powderBucket;
+    if (!chosenBucket) return false;
+    const chosenBucketName = chosenBucket.name;
 
     fireExtinguishBusy = true;
     lastFireExtinguishAt = now;
     try {
       if (typeof setManualLookLock === 'function') setManualLookLock(true);
-      if (waterBucket.slot >= 36 && waterBucket.slot <= 44 && typeof bot.setQuickBarSlot === 'function') {
-        bot.setQuickBarSlot(waterBucket.slot - 36);
+      if (chosenBucket.slot >= 36 && chosenBucket.slot <= 44 && typeof bot.setQuickBarSlot === 'function') {
+        bot.setQuickBarSlot(chosenBucket.slot - 36);
       } else if (typeof bot.equip === 'function') {
-        await bot.equip(waterBucket, 'hand');
+        await bot.equip(chosenBucket, 'hand');
       }
 
       const yaw = bot.entity?.yaw || 0;
@@ -2212,14 +2215,19 @@ function createPvpSkillsController(bot, deps) {
           x: Math.floor(livePos.x),
           y: Math.floor(livePos.y),
           z: Math.floor(livePos.z),
-          bucketType: 'water_bucket',
+          bucketType: chosenBucketName,
           placedAt,
           landedAt: placedAt,
           attempts: 0,
         };
       }
       invCacheAt = 0;
-      log('PVP', 'Đang bị cháy trong PvP — xả nhanh xô nước dập lửa và lên lịch múc lại xô!');
+      log(
+        'PVP',
+        chosenBucketName === 'powder_snow_bucket'
+          ? 'Đang bị cháy (không có xô nước) — xả nhanh xô tuyết bột dập lửa và lên lịch múc lại xô!'
+          : 'Đang bị cháy trong PvP — xả nhanh xô nước dập lửa và lên lịch múc lại xô!'
+      );
       return true;
     } catch {
       return false;
@@ -2490,8 +2498,8 @@ function createPvpSkillsController(bot, deps) {
           if (!inNether && findItemByName(bot, 'water_bucket')) return true;
           return false;
         },
-        hardMaxMs: 6500,
-        maxAttempts: 2,
+        hardMaxMs: cutter ? 6500 : 2400,
+        maxAttempts: cutter ? 2 : 1,
       });
       if (digRes.aborted) {
         log('PVP', 'Đã rời khỏi mạng nhện — tự động hủy thao tác đập mạng nhện để quay lại giao tranh!');
@@ -2500,6 +2508,9 @@ function createPvpSkillsController(bot, deps) {
       if (digRes.broken) {
         log('PVP', `Dính mạng nhện (không có xô nước) — đã phá sạch bằng ${cutter ? cutter.name : 'tay'}!`);
         return true;
+      }
+      if (!cutter) {
+        log('PVP', 'Thiếu xô nước, kiếm và kéo khi kẹt mạng nhện — dừng đập tay để tránh đứng yên chịu đòn!');
       }
       return false;
     } catch {
@@ -3043,6 +3054,9 @@ function createPvpSkillsController(bot, deps) {
       }
 
       // === CÁCH 4: BỊ ĐẬY NẮP KÍN ĐẦU HOẶC KHÔNG CÓ BLOCK & XÔ NƯỚC -> ĐẬP XUYÊN KHỐI MỀM NHẤT ĐỂ THOÁT! ===
+      if (!waterBucket && !pillarItem) {
+        log('PVP', 'Thiếu cả xô nước lẫn block để leo hố — chuyển sang đập xuyên khối mềm nhất để thoát!');
+      }
       const digCandidates = [];
       const evalDigCandidate = (blk, priorityBonus) => {
         if (!blk || !blk.name || isPassableBlock(blk) || isWaterBlock(blk)) return;
@@ -5353,7 +5367,7 @@ function createPvpSkillsController(bot, deps) {
     const invItems = getInvItemsCached(now);
     const hasPearl = Boolean(findItemInCachedList(invItems, 'ender_pearl'));
 
-    // 0c. KỸ NĂNG PvP CƠ BẢN 1 (CHỈ PvP): Dính mạng nhện -> xả xô nước rửa trôi ngay (và tự múc lại xô)!
+    // 0c. KỸ NĂNG PvP CƠ BẢN 1 (CHỈ PvP): Dính mạng nhện -> xả xô nước rửa trôi; thiếu nước & kiếm/kéo -> ưu tiên ném Pearl thoát nếu nguy cấp!
     if (
       isPlayerTarget &&
       skillConfig.cobweb &&
@@ -5362,6 +5376,16 @@ function createPvpSkillsController(bot, deps) {
       now - lastCobwebEscapeAt >= 650 &&
       findTrappingCobweb(pos)
     ) {
+      const inNetherNow = String(bot.game?.dimension || '').toLowerCase().includes('nether');
+      const hasWaterNow = !inNetherNow && Boolean(findItemInCachedList(invItems, 'water_bucket'));
+      const hasCutterNow = invItems.some((it) => it && it.name && (it.name.endsWith('_sword') || it.name === 'shears'));
+      if (!hasWaterNow && !hasCutterNow && hasPearl && skillConfig.pearl && (health <= 14 || dist <= 5.5) && now - lastPearlAt >= 2800) {
+        cancelBowCharge(false);
+        void tryPearlEscapeAsync(target?.position || null, now, {
+          reason: 'thoát mạng nhện khi thiếu xô nước, kiếm và kéo',
+        });
+        return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
+      }
       cancelBowCharge(false);
       void tryEscapeCobwebWithWaterAsync(now);
       return { handledMovement: true, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
@@ -5380,7 +5404,11 @@ function createPvpSkillsController(bot, deps) {
       return { handledMovement: false, wantMaceSmash: false, wantAxeBreak: false, wantCritJump: false, handUtilityBusy: true };
     }
 
-    // 0c3. DẬP LỬA BẰNG XÔ NƯỚC TRONG PvP (Overworld/End, không có Kháng Lửa -> xả nước dập lửa rồi tự múc lại xô!)
+    // 0c3. DẬP LỬA BẰNG XÔ NƯỚC (hoặc Xô tuyết bột dự phòng kể cả ở Nether) TRONG PvP!
+    const inNetherForFire = String(bot.game?.dimension || '').toLowerCase().includes('nether');
+    const hasExtinguishBucket =
+      (!inNetherForFire && Boolean(findItemInCachedList(invItems, 'water_bucket'))) ||
+      Boolean(findItemInCachedList(invItems, 'powder_snow_bucket'));
     if (
       isPlayerTarget &&
       !clutchBusy &&
@@ -5393,8 +5421,7 @@ function createPvpSkillsController(bot, deps) {
       health <= 14 &&
       !hasActiveBotEffect('fire_resistance') &&
       now - lastFireExtinguishAt >= 4500 &&
-      !String(bot.game?.dimension || '').toLowerCase().includes('nether') &&
-      Boolean(findItemInCachedList(invItems, 'water_bucket'))
+      hasExtinguishBucket
     ) {
       cancelBowCharge(false);
       void tryExtinguishFireWithWaterAsync(now);
@@ -5569,11 +5596,18 @@ function createPvpSkillsController(bot, deps) {
           cancelBowCharge(false);
           void tryAnchorPvpAsync(target, now, anchorSpotNow);
         } else {
-          // 3e2. Ninja Bridge PvP (CHỈ PvP với người chơi — tính 1 lần duy nhất mỗi tick!)
-          const ninjaOpp =
-            isPlayerTarget && skillConfig.ninja && dist >= 3.2 && dist <= 24 && now - lastNinjaBridgeAt >= 450
-              ? detectPvpNinjaBridgeOpportunity(pos, target)
-              : null;
+          // 3e2. Ninja Bridge PvP (CHỈ PvP với người chơi — bỏ qua quét tốn CPU ngay nếu hết sạch block!)
+          const hasAnyBridgeBlock = Boolean(
+            isPlayerTarget &&
+            skillConfig.ninja &&
+            dist >= 3.2 &&
+            dist <= 24 &&
+            now - lastNinjaBridgeAt >= 450 &&
+            findEscapePillarBlock(bot)
+          );
+          const ninjaOpp = hasAnyBridgeBlock
+            ? detectPvpNinjaBridgeOpportunity(pos, target)
+            : null;
           if (ninjaOpp) {
             cancelBowCharge(false);
             void tryPvpNinjaBridgeAsync(target, ninjaOpp, now);
