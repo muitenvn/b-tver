@@ -492,6 +492,9 @@ if (process.stdin) {
               command: cmdText,
               message: res?.message || null,
               error: res?.error || null,
+              items: Array.isArray(res?.items) ? res.items : undefined,
+              lines: Array.isArray(res?.lines) ? res.lines : undefined,
+              data: res?.data ?? undefined,
               state: stateNow,
             });
             if (typeof activeModStateEmitter === 'function') {

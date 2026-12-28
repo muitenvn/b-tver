@@ -3289,6 +3289,38 @@ function createPvpSkillsController(bot, deps) {
       });
     }
 
+    async function smoothTurnLook(targetYaw, targetPitch, opts = {}) {
+      const startYaw = typeof bot.entity?.yaw === 'number' ? bot.entity.yaw : targetYaw;
+      const startPitch = typeof bot.entity?.pitch === 'number' ? bot.entity.pitch : targetPitch;
+      const dYaw = normalizeAngle(targetYaw - startYaw);
+      const dPitch = targetPitch - startPitch;
+      const maxDelta = Math.max(Math.abs(dYaw), Math.abs(dPitch));
+      const stepMs = opts.stepMs ?? 20;
+      const minSteps = opts.minSteps ?? 2;
+      const maxSteps = opts.maxSteps ?? 5;
+      const steps =
+        maxDelta < 0.08
+          ? 1
+          : Math.max(minSteps, Math.min(maxSteps, Math.ceil(maxDelta / 0.68)));
+
+      for (let s = 1; s <= steps; s++) {
+        if (!isAlive() || isShuttingDown() || !bot.entity) break;
+        // Đường cong giảm tốc (ease-out) giống tay chuột người chơi thật khi quay đầu
+        const rawT = s / steps;
+        const easeT = 1 - (1 - rawT) * (1 - rawT);
+        const curY = normalizeAngle(startYaw + dYaw * easeT);
+        const curP = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, startPitch + dPitch * easeT));
+        setLookTarget(curY, curP);
+        if (typeof bot.look === 'function') {
+          await bot.look(curY, curP, s === steps).catch(() => {});
+        }
+        flushServerLookPacket(curY, curP);
+        if (s < steps) {
+          await new Promise((r) => setTimeout(r, stepMs));
+        }
+      }
+    }
+
     function computeSideFaceAim(livePos, ax, az) {
       const faceX = ax + 0.5 + dirX * 0.5;
       const faceY = floorY + 0.52;
@@ -3297,9 +3329,12 @@ function createPvpSkillsController(bot, deps) {
       const fdy = faceY - (livePos.y + 1.27);
       const fdz = faceZ - livePos.z;
       const fHoriz = Math.max(0.06, Math.hypot(fdx, fdz));
+      // Độ lệch tay chuột cực nhỏ (±0.024 rad) để không khóa pixel giống robot
+      const jitterYaw = (Math.random() - 0.5) * 0.048;
+      const jitterPitch = (Math.random() - 0.5) * 0.036;
       return {
-        yaw: Math.atan2(-fdx, -fdz),
-        pitch: Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(fdy, fHoriz))),
+        yaw: normalizeAngle(Math.atan2(-fdx, -fdz) + jitterYaw),
+        pitch: Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(fdy, fHoriz) + jitterPitch)),
       };
     }
 
@@ -3368,15 +3403,29 @@ function createPvpSkillsController(bot, deps) {
         bot.setControlState('left', false);
         bot.setControlState('right', false);
 
-        // Ngắm sẵn mặt bên khi đang lùi tới mép (tránh khựng 2 nhịp tick chờ xoay đầu sau khi dừng)
+        // Ở khối đầu tiên: chạy thẳng (đứng) ra gần mép khe hở trước rồi MỚI quay người 180° cúi xuống đặt block!
+        const forwardGapYaw = normalizeAngle(Math.atan2(-dirX, -dirZ));
         if (step === 0) {
-          setLookTarget(backYaw, approachPitch);
-          if (typeof bot.look === 'function') {
-            await bot.look(backYaw, approachPitch, true).catch(() => {});
+          const initCoord = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
+          const initDistToEdge = (edgeCoord - initCoord) * dirSign;
+          if (initDistToEdge > 0.34) {
+            await smoothTurnLook(forwardGapYaw, -0.22, { stepMs: 18, minSteps: 2, maxSteps: 3 });
+            bot.setControlState('sneak', false);
+            bot.setControlState('forward', true);
+            const runStart = Date.now();
+            while (Date.now() - runStart < 280) {
+              if (!isAlive() || isShuttingDown() || !bot.entity?.position || !bot.entity.onGround) break;
+              const c = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
+              if ((edgeCoord - c) * dirSign <= 0.32) break;
+              await new Promise((r) => setTimeout(r, 14));
+            }
+            bot.setControlState('forward', false);
           }
+          // Quay người mượt ~180° + cúi nhìn xuống mặt bên của khối tựa
+          await smoothTurnLook(backYaw, approachPitch, { stepMs: 22, minSteps: 3, maxSteps: 5 });
         }
 
-        // PHA 1 — ĐỨNG LÙI NHANH (sneak = false) tới sát ngưỡng 0.19 block trước mép
+        // PHA 1 — ĐỨNG LÙI NHANH (sneak = false) tới sát ngưỡng 0.20 block trước mép
         const curCoord1 = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
         const distToEdge1 = (edgeCoord - curCoord1) * dirSign;
         if (distToEdge1 > 0.20) {
@@ -3391,7 +3440,7 @@ function createPvpSkillsController(bot, deps) {
           }
         }
 
-        // PHA 2 — NHÁY NGỒI (TAP-SNEAK) ĐÚNG MÉP: vừa chạm ngưỡng overhang (>= 0.12) là dừng nhịp & đặt ngay!
+        // PHA 2 — NHÁY NGỒI (TAP-SNEAK) ĐÚNG MÉP: vừa chạm ngưỡng overhang (>= 0.12) là dừng nhịp & canh mặt bên!
         bot.setControlState('sneak', true);
         bot.setControlState('back', true);
         let prevEdgeCoord = dirX !== 0 ? bot.entity.position.x : bot.entity.position.z;
@@ -3415,14 +3464,10 @@ function createPvpSkillsController(bot, deps) {
 
         if (!isAlive() || isShuttingDown() || !bot.entity?.position || !bot.entity.onGround) break;
 
-        // Xoay chính xác vào mặt bên thật từ mắt khi ngồi và đồng bộ đúng 1 tick trước khi đặt
+        // Xoay mượt (không teleport 1 tick) vào mặt bên thật từ mắt khi ngồi và chờ 1 nhịp để server ghi nhận tư thế ngồi + quay mặt
         const aim = computeSideFaceAim(bot.entity.position, anchorX, anchorZ);
-        setLookTarget(aim.yaw, aim.pitch);
-        if (typeof bot.look === 'function') {
-          await bot.look(aim.yaw, aim.pitch, true).catch(() => {});
-        }
-        flushServerLookPacket(aim.yaw, aim.pitch);
-        await waitOnePhysicsTick(25);
+        await smoothTurnLook(aim.yaw, aim.pitch, { stepMs: 18, minSteps: 2, maxSteps: 3 });
+        await waitOnePhysicsTick(35);
         flushServerLookPacket(aim.yaw, aim.pitch);
 
         const freshBlock = findPlaceableBlock(bot, { allowGravity: false });
@@ -3432,11 +3477,19 @@ function createPvpSkillsController(bot, deps) {
           await waitOnePhysicsTick(25);
         }
 
-        // Đặt vào mặt bên thật + chờ xác nhận tức thì qua sự kiện blockUpdate (tối đa 145ms)
+        // Đặt vào mặt bên thật + vung tay rõ ràng + chờ xác nhận blockUpdate (tối đa 150ms)
         await placeFaceFastNoHang(anchorBlk, faceVec, 150, { forceLook: 'ignore' });
-        let confirmed = await waitSolidConfirmFast(nextX, floorY, nextZ, 145);
+        if (typeof bot._genericPlace !== 'function' && typeof bot.swingArm === 'function') {
+          try { bot.swingArm('right'); } catch { /* ignore */ }
+        }
+        let confirmed = await waitSolidConfirmFast(nextX, floorY, nextZ, 150);
         if (!confirmed && isAlive() && !isShuttingDown()) {
+          const retryAim = computeSideFaceAim(bot.entity.position, anchorX, anchorZ);
+          await smoothTurnLook(retryAim.yaw, retryAim.pitch, { stepMs: 16, minSteps: 1, maxSteps: 2 });
           await placeFaceFastNoHang(anchorBlk, faceVec, 140, { forceLook: 'ignore' });
+          if (typeof bot._genericPlace !== 'function' && typeof bot.swingArm === 'function') {
+            try { bot.swingArm('right'); } catch { /* ignore */ }
+          }
           confirmed = await waitSolidConfirmFast(nextX, floorY, nextZ, 155);
         }
 
@@ -3452,12 +3505,12 @@ function createPvpSkillsController(bot, deps) {
         anchorX = nextX;
         anchorZ = nextZ;
 
-        // PHA 3 — UN-SNEAK TỨC THÌ & GIỮ ĐÀ LÙI LIỀN MẠCH sang ngưỡng đặt của khối kế tiếp!
+        // PHA 3 — Giữ ngồi ~1 nhịp cực ngắn cho tự nhiên rồi mới đứng dậy lùi nối tiếp sang khối kế!
+        await new Promise((r) => setTimeout(r, 26));
         bot.setControlState('sneak', false);
-        setLookTarget(backYaw, approachPitch);
+        await smoothTurnLook(backYaw, approachPitch, { stepMs: 16, minSteps: 1, maxSteps: 2 });
         bot.setControlState('back', true);
 
-        // Chờ tới gần tâm khối mới rồi nối thẳng sang nhịp kế tiếp (không thả phím lùi giữa các khối!)
         const newCenter = dirX !== 0 ? anchorX + 0.5 : anchorZ + 0.5;
         const stepStart = Date.now();
         while (Date.now() - stepStart < 175) {
@@ -3469,8 +3522,13 @@ function createPvpSkillsController(bot, deps) {
       }
       bot.setControlState('back', false);
 
-      if (placedCount > 0) {
-        log('PVP', `Ninja Bridge (nháy ngồi chuẩn mép): đã nối liền ${placedCount} block áp sát đối thủ!`);
+      // Xong cầu -> quay đầu mượt lại phía trước hướng đối thủ thay vì giật 180° trong 1 tick!
+      if (placedCount > 0 && isAlive() && !isShuttingDown() && target?.position && bot.entity?.position) {
+        const dxEnd = target.position.x - bot.entity.position.x;
+        const dzEnd = target.position.z - bot.entity.position.z;
+        const targetYaw = Math.atan2(-dxEnd, -dzEnd);
+        await smoothTurnLook(targetYaw, 0.0, { stepMs: 18, minSteps: 2, maxSteps: 4 });
+        log('PVP', `Ninja Bridge (chạy tới mép, quay người mượt, nháy ngồi): đã nối ${placedCount} block áp sát đối thủ!`);
       }
       return placedCount > 0;
     } catch {

@@ -313,12 +313,64 @@ async function placeFaceFastNoHang(bot, refBlock, faceVec, timeoutMs = 300, forc
         bot.placeBlock(refBlock, vec),
         new Promise((_, reject) => setTimeout(() => reject(new Error('place_timeout')), timeoutMs)),
       ]);
+      if (typeof bot.swingArm === 'function') {
+        try { bot.swingArm('right'); } catch { /* ignore */ }
+      }
       return true;
     }
   } catch {
     return false;
   }
   return false;
+}
+
+/**
+ * Quay đầu mượt theo đường cong giảm tốc (ease-out) qua nhiều khung ngắn thay vì giật 180° trong 1 tick.
+ */
+async function smoothLookAngles(bot, targetYaw, targetPitch, opts = {}) {
+  if (!bot || !bot.entity || typeof bot.look !== 'function') return;
+  const startYaw = typeof bot.entity.yaw === 'number' ? bot.entity.yaw : targetYaw;
+  const startPitch = typeof bot.entity.pitch === 'number' ? bot.entity.pitch : targetPitch;
+  const dYaw = normalizeAngle(targetYaw - startYaw);
+  const dPitch = targetPitch - startPitch;
+  const maxDelta = Math.max(Math.abs(dYaw), Math.abs(dPitch));
+  const stepMs = opts.stepMs ?? 20;
+  const minSteps = opts.minSteps ?? 2;
+  const maxSteps = opts.maxSteps ?? 5;
+  const steps =
+    maxDelta < 0.08
+      ? 1
+      : Math.max(minSteps, Math.min(maxSteps, Math.ceil(maxDelta / 0.68)));
+
+  for (let s = 1; s <= steps; s++) {
+    if (!bot.entity) break;
+    const rawT = s / steps;
+    const easeT = 1 - (1 - rawT) * (1 - rawT);
+    const curY = normalizeAngle(startYaw + dYaw * easeT);
+    const curP = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, startPitch + dPitch * easeT));
+    await bot.look(curY, curP, s === steps).catch(() => {});
+    if (typeof opts.onLookStep === 'function') {
+      opts.onLookStep(curY, curP);
+    }
+    if (s < steps) {
+      await sleep(stepMs);
+    }
+  }
+}
+
+async function smoothLookAtPoint(bot, point, opts = {}) {
+  if (!bot || !bot.entity?.position || !point) return;
+  const pos = bot.entity.position;
+  const eyeOffset = opts.sneaking ? 1.27 : 1.62;
+  const jitterYaw = opts.jitter ? (Math.random() - 0.5) * 0.044 : 0;
+  const jitterPitch = opts.jitter ? (Math.random() - 0.5) * 0.032 : 0;
+  const dx = point.x - pos.x;
+  const dy = point.y - (pos.y + eyeOffset);
+  const dz = point.z - pos.z;
+  const horiz = Math.max(0.05, Math.hypot(dx, dz));
+  const yaw = normalizeAngle(Math.atan2(-dx, -dz) + jitterYaw);
+  const pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(dy, horiz) + jitterPitch));
+  await smoothLookAngles(bot, yaw, pitch, opts);
 }
 
 /**
@@ -963,10 +1015,16 @@ function createBlockPlacer(bot, deps) {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         if (!isAlive() || isShuttingDown()) break;
         const sup = supports[attempt % supports.length];
-        if (typeof bot.lookAt === 'function') {
-          await bot.lookAt(sup.faceCenter, true).catch(() => {});
-        }
-        const ok = await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 300, true);
+        await smoothLookAtPoint(bot, sup.faceCenter, {
+          sneaking: useSneak,
+          jitter: true,
+          stepMs: 18,
+          minSteps: 2,
+          maxSteps: 4,
+          onLookStep: setLookTarget,
+        });
+        await waitAfterPhysicsTick(bot, 24);
+        const ok = await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 300, 'ignore');
         confirmed = await waitForSolidBlockAt(bot, tx, ty, tz, confirmTimeoutMs);
         if (confirmed) break;
         if (ok) {
@@ -1023,9 +1081,12 @@ function createBlockPlacer(bot, deps) {
       await equipBlockFast(bot, item);
 
       const { dir, gapCells } = opportunity;
+      const forwardYaw = normalizeAngle(dir.yaw);
+      const backYaw = normalizeAngle(Math.atan2(dir.dx, dir.dz));
+      const dirSign = dir.dx !== 0 ? dir.dx : dir.dz;
       let anchorPos = { ...opportunity.anchor };
 
-      log('BUILD', `Dùng ${item.name} bắc cầu Ninja ${gapCells.length} khối vượt khe hở...`);
+      log('BUILD', `Dùng ${item.name} bắc cầu ${gapCells.length} khối (chạy tới mép, quay người đặt thật)...`);
 
       for (let i = 0; i < gapCells.length; i++) {
         if (!isAlive() || isShuttingDown()) return false;
@@ -1041,86 +1102,122 @@ function createBlockPlacer(bot, deps) {
           return false;
         }
 
-        // Tap-sneak sát mép: chỉ giữ sneak đúng nhịp rướn qua mép và đặt khối, không ngồi lì suốt cả đoạn cầu
-        const edgeX = anchorPos.x + 0.5 + dir.dx * 0.68;
-        const edgeZ = anchorPos.z + 0.5 + dir.dz * 0.68;
-        const distToEdge = Math.hypot(edgeX - bot.entity.position.x, edgeZ - bot.entity.position.z);
-        bot.setControlState('sneak', true);
-        if (distToEdge > 0.26) {
-          const walkYaw = Math.atan2(-(edgeX - bot.entity.position.x), -(edgeZ - bot.entity.position.z));
-          await bot.look(walkYaw, -0.65, true).catch(() => {});
-          bot.setControlState('forward', true);
-          let prevPosX = bot.entity.position.x;
-          let prevPosZ = bot.entity.position.z;
-          let stalledTicks = 0;
-          const edgeDeadline = Date.now() + 300;
-          while (Date.now() < edgeDeadline && bot.entity?.position) {
-            await sleep(14);
-            const curP = bot.entity.position;
-            const rem = Math.hypot(edgeX - curP.x, edgeZ - curP.z);
-            if (rem <= 0.26) break;
-            const moved = Math.hypot(curP.x - prevPosX, curP.z - prevPosZ);
-            prevPosX = curP.x;
-            prevPosZ = curP.z;
-            if (moved < 0.012) {
-              stalledTicks++;
-              if (stalledTicks >= 2) break;
-            } else {
-              stalledTicks = 0;
+        const anchorCenter = dir.dx !== 0 ? anchorPos.x + 0.5 : anchorPos.z + 0.5;
+        const edgeCoord = anchorCenter + dirSign * 0.5;
+
+        // Ở khối đầu tiên: đứng chạy thẳng ra gần mép khe hở rồi MỚI quay người 180° cúi nhìn xuống mặt tựa!
+        if (i === 0) {
+          const curC = dir.dx !== 0 ? bot.entity.position.x : bot.entity.position.z;
+          const distFront = (edgeCoord - curC) * dirSign;
+          if (distFront > 0.34) {
+            bot.setControlState('sneak', false);
+            await smoothLookAngles(bot, forwardYaw, -0.22, { stepMs: 18, minSteps: 2, maxSteps: 3, onLookStep: setLookTarget });
+            bot.setControlState('forward', true);
+            const runDeadline = Date.now() + 300;
+            while (Date.now() < runDeadline && bot.entity?.position) {
+              await sleep(14);
+              const c = dir.dx !== 0 ? bot.entity.position.x : bot.entity.position.z;
+              if ((edgeCoord - c) * dirSign <= 0.32) break;
             }
+            bot.setControlState('forward', false);
           }
-          bot.setControlState('forward', false);
-          await sleep(15);
+          await smoothLookAngles(bot, backYaw, -1.28, { stepMs: 22, minSteps: 3, maxSteps: 5, onLookStep: setLookTarget });
         }
+
+        // Lùi ra sát mép (đứng lùi đoạn đầu, sau đó nháy ngồi đúng mép như người chơi bắc cầu Ninja!)
+        const startBackC = dir.dx !== 0 ? bot.entity.position.x : bot.entity.position.z;
+        if ((edgeCoord - startBackC) * dirSign > 0.22) {
+          bot.setControlState('sneak', false);
+          bot.setControlState('back', true);
+          const standDeadline = Date.now() + 240;
+          while (Date.now() < standDeadline && bot.entity?.position) {
+            await sleep(14);
+            const c = dir.dx !== 0 ? bot.entity.position.x : bot.entity.position.z;
+            if ((edgeCoord - c) * dirSign <= 0.22) break;
+          }
+        }
+
+        bot.setControlState('sneak', true);
+        bot.setControlState('back', true);
+        let prevBackC = dir.dx !== 0 ? bot.entity.position.x : bot.entity.position.z;
+        let stalledTicks = 0;
+        const edgeDeadline = Date.now() + 280;
+        while (Date.now() < edgeDeadline && bot.entity?.position) {
+          await sleep(14);
+          const c = dir.dx !== 0 ? bot.entity.position.x : bot.entity.position.z;
+          const overhang = (c - edgeCoord) * dirSign;
+          if (overhang >= 0.11) break;
+          if (Math.abs(c - prevBackC) < 0.008 && overhang >= 0.02) {
+            stalledTicks++;
+            if (stalledTicks >= 2) break;
+          } else {
+            stalledTicks = 0;
+          }
+          prevBackC = c;
+        }
+        bot.setControlState('back', false);
+        await waitAfterPhysicsTick(bot, 32);
 
         let confirmed = false;
         const maxAttempts = Math.max(2, Math.min(3, supports.length));
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           const sup = supports[attempt % supports.length];
-          if (typeof bot.lookAt === 'function') {
-            await bot.lookAt(sup.faceCenter, true).catch(() => {});
-          }
-          await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 280, true);
-          confirmed = await waitForSolidBlockAt(bot, cell.x, cell.y, cell.z, 160);
+          await smoothLookAtPoint(bot, sup.faceCenter, {
+            sneaking: true,
+            jitter: true,
+            stepMs: 18,
+            minSteps: 2,
+            maxSteps: 3,
+            onLookStep: setLookTarget,
+          });
+          await waitAfterPhysicsTick(bot, 22);
+          await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 280, 'ignore');
+          confirmed = await waitForSolidBlockAt(bot, cell.x, cell.y, cell.z, 165);
           if (confirmed) break;
           if (attempt + 1 < maxAttempts) {
-            await sleep(20);
+            await sleep(22);
           }
         }
         if (!confirmed) {
+          // Chưa đặt được -> giữ ngồi kéo nhẹ về khối tựa an toàn rồi dừng!
+          bot.setControlState('forward', true);
+          await sleep(95);
+          bot.setControlState('forward', false);
           recordFailure('đặt cầu thất bại', cell);
           return false;
         }
         recordSuccess();
 
-        // Đứng dậy ngay sau khi server xác nhận khối đặc để bước nhanh sang khối mới kiểu Ninja Bridge!
+        // Giữ ngồi ~1 nhịp cực ngắn cho tự nhiên rồi đứng dậy lùi sang khối mới (giữ nguyên tư thế quay lưng khi còn bắc tiếp!)
+        await sleep(26);
         bot.setControlState('sneak', false);
         anchorPos = { x: cell.x, y: cell.y, z: cell.z };
-        const nextCenterX = cell.x + 0.5;
-        const nextCenterZ = cell.z + 0.5;
-        await bot.look(dir.yaw, -0.15, true).catch(() => {});
-        bot.setControlState('forward', true);
-        const stepDeadline = Date.now() + 210;
-        while (Date.now() < stepDeadline && bot.entity?.position) {
-          await sleep(14);
-          if (Math.hypot(nextCenterX - bot.entity.position.x, nextCenterZ - bot.entity.position.z) <= 0.34) {
-            break;
+        if (i + 1 < gapCells.length) {
+          await smoothLookAngles(bot, backYaw, -1.28, { stepMs: 16, minSteps: 1, maxSteps: 2, onLookStep: setLookTarget });
+          const nextCenter = dir.dx !== 0 ? cell.x + 0.5 : cell.z + 0.5;
+          bot.setControlState('back', true);
+          const stepDeadline = Date.now() + 210;
+          while (Date.now() < stepDeadline && bot.entity?.position) {
+            await sleep(14);
+            const c = dir.dx !== 0 ? bot.entity.position.x : bot.entity.position.z;
+            if ((c - nextCenter) * dirSign >= -0.08) break;
           }
+          bot.setControlState('back', false);
         }
-        bot.setControlState('forward', false);
       }
 
-      // Bước hẳn sang bờ bên kia rồi nhả sneak
-      await bot.look(dir.yaw, 0, true).catch(() => {});
+      // Bắc xong hết -> quay đầu mượt về phía trước rồi bước thẳng sang bờ bên kia!
+      await smoothLookAngles(bot, forwardYaw, -0.1, { stepMs: 20, minSteps: 2, maxSteps: 4, onLookStep: setLookTarget });
       bot.setControlState('sneak', false);
       bot.setControlState('forward', true);
-      await sleep(140);
+      await sleep(170);
       bot.setControlState('forward', false);
 
-      setLookTarget(dir.yaw, 0);
+      setLookTarget(forwardYaw, 0);
       return true;
     } catch (err) {
       bot.setControlState('forward', false);
+      bot.setControlState('back', false);
       bot.setControlState('sneak', false);
       recordFailure(err?.message || 'bridge error');
       return false;
@@ -1128,6 +1225,7 @@ function createBlockPlacer(bot, deps) {
       try {
         bot.setControlState('sneak', false);
         bot.setControlState('forward', false);
+        bot.setControlState('back', false);
       } catch {
         // ignore
       }
@@ -1192,10 +1290,16 @@ function createBlockPlacer(bot, deps) {
       const maxAttempts = Math.max(2, Math.min(3, supports.length));
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const sup = supports[attempt % supports.length];
-        if (typeof bot.lookAt === 'function') {
-          await bot.lookAt(sup.faceCenter, true).catch(() => {});
-        }
-        await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 300, true);
+        await smoothLookAtPoint(bot, sup.faceCenter, {
+          sneaking: false,
+          jitter: true,
+          stepMs: 18,
+          minSteps: 2,
+          maxSteps: 3,
+          onLookStep: setLookTarget,
+        });
+        await waitAfterPhysicsTick(bot, 22);
+        await placeFaceFastNoHang(bot, sup.refBlock, sup.faceVec, 300, 'ignore');
         confirmed = await waitForSolidBlockAt(bot, opportunity.stepPos.x, opportunity.stepPos.y, opportunity.stepPos.z, 180);
         if (confirmed) break;
         if (attempt + 1 < maxAttempts) {
@@ -1210,7 +1314,7 @@ function createBlockPlacer(bot, deps) {
       recordSuccess();
       log('BUILD', `Đã đặt nhanh 1 khối ${item.name} làm bậc đệm vượt vách cao 2 khối.`);
 
-      await bot.look(opportunity.dir.yaw, -0.1, true).catch(() => {});
+      await smoothLookAngles(bot, opportunity.dir.yaw, -0.1, { stepMs: 18, minSteps: 2, maxSteps: 3, onLookStep: setLookTarget });
       bot.setControlState('forward', true);
       bot.setControlState('jump', true);
       await sleep(300);
