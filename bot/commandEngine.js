@@ -52,6 +52,11 @@ function isSamePlayerName(a, b) {
   return Boolean(ka && kb && ka === kb);
 }
 
+function sanitizePlayerNameToken(raw) {
+  const clean = String(raw || '').trim();
+  return PLAYER_NAME_REGEX.test(clean) ? clean : '';
+}
+
 // Danh mục lệnh nguồn duy nhất (Single Source of Truth) cho Bot, !help và GET /api/mod/commands
 const COMMAND_REGISTRY = [
   // --- DI CHUYỂN & DỊCH CHUYỂN (movement) ---
@@ -69,9 +74,16 @@ const COMMAND_REGISTRY = [
   { name: 'tpcancel', aliases: ['huytpa'], category: 'movement', syntax: '!tpcancel', description: 'Hủy yêu cầu /tpa đang chờ (/tpacancel).', apiSupported: true, adminOnly: false },
   { name: 'ngoi', aliases: ['crouch'], category: 'movement', syntax: '!ngoi', description: 'Bật/tắt tư thế ngồi (Shift).', apiSupported: true, adminOnly: false },
   { name: 'nhay', aliases: ['jump'], category: 'movement', syntax: '!nhay', description: 'Nhảy lên 1 nhịp.', apiSupported: true, adminOnly: false },
+  { name: 'pos', aliases: ['toadohientai', 'loc', 'where'], category: 'movement', syntax: '!pos', description: 'Xem tọa độ X Y Z, chiều không gian, góc nhìn và trả JSON qua API.', apiSupported: true, adminOnly: false },
+  { name: 'look', aliases: ['nhin', 'face'], category: 'movement', syntax: '!look <bac|nam|dong|tay|tên_người|x y z>', description: 'Xoay mặt nhìn theo hướng la bàn, người chơi hoặc tọa độ.', apiSupported: true, adminOnly: false },
+  { name: 'circle', aliases: ['quayvong', 'orbit'], category: 'movement', syntax: '!circle [tên|bán_kính|off]', description: 'Đi vòng tròn quanh mục tiêu hoặc vị trí neo.', apiSupported: true, adminOnly: false },
+  { name: 'back', aliases: ['quaylai', 'prevpos'], category: 'movement', syntax: '!back', description: 'Quay lại tọa độ gần nhất trước khi di chuyển/dịch chuyển.', apiSupported: true, adminOnly: false },
+  { name: 'sprint', aliases: ['chaynhanh'], category: 'movement', syntax: '!sprint [on|off]', description: 'Bật/tắt trạng thái chạy nhanh (sprint) thủ công.', apiSupported: true, adminOnly: false },
+  { name: 'spawn', aliases: ['vespawn'], category: 'movement', syntax: '!spawn', description: 'Gửi lệnh /spawn lên server và đứng yên chờ dịch chuyển.', apiSupported: true, adminOnly: false },
+  { name: 'warp', aliases: ['dichchuyen'], category: 'movement', syntax: '!warp <tên_warp>', description: 'Gửi lệnh /warp <tên_warp> lên server (chỉ admin/chủ).', apiSupported: true, adminOnly: true },
 
   // --- THU THẬP, FARM & SINH TỒN (survival) ---
-  { name: 'dao', aliases: ['mine', 'lay'], category: 'survival', syntax: '!dao <block> [số_lượng] [người_nhận]', description: 'Tìm (kèm radar tia xa 84 block) và đào block, đủ số tự giao.', apiSupported: true, adminOnly: false },
+  { name: 'dao', aliases: ['mine', 'lay'], category: 'survival', syntax: '!dao <block> [số_lượng] [người_nhận]', description: 'Tìm (kèm radar 32 tia xa 96 block) và đào block, đủ số tự giao.', apiSupported: true, adminOnly: false },
   { name: 'chop', aliases: ['chatgo', 'dongcay', 'tree'], category: 'survival', syntax: '!chop [loại_gỗ] [số_lượng]', description: 'Tự chọn loại gỗ gần nhất (hoặc chỉ định) và đi chặt cây.', apiSupported: true, adminOnly: false },
   { name: 'farm', aliases: ['trong', 'thuhoach', 'harvest'], category: 'survival', syntax: '!farm [crop|block] [số_lượng]', description: 'Thu hoạch nông sản chín và trồng lại (hoặc đào block nếu truyền ID block).', apiSupported: true, adminOnly: false },
   { name: 'hunt', aliases: ['san', 'sanquai', 'killmob'], category: 'survival', syntax: '!hunt [tên_mob|hostile|off]', description: 'Săn quái hoặc động vật quanh đây (bỏ trống sẽ săn hostile).', apiSupported: true, adminOnly: false },
@@ -82,6 +94,13 @@ const COMMAND_REGISTRY = [
   { name: 'sleep', aliases: ['ngu', 'bed'], category: 'survival', syntax: '!sleep', description: 'Tìm giường gần nhất và đi ngủ khi trời tối hoặc mưa giông.', apiSupported: true, adminOnly: false },
   { name: 'respawn', aliases: ['hoisinh'], category: 'survival', syntax: '!respawn', description: 'Gửi yêu cầu hồi sinh lại nếu nhân vật đang chết.', apiSupported: true, adminOnly: false },
   { name: 'afk', aliases: ['treo'], category: 'survival', syntax: '!afk [on|off]', description: 'Bật/tắt chế độ AFK an toàn (giữ chỗ, cử động nhẹ chống kick).', apiSupported: true, adminOnly: false },
+  { name: 'tunnel', aliases: ['daoham', 'duongham'], category: 'survival', syntax: '!tunnel [bac|nam|dong|tay] [dài]', description: 'Đào hầm thẳng 1x2 theo hướng chỉ định hoặc hướng đang nhìn.', apiSupported: true, adminOnly: false },
+  { name: 'pillar', aliases: ['len', 'xaycot'], category: 'survival', syntax: '!pillar [số_block]', description: 'Nhảy lên và đặt block dưới chân để leo cao (mặc định 3, tối đa 16).', apiSupported: true, adminOnly: false },
+  { name: 'scan', aliases: ['quet', 'find', 'radar'], category: 'survival', syntax: '!scan <tên_block> [bán_kính]', description: 'Quét vị trí block gần nhất và trả danh sách tọa độ qua API.', apiSupported: true, adminOnly: false },
+  { name: 'plant', aliases: ['gieo', 'gieohat'], category: 'survival', syntax: '!plant [loại_hạt|số_lượng]', description: 'Gieo hạt giống/mầm cây lên đất trồng quanh bot.', apiSupported: true, adminOnly: false },
+  { name: 'use', aliases: ['bam', 'interact', 'rightclick'], category: 'survival', syntax: '!use [x y z]', description: 'Dùng/nhấp phải vật phẩm trên tay hoặc tương tác block phía trước/tọa độ.', apiSupported: true, adminOnly: false },
+  { name: 'attack_mob', aliases: ['danhquai'], category: 'survival', syntax: '!attack_mob [on|off]', description: 'Bật/tắt chế độ tự động đánh quái (enableMobCombat).', apiSupported: true, adminOnly: true },
+  { name: 'wander', aliases: ['langthang'], category: 'survival', syntax: '!wander [on|off]', description: 'Bật/tắt chế độ tự đi lang thang (enableWander).', apiSupported: true, adminOnly: true },
 
   // --- TÚI ĐỒ & GIAO NHẬN (inventory) ---
   { name: 'tui', aliases: ['inv', 'do', 'inventory'], category: 'inventory', syntax: '!tui', description: 'Báo cáo túi đồ qua chat và trả JSON chi tiết (items, armor, ô đã dùng).', apiSupported: true, adminOnly: false },
@@ -91,6 +110,12 @@ const COMMAND_REGISTRY = [
   { name: 'an', aliases: ['eat', 'hoimau', 'heal'], category: 'inventory', syntax: '!an', description: 'Ăn thức ăn hoặc Táo vàng để hồi máu và độ đói ngay.', apiSupported: true, adminOnly: false },
   { name: 'macdo', aliases: ['equip', 'gear'], category: 'inventory', syntax: '!macdo', description: 'Tự động mặc giáp, vũ khí và đồ tay phụ mạnh nhất.', apiSupported: true, adminOnly: false },
   { name: 'totem', aliases: ['tayphu', 'offhand'], category: 'inventory', syntax: '!totem', description: 'Ưu tiên cầm ngay Totem of Undying lên tay phụ.', apiSupported: true, adminOnly: false },
+  { name: 'cam', aliases: ['holditem', 'tay', 'equipitem'], category: 'inventory', syntax: '!cam <tên_vật_phẩm>', description: 'Cầm đúng vật phẩm chỉ định trong túi lên tay chính.', apiSupported: true, adminOnly: false },
+  { name: 'hotbar', aliases: ['thanhphim'], category: 'inventory', syntax: '!hotbar <1-9>', description: 'Chuyển ô thanh phím tắt (hotbar slot 1 đến 9).', apiSupported: true, adminOnly: false },
+  { name: 'give', aliases: ['dua', 'nemp'], category: 'inventory', syntax: '!give <tên_người> <vật_phẩm> [số_lượng]', description: 'Đi tới người chơi (hỗ trợ tên Bedrock dấu .) và ném đúng vật phẩm.', apiSupported: true, adminOnly: false },
+  { name: 'take', aliases: ['laydo', 'ruttu'], category: 'inventory', syntax: '!take <vật_phẩm|all> [số_lượng]', description: 'Mở rương/thùng gần nhất và rút vật phẩm vào túi đồ.', apiSupported: true, adminOnly: false },
+  { name: 'sort', aliases: ['sapxep', 'gopdo'], category: 'inventory', syntax: '!sort', description: 'Gộp các chồng vật phẩm rời cùng loại trong túi đồ.', apiSupported: true, adminOnly: false },
+  { name: 'swap', aliases: ['doitay', 'swapoffhand'], category: 'inventory', syntax: '!swap', description: 'Đổi chỗ vật phẩm giữa tay chính và tay phụ.', apiSupported: true, adminOnly: false },
 
   // --- CHIẾN ĐẤU & HỖ TRỢ (combat) ---
   { name: 'pvp', aliases: [], category: 'combat', syntax: '!pvp [on|off|<tên>]', description: 'Bật/tắt chế độ PvP phản công hoặc khóa mục tiêu tấn công.', apiSupported: true, adminOnly: true },
@@ -99,6 +124,7 @@ const COMMAND_REGISTRY = [
   { name: 'hove', aliases: ['baove', 'guard', 'bodyguard'], category: 'combat', syntax: '!hove [on|off|<tên>]', description: 'Chế độ hộ vệ: theo sát và tự đánh kẻ thù đụng tới chủ.', apiSupported: true, adminOnly: false },
   { name: 'assist', aliases: ['hotro', 'phu', 'giup'], category: 'combat', syntax: '!assist [tên|off]', description: 'Hỗ trợ đánh chung mục tiêu gần đồng minh/chủ (không đánh nhầm chủ).', apiSupported: true, adminOnly: false },
   { name: 'retreat', aliases: ['lui', 'rut', 'flee'], category: 'combat', syntax: '!retreat [số_block]', description: 'Rút lui khẩn cấp về hướng nhà hoặc ra xa kẻ thù.', apiSupported: true, adminOnly: false },
+  { name: 'shield', aliases: ['khien'], category: 'combat', syntax: '!shield [on|off]', description: 'Bật/tắt giơ khiên đỡ đòn (tự trang bị khiên nếu có).', apiSupported: true, adminOnly: false },
 
   // --- ĐIỀU KHIỂN, GIAO TIẾP & HỆ THỐNG (system) ---
   { name: 'dung', aliases: ['stop', 'dungyen', 'hold', 'stay', 'huy', 'cancel', 'clear_task', 'cleartask'], category: 'system', syntax: '!dung', description: 'Hủy tác vụ hiện tại và đứng yên tại chỗ (nhặt đồ dễ).', apiSupported: true, adminOnly: false },
@@ -112,6 +138,9 @@ const COMMAND_REGISTRY = [
   { name: 'xoachu', aliases: ['delowner', 'removeowner'], category: 'system', syntax: '!xoachu <tên>', description: 'Xóa chủ bot khỏi danh sách được phép ra lệnh.', apiSupported: true, adminOnly: true },
   { name: 'thoat', aliases: ['quit', 'tatbot', 'disconnect'], category: 'system', syntax: '!thoat', description: 'Ngắt kết nối bot an toàn.', apiSupported: true, adminOnly: true },
   { name: 'auth', aliases: [], category: 'system', syntax: '!auth TouchSMP [version]', description: 'Nhận diện Mod/Plugin qua tin nhắn riêng (/msg).', apiSupported: true, adminOnly: false },
+  { name: 'players', aliases: ['nguoichoi', 'online', 'list'], category: 'system', syntax: '!players', description: 'Liệt kê người chơi đang online quanh/trên server (kèm JSON).', apiSupported: true, adminOnly: false },
+  { name: 'msg', aliases: ['pm', 'whisper', 'nhan'], category: 'system', syntax: '!msg <tên_người> <nội_dung>', description: 'Gửi tin nhắn riêng (/msg) tới người chơi (hỗ trợ Bedrock .).', apiSupported: true, adminOnly: true },
+  { name: 'server', aliases: ['lenhserver', 'cmdserver', 'raw'], category: 'system', syntax: '!server </lệnh_server>', description: 'Chạy trực tiếp lệnh slash trên server (chỉ admin/chủ).', apiSupported: true, adminOnly: true },
   { name: 'help', aliases: ['hap', 'trogiup', 'huongdan', 'lenh', 'menu', 'cmd', 'commands'], category: 'system', syntax: '!help [nhóm]', description: 'Xem toàn bộ danh sách lệnh theo nhóm.', apiSupported: true, adminOnly: false },
 ];
 
@@ -127,27 +156,27 @@ const COMMAND_HELP_CATALOG = [
   {
     key: 'move',
     adminOnly: false,
-    line: '[Lệnh 1/5] Di chuyển: !di | !goto | !den | !follow | !sethome | !home | !patrol | !unstuck | !tpa | !tpaccept',
+    line: '[Lệnh 1/5] Di chuyển: !di | !goto | !den | !follow | !sethome | !home | !patrol | !unstuck | !pos | !look | !circle | !back | !sprint | !spawn | !tpa | !tpaccept',
   },
   {
     key: 'survival',
     adminOnly: false,
-    line: '[Lệnh 2/5] Farm & Sinh tồn: !dao | !chop | !farm | !hunt | !fish | !pickup | !smelt | !craft | !sleep | !respawn | !afk',
+    line: '[Lệnh 2/5] Farm & Đào: !dao | !chop | !farm | !tunnel | !pillar | !scan | !plant | !use | !hunt | !fish | !pickup | !smelt | !craft | !sleep | !respawn | !afk',
   },
   {
     key: 'items',
     adminOnly: false,
-    line: '[Lệnh 3/5] Túi & Đồ: !tui | !ve | !vutdo [item|all|tên] [số] | !catdo [all] | !an/!heal | !macdo | !totem',
+    line: '[Lệnh 3/5] Túi & Đồ: !tui | !ve | !vutdo | !catdo | !take | !give | !cam | !hotbar | !sort | !swap | !an | !macdo | !totem',
   },
   {
     key: 'core',
     adminOnly: false,
-    line: '[Lệnh 4/5] Điều khiển: !dung/!clear_task | !tiep | !hove | !assist | !retreat | !ping | !hud | !trangthai | !help',
+    line: '[Lệnh 4/5] Điều khiển: !dung | !tiep | !hove | !assist | !retreat | !shield | !players | !ping | !hud | !trangthai | !help',
   },
   {
     key: 'pvp',
     adminOnly: true,
-    line: '[Lệnh 5/5] PvP & Quản trị: !chat <nội_dung|/lệnh> | !pvp | !danh | !kieupvp | !caidat | !themchu | !xoachu | !thoat',
+    line: '[Lệnh 5/5] PvP & Quản trị: !chat | !msg | !server | !warp | !attack_mob | !wander | !pvp | !danh | !kieupvp | !caidat | !themchu | !xoachu | !thoat',
   },
 ];
 
@@ -465,6 +494,28 @@ function parseCommandText(rawInput, context = {}) {
       return { ok: false, error: 'Thiếu nội dung chat. Dùng: !chat <nội_dung> hoặc !chat /tpa <tên>' };
     }
     return { ok: true, action: 'raw_chat', text: text.slice(0, 256) };
+  }
+
+  // Gửi tin nhắn riêng (!msg <tên_người_chơi> <nội_dung>) — hỗ trợ tên Bedrock có dấu chấm
+  const rawMsgMatch = trimmed.match(/^[!/]?(?:msg|pm|whisper|nhan)(?:\s+(\S+)(?:\s+([\s\S]*))?)?$/i);
+  if (rawMsgMatch && /^[!/]?(?:msg|pm|whisper|nhan)(?:\s|$)/i.test(trimmed)) {
+    const targetPlayer = sanitizePlayerNameToken(rawMsgMatch[1] || '');
+    const text = String(rawMsgMatch[2] || '').trim();
+    if (!targetPlayer || !text) {
+      return { ok: false, error: 'Cú pháp: !msg <tên_người_chơi> <nội_dung>' };
+    }
+    return { ok: true, action: 'msg', targetPlayer, text: text.slice(0, 200) };
+  }
+
+  // Chạy trực tiếp lệnh slash server (!server </lệnh>)
+  const rawServerMatch = trimmed.match(/^[!/]?(?:server|lenhserver|cmdserver|raw)(?:\s+([\s\S]*))?$/i);
+  if (rawServerMatch && /^[!/]?(?:server|lenhserver|cmdserver|raw)(?:\s|$)/i.test(trimmed)) {
+    const rawCmd = String(rawServerMatch[1] || '').trim();
+    if (!rawCmd) {
+      return { ok: false, error: 'Cú pháp: !server /<lệnh_server> (ví dụ: !server /spawn)' };
+    }
+    const normalized = rawCmd.startsWith('/') ? rawCmd : `/${rawCmd}`;
+    return { ok: true, action: 'server_cmd', command: normalized.slice(0, 220) };
   }
 
   const withoutPrefix = trimmed.replace(/^[!/]+/, '').trim();
@@ -991,6 +1042,224 @@ function parseCommandText(rawInput, context = {}) {
     return { ok: true, action: 'afk', mode: 'toggle' };
   }
 
+  // 4f. Nhóm lệnh đợt 2: Di chuyển, đào, farm, túi đồ, khiên, người chơi
+  if (verb === 'pos' || verb === 'toadohientai' || verb === 'loc' || verb === 'where') {
+    return { ok: true, action: 'pos' };
+  }
+  if (verb === 'players' || verb === 'nguoichoi' || verb === 'online' || verb === 'list') {
+    return { ok: true, action: 'players' };
+  }
+  if (verb === 'back' || verb === 'quaylai' || verb === 'prevpos') {
+    return { ok: true, action: 'back' };
+  }
+  if (verb === 'spawn' || verb === 'vespawn') {
+    return { ok: true, action: 'spawn' };
+  }
+  if (verb === 'warp' || verb === 'dichchuyen') {
+    const warpName = String(tokens[1] || '').trim().toLowerCase();
+    if (!warpName || !/^[a-z0-9_\-]{1,32}$/.test(warpName)) {
+      return { ok: false, error: 'Cú pháp: !warp <tên_warp> (chữ, số, _ hoặc -).' };
+    }
+    return { ok: true, action: 'warp', warpName };
+  }
+  if (verb === 'sprint' || verb === 'chaynhanh') {
+    const arg = tokens[1] ? stripDiacriticsLower(tokens[1]) : 'toggle';
+    if (arg === 'on' || arg === 'bat' || arg === '1') return { ok: true, action: 'sprint', mode: 'on' };
+    if (arg === 'off' || arg === 'tat' || arg === '0') return { ok: true, action: 'sprint', mode: 'off' };
+    return { ok: true, action: 'sprint', mode: 'toggle' };
+  }
+  if (verb === 'shield' || verb === 'khien') {
+    const arg = tokens[1] ? stripDiacriticsLower(tokens[1]) : 'toggle';
+    if (arg === 'on' || arg === 'bat' || arg === '1') return { ok: true, action: 'shield', mode: 'on' };
+    if (arg === 'off' || arg === 'tat' || arg === '0' || arg === 'stop') return { ok: true, action: 'shield', mode: 'off' };
+    return { ok: true, action: 'shield', mode: 'toggle' };
+  }
+  if (verb === 'sort' || verb === 'sapxep' || verb === 'gopdo') {
+    return { ok: true, action: 'sort' };
+  }
+  if (verb === 'swap' || verb === 'doitay' || verb === 'swapoffhand') {
+    return { ok: true, action: 'swap' };
+  }
+  if (verb === 'hotbar' || verb === 'thanhphim') {
+    const slot = parseIntStrict(tokens[1], 1, 9);
+    if (slot === null) {
+      return { ok: false, error: 'Cú pháp: !hotbar <1-9>.' };
+    }
+    return { ok: true, action: 'hotbar', slot };
+  }
+  if (verb === 'cam' || verb === 'holditem' || verb === 'tay' || verb === 'equipitem') {
+    const rawItem = normalizeBlockId(tokens[1] || '');
+    if (!rawItem || !/^[a-z0-9_]{2,48}$/.test(rawItem)) {
+      return { ok: false, error: 'Cú pháp: !cam <tên_vật_phẩm>.' };
+    }
+    return { ok: true, action: 'hold_item', itemName: rawItem };
+  }
+  if (verb === 'look' || verb === 'nhin' || verb === 'face') {
+    if (!tokens[1]) {
+      return { ok: false, error: 'Cú pháp: !look <bac|nam|dong|tay|tên_người|x y z>.' };
+    }
+    if (tokens.length >= 4) {
+      const x = parseIntStrict(tokens[1], -30000000, 30000000);
+      const y = parseIntStrict(tokens[2], -64, 320);
+      const z = parseIntStrict(tokens[3], -30000000, 30000000);
+      if (x !== null && y !== null && z !== null) {
+        return { ok: true, action: 'look', mode: 'coords', x, y, z };
+      }
+    }
+    const dirNorm = stripDiacriticsLower(tokens[1]);
+    if (DIRECTION_MAP[dirNorm]) {
+      return { ok: true, action: 'look', mode: 'direction', dir: DIRECTION_MAP[dirNorm] };
+    }
+    const targetPlayer = sanitizePlayerNameToken(tokens[1]);
+    if (!targetPlayer) {
+      return { ok: false, error: 'Hướng hoặc tên người chơi không hợp lệ.' };
+    }
+    return { ok: true, action: 'look', mode: 'player', targetPlayer };
+  }
+  if (verb === 'circle' || verb === 'quayvong' || verb === 'orbit') {
+    if (!tokens[1]) {
+      return { ok: true, action: 'circle', mode: 'on', targetPlayer: null, radius: 5 };
+    }
+    const arg1Norm = stripDiacriticsLower(tokens[1]);
+    if (arg1Norm === 'off' || arg1Norm === 'tat' || arg1Norm === 'stop' || arg1Norm === 'dung') {
+      return { ok: true, action: 'circle', mode: 'off' };
+    }
+    const maybeRadius = parseIntStrict(tokens[1], 2, 16);
+    if (maybeRadius !== null) {
+      return { ok: true, action: 'circle', mode: 'on', targetPlayer: null, radius: maybeRadius };
+    }
+    const targetPlayer = sanitizePlayerNameToken(tokens[1]);
+    const radius = tokens[2] !== undefined ? (parseIntStrict(tokens[2], 2, 16) ?? 5) : 5;
+    if (!targetPlayer) {
+      return { ok: false, error: 'Cú pháp: !circle [tên_người|bán_kính|off].' };
+    }
+    return { ok: true, action: 'circle', mode: 'on', targetPlayer, radius };
+  }
+  if (verb === 'tunnel' || verb === 'daoham' || verb === 'duongham') {
+    let dir = null;
+    let length = 8;
+    if (tokens[1]) {
+      const maybeLen = parseIntStrict(tokens[1], 1, 64);
+      if (maybeLen !== null) {
+        length = maybeLen;
+      } else {
+        const dirKey = stripDiacriticsLower(tokens[1]);
+        if (!DIRECTION_MAP[dirKey]) {
+          return { ok: false, error: 'Cú pháp: !tunnel [bac|nam|dong|tay] [số_block 1-64].' };
+        }
+        dir = DIRECTION_MAP[dirKey];
+        if (tokens[2] !== undefined) {
+          const parsedLen = parseIntStrict(tokens[2], 1, 64);
+          if (parsedLen === null) {
+            return { ok: false, error: 'Chiều dài hầm phải từ 1 đến 64 block.' };
+          }
+          length = parsedLen;
+        }
+      }
+    }
+    return { ok: true, action: 'tunnel', dir, length };
+  }
+  if (verb === 'pillar' || verb === 'len' || verb === 'xaycot') {
+    const height = tokens[1] !== undefined ? parseIntStrict(tokens[1], 1, 16) : 3;
+    if (height === null) {
+      return { ok: false, error: 'Số block xây cột phải từ 1 đến 16.' };
+    }
+    return { ok: true, action: 'pillar', height };
+  }
+  if (verb === 'scan' || verb === 'quet' || verb === 'find' || verb === 'radar') {
+    if (!tokens[1]) {
+      return { ok: false, error: 'Cú pháp: !scan <tên_block> [bán_kính 4-48].' };
+    }
+    const blockName = normalizeBlockId(tokens[1]);
+    if (!blockName || !/^[a-z0-9_]{2,48}$/.test(blockName)) {
+      return { ok: false, error: `Tên block "${tokens[1]}" không hợp lệ.` };
+    }
+    const radius = tokens[2] !== undefined ? parseIntStrict(tokens[2], 4, 48) : 32;
+    if (radius === null) {
+      return { ok: false, error: 'Bán kính quét phải từ 4 đến 48 block.' };
+    }
+    return { ok: true, action: 'scan', blockName, radius };
+  }
+  if (verb === 'plant' || verb === 'gieo' || verb === 'gieohat') {
+    let seedName = null;
+    let count = 12;
+    if (tokens[1]) {
+      const maybeCount = parseIntStrict(tokens[1], 1, 64);
+      if (maybeCount !== null) {
+        count = maybeCount;
+      } else {
+        seedName = normalizeBlockId(tokens[1]);
+        if (!seedName || !/^[a-z0-9_]{2,48}$/.test(seedName)) {
+          return { ok: false, error: `Tên hạt giống "${tokens[1]}" không hợp lệ.` };
+        }
+        if (tokens[2] !== undefined) {
+          const parsedCount = parseIntStrict(tokens[2], 1, 64);
+          if (parsedCount === null) {
+            return { ok: false, error: 'Số lượng gieo phải từ 1 đến 64.' };
+          }
+          count = parsedCount;
+        }
+      }
+    }
+    return { ok: true, action: 'plant', seedName, count };
+  }
+  if (verb === 'use' || verb === 'bam' || verb === 'interact' || verb === 'rightclick') {
+    if (tokens.length >= 4) {
+      const x = parseIntStrict(tokens[1], -30000000, 30000000);
+      const y = parseIntStrict(tokens[2], -64, 320);
+      const z = parseIntStrict(tokens[3], -30000000, 30000000);
+      if (x === null || y === null || z === null) {
+        return { ok: false, error: 'Tọa độ không hợp lệ. Cú pháp: !use [x y z].' };
+      }
+      return { ok: true, action: 'use', x, y, z };
+    }
+    return { ok: true, action: 'use', x: null, y: null, z: null };
+  }
+  if (verb === 'attack_mob' || verb === 'danhquai') {
+    const arg = tokens[1] ? stripDiacriticsLower(tokens[1]) : 'on';
+    const enabled = !(arg === 'off' || arg === 'tat' || arg === '0');
+    return { ok: true, action: 'setting', settingKey: 'enableMobCombat', settingLabel: 'danhquai', isPvpSkill: false, enabled };
+  }
+  if (verb === 'wander' || verb === 'langthang') {
+    const arg = tokens[1] ? stripDiacriticsLower(tokens[1]) : 'on';
+    const enabled = !(arg === 'off' || arg === 'tat' || arg === '0');
+    return { ok: true, action: 'setting', settingKey: 'enableWander', settingLabel: 'langthang', isPvpSkill: false, enabled };
+  }
+  if (verb === 'give' || verb === 'dua' || verb === 'nemp') {
+    const targetPlayer = sanitizePlayerNameToken(tokens[1] || '');
+    const rawItem = normalizeBlockId(tokens[2] || '');
+    if (!targetPlayer || !rawItem || !/^[a-z0-9_]{2,48}$/.test(rawItem)) {
+      return { ok: false, error: 'Cú pháp: !give <tên_người> <vật_phẩm> [số_lượng].' };
+    }
+    let count = null;
+    if (tokens[3] !== undefined) {
+      count = parseIntStrict(tokens[3], 1, 2304);
+      if (count === null) {
+        return { ok: false, error: 'Số lượng giao phải từ 1 đến 2304.' };
+      }
+    }
+    return { ok: true, action: 'give', targetPlayer, itemName: rawItem, count };
+  }
+  if (verb === 'take' || verb === 'laydo' || verb === 'ruttu') {
+    if (!tokens[1]) {
+      return { ok: false, error: 'Cú pháp: !take <vật_phẩm|all> [số_lượng].' };
+    }
+    const rawArg = stripDiacriticsLower(tokens[1]);
+    const isAll = rawArg === 'all' || rawArg === 'het' || rawArg === 'tatca';
+    const itemName = isAll ? null : normalizeBlockId(tokens[1]);
+    if (!isAll && (!itemName || !/^[a-z0-9_]{2,48}$/.test(itemName))) {
+      return { ok: false, error: `Tên vật phẩm "${tokens[1]}" không hợp lệ.` };
+    }
+    let count = null;
+    if (tokens[2] !== undefined) {
+      count = parseIntStrict(tokens[2], 1, 2304);
+      if (count === null) {
+        return { ok: false, error: 'Số lượng rút phải từ 1 đến 2304.' };
+      }
+    }
+    return { ok: true, action: 'take', isAll, itemName, count };
+  }
+
   // 5. Đi tới tọa độ (!goto x z | !goto x y z | !toado x [y] z)
   if (verb === 'goto' || verb === 'toado' || verb === 'tp') {
     if (tokens.length === 3) {
@@ -1261,6 +1530,8 @@ function createCommandEngine(bot, deps) {
   let activePath = [];
   let pathIndex = 0;
   let lastPathPlanAt = 0;
+  let consecutiveNavFallback = 0;
+  let lastNavTargetKey = '';
   let waypointStartedAt = 0;
   let digBusy = false;
   let deliverBusy = false;
@@ -1275,6 +1546,9 @@ function createCommandEngine(bot, deps) {
   let tpaServerUnsupported = false;
   let reactionDelayUntil = 0;
   let lastOfflineNoticeAt = 0;
+  let lastSavedBackPos = null;
+  let manualSprintEnabled = false;
+  let manualShieldActive = false;
 
   const TPA_WAIT_TIMEOUT_MS = 48000;
   const TPA_MANUAL_COOLDOWN_MS = 12000;
@@ -1610,8 +1884,12 @@ function createCommandEngine(bot, deps) {
   function clearCmdPath(abortAction = false) {
     activePath = [];
     pathIndex = 0;
-    if (abortAction && pathExecutor && typeof pathExecutor.abortCurrentAction === 'function') {
-      pathExecutor.abortCurrentAction();
+    if (abortAction) {
+      consecutiveNavFallback = 0;
+      lastNavTargetKey = '';
+      if (pathExecutor && typeof pathExecutor.abortCurrentAction === 'function') {
+        pathExecutor.abortCurrentAction();
+      }
     }
   }
 
@@ -2787,19 +3065,23 @@ function createCommandEngine(bot, deps) {
 
     if (parsed.action === 'home') {
       if (parsed.serverHomeName) {
+        lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
         safeServerSlashCommand(`/home ${parsed.serverHomeName}`);
         return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đã gửi lệnh /home ${parsed.serverHomeName}.` };
       }
       const home = typeof getHomePos === 'function' ? getHomePos() : null;
       if (!home) {
+        lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
         safeServerSlashCommand('/home');
         return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Chưa lưu tọa độ nhà cục bộ — đã gửi lệnh /home lên server.' };
       }
       const dHome = Math.hypot(home.x - pos.x, home.z - pos.z);
       if (dHome > 85) {
+        lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
         safeServerSlashCommand('/home');
         return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Nhà cách ${Math.round(dHome)} block — đã gửi lệnh /home lên server.` };
       }
+      lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
       clearCmdPath();
       activeTask = {
         id: nextTaskId++,
@@ -3111,6 +3393,426 @@ function createCommandEngine(bot, deps) {
       return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Đã BẬT chế độ AFK an toàn (gõ !afk off hoặc !tiep để tắt).' };
     }
 
+    // --- Xử lý nhóm lệnh đợt 2 ---
+    if (parsed.action === 'msg') {
+      const auth = isAdminAuthorizedForPvp(fromChat, sender, meta.source);
+      if (!auth.ok) return { ok: false, error: auth.reason };
+      const sent = safeServerSlashCommand(`/msg ${parsed.targetPlayer} ${parsed.text}`);
+      if (!sent) return { ok: false, error: 'Chưa thể gửi /msg lúc này.' };
+      log('CMD', `Đã gửi /msg tới ${parsed.targetPlayer}`);
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đã gửi tin nhắn riêng tới ${parsed.targetPlayer}.` };
+    }
+
+    if (parsed.action === 'server_cmd') {
+      const auth = isAdminAuthorizedForPvp(fromChat, sender, meta.source);
+      if (!auth.ok) return { ok: false, error: auth.reason };
+      const sent = safeServerSlashCommand(parsed.command);
+      if (!sent) return { ok: false, error: 'Chưa thể chạy lệnh server lúc này.' };
+      log('CMD', `Đã chạy lệnh server: ${parsed.command.split(' ')[0]}`);
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đã gửi lệnh server: ${parsed.command}` };
+    }
+
+    if (parsed.action === 'warp') {
+      const auth = isAdminAuthorizedForPvp(fromChat, sender, meta.source);
+      if (!auth.ok) return { ok: false, error: auth.reason };
+      lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
+      clearCmdPath(true);
+      try {
+        bot.clearControlStates();
+      } catch {
+        // ignore
+      }
+      safeServerSlashCommand(`/warp ${parsed.warpName}`);
+      activeTask = {
+        id: nextTaskId++,
+        type: 'tpa_wait',
+        state: 'waiting_tpa',
+        summary: `Đang đứng yên chờ dịch chuyển /warp ${parsed.warpName}`,
+        targetPlayer: null,
+        requester: sender || primaryOwnerName || null,
+        goalPos: { x: pos.x, y: pos.y, z: pos.z },
+        tpaOriginPos: { x: pos.x, y: pos.y, z: pos.z },
+        tpaSentAt: now,
+        tpaExpiresAt: now + 8000,
+        isIncomingAccept: true,
+        startedAt: now,
+      };
+      notifyChanged();
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đã gửi /warp ${parsed.warpName} và đứng yên chờ warm-up.` };
+    }
+
+    if (parsed.action === 'spawn') {
+      lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
+      clearCmdPath(true);
+      try {
+        bot.clearControlStates();
+      } catch {
+        // ignore
+      }
+      safeServerSlashCommand('/spawn');
+      activeTask = {
+        id: nextTaskId++,
+        type: 'tpa_wait',
+        state: 'waiting_tpa',
+        summary: 'Đang đứng yên chờ dịch chuyển /spawn',
+        targetPlayer: null,
+        requester: sender || primaryOwnerName || null,
+        goalPos: { x: pos.x, y: pos.y, z: pos.z },
+        tpaOriginPos: { x: pos.x, y: pos.y, z: pos.z },
+        tpaSentAt: now,
+        tpaExpiresAt: now + 8000,
+        isIncomingAccept: true,
+        startedAt: now,
+      };
+      notifyChanged();
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Đã gửi /spawn và đứng yên chờ dịch chuyển.' };
+    }
+
+    if (parsed.action === 'pos') {
+      const dim = String(bot.game?.dimension || 'overworld').replace(/^minecraft:/, '');
+      const x = Math.round(pos.x * 10) / 10;
+      const y = Math.round(pos.y * 10) / 10;
+      const z = Math.round(pos.z * 10) / 10;
+      const yawDeg = Math.round(((bot.entity?.yaw || 0) * 180) / Math.PI);
+      const pitchDeg = Math.round(((bot.entity?.pitch || 0) * 180) / Math.PI);
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: `Vị trí hiện tại: X=${Math.floor(pos.x)} Y=${Math.floor(pos.y)} Z=${Math.floor(pos.z)} (${dim}, yaw=${yawDeg}°).`,
+        data: { x, y, z, dimension: dim, yaw: yawDeg, pitch: pitchDeg },
+      };
+    }
+
+    if (parsed.action === 'players') {
+      const list = collectPlayersList();
+      const preview = list.slice(0, 12).map((p) => p.name).join(', ');
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: list.length > 0
+          ? `Online (${list.length}): ${preview}${list.length > 12 ? '...' : ''}`
+          : 'Không thấy người chơi nào khác đang online.',
+        data: { total: list.length, players: list },
+      };
+    }
+
+    if (parsed.action === 'back') {
+      if (!lastSavedBackPos) {
+        return { ok: false, error: 'Chưa có tọa độ trước đó để quay lại (!back).' };
+      }
+      const target = { ...lastSavedBackPos };
+      lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
+      clearCmdPath();
+      activeTask = {
+        id: nextTaskId++,
+        type: 'goto',
+        state: 'moving',
+        summary: `Đang quay lại vị trí cũ (${Math.floor(target.x)}, ${Math.floor(target.y)}, ${Math.floor(target.z)})`,
+        goalPos: { x: target.x, y: target.y, z: target.z },
+        hasExactY: false,
+        requester: sender || primaryOwnerName || null,
+        startedAt: now,
+        lastProgressAt: now,
+        lastProgressPos: { x: pos.x, z: pos.z },
+      };
+      log('CMD', activeTask.summary);
+      notifyChanged();
+      return { ok: true, message: activeTask.summary };
+    }
+
+    if (parsed.action === 'sprint') {
+      manualSprintEnabled =
+        parsed.mode === 'on' ? true : parsed.mode === 'off' ? false : !manualSprintEnabled;
+      try {
+        bot.setControlState('sprint', manualSprintEnabled);
+      } catch {
+        // ignore
+      }
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: manualSprintEnabled ? 'Đã BẬT chạy nhanh (sprint).' : 'Đã TẮT chạy nhanh (sprint).',
+        data: { sprint: manualSprintEnabled },
+      };
+    }
+
+    if (parsed.action === 'shield') {
+      const wantOn =
+        parsed.mode === 'on' ? true : parsed.mode === 'off' ? false : !manualShieldActive;
+      manualShieldActive = wantOn;
+      if (wantOn) {
+        void (async () => {
+          const shieldItem = bot.inventory?.items?.().find((it) => it && it.name === 'shield');
+          if (shieldItem && typeof bot.equip === 'function') {
+            try {
+              await bot.equip(shieldItem, 'off-hand');
+            } catch {
+              // ignore
+            }
+          }
+          try {
+            if (typeof bot.activateItem === 'function') bot.activateItem(true);
+          } catch {
+            // ignore
+          }
+        })();
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Đã giơ khiên đỡ đòn.' };
+      }
+      try {
+        if (typeof bot.deactivateItem === 'function') bot.deactivateItem();
+      } catch {
+        // ignore
+      }
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Đã hạ khiên.' };
+    }
+
+    if (parsed.action === 'look') {
+      let targetVec = null;
+      let label = '';
+      if (parsed.mode === 'coords') {
+        targetVec = { x: parsed.x + 0.5, y: parsed.y + 0.5, z: parsed.z + 0.5 };
+        label = `(${parsed.x}, ${parsed.y}, ${parsed.z})`;
+      } else if (parsed.mode === 'direction') {
+        targetVec = { x: pos.x + parsed.dir.dx * 8, y: pos.y + 1.5, z: pos.z + parsed.dir.dz * 8 };
+        label = `hướng ${parsed.dir.label}`;
+      } else if (parsed.mode === 'player') {
+        const found = findOnlinePlayerEntry(parsed.targetPlayer);
+        if (!found || !found.player?.entity?.position) {
+          return { ok: false, error: `Không thấy người chơi "${parsed.targetPlayer}" ở gần để nhìn.` };
+        }
+        const ep = found.player.entity.position;
+        targetVec = { x: ep.x, y: ep.y + 1.5, z: ep.z };
+        label = found.name;
+      }
+      if (targetVec) {
+        const dx = targetVec.x - pos.x;
+        const dy = targetVec.y - (pos.y + 1.6);
+        const dz = targetVec.z - pos.z;
+        const yaw = Math.atan2(-dx, -dz);
+        const pitch = Math.atan2(dy, Math.max(0.001, Math.hypot(dx, dz)));
+        setLookTarget(yaw, pitch);
+        if (typeof bot.look === 'function') {
+          try {
+            void bot.look(yaw, pitch, true);
+          } catch {
+            // ignore
+          }
+        }
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đã xoay mặt nhìn về ${label}.` };
+      }
+    }
+
+    if (parsed.action === 'circle') {
+      if (parsed.mode === 'off') {
+        if (activeTask?.type === 'circle') cancelTask('Đã dừng đi vòng tròn (!circle off)');
+        return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Đã dừng chế độ đi vòng tròn.' };
+      }
+      const targetName = parsed.targetPlayer || null;
+      if (targetName && !findOnlinePlayerEntry(targetName)) {
+        return { ok: false, error: `Không thấy người chơi "${targetName}" để quay vòng quanh.` };
+      }
+      clearCmdPath();
+      activeTask = {
+        id: nextTaskId++,
+        type: 'circle',
+        state: 'orbiting',
+        targetPlayer: targetName,
+        center: { x: pos.x, y: pos.y, z: pos.z },
+        radius: parsed.radius || 5,
+        angle: 0,
+        lastStepAt: 0,
+        summary: targetName
+          ? `Đang đi vòng tròn quanh ${targetName} (bán kính ${parsed.radius || 5})`
+          : `Đang đi vòng tròn tại chỗ (bán kính ${parsed.radius || 5})`,
+        requester: sender || primaryOwnerName || null,
+        startedAt: now,
+      };
+      notifyChanged();
+      return { ok: true, message: activeTask.summary };
+    }
+
+    if (parsed.action === 'hotbar') {
+      if (typeof bot.setQuickBarSlot !== 'function') {
+        return { ok: false, error: 'Phiên bản bot không hỗ trợ đổi thanh phím tắt.' };
+      }
+      try {
+        bot.setQuickBarSlot(parsed.slot - 1);
+      } catch (err) {
+        return { ok: false, error: `Không đổi được hotbar: ${err?.message || err}` };
+      }
+      const held = bot.heldItem ? `${bot.heldItem.name} x${bot.heldItem.count}` : 'tay trống';
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: `Đã chuyển sang ô hotbar #${parsed.slot} (${held}).`,
+        data: { slot: parsed.slot, heldItem: bot.heldItem?.name || null, count: bot.heldItem?.count || 0 },
+      };
+    }
+
+    if (parsed.action === 'hold_item') {
+      const items = bot.inventory?.items?.() || [];
+      const match = findBestInventoryItemByQuery(items, parsed.itemName);
+      if (!match) {
+        return { ok: false, error: `Không tìm thấy vật phẩm "${parsed.itemName}" trong túi đồ.` };
+      }
+      void (async () => {
+        try {
+          await bot.equip(match, 'hand');
+          if (sender) safeWhisper(sender, `Đã cầm ${match.name} x${match.count} trên tay.`, true);
+        } catch (err) {
+          if (sender) safeWhisper(sender, `Không cầm được ${match.name}: ${err?.message || err}`, true);
+        }
+      })();
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đang cầm ${match.name} x${match.count} lên tay chính...` };
+    }
+
+    if (parsed.action === 'swap') {
+      const mainItem = bot.heldItem || null;
+      const offItem = bot.inventory?.slots?.[45] || null;
+      void (async () => {
+        try {
+          if (offItem) {
+            await bot.equip(offItem, 'hand');
+          }
+          if (mainItem) {
+            await bot.equip(mainItem, 'off-hand');
+          }
+          const msg = `Đã đổi tay: chính=${offItem?.name || 'trống'}, phụ=${mainItem?.name || 'trống'}.`;
+          log('CMD', msg);
+          if (sender) safeWhisper(sender, msg, true);
+        } catch (err) {
+          if (sender) safeWhisper(sender, `Không đổi tay được: ${err?.message || err}`, true);
+        }
+      })();
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Đang đổi vật phẩm giữa tay chính và tay phụ...' };
+    }
+
+    if (parsed.action === 'sort') {
+      void performSortInventoryAsync(sender);
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: 'Đang gộp các chồng vật phẩm cùng loại trong túi...' };
+    }
+
+    if (parsed.action === 'scan') {
+      const foundList = performScanBlocks(parsed.blockName, parsed.radius, pos);
+      if (foundList.length === 0) {
+        return {
+          ok: true,
+          rawWhisper: true,
+          bypassWhisperThrottle: true,
+          message: `Không tìm thấy block "${parsed.blockName}" trong bán kính ${parsed.radius} block.`,
+          data: { blockName: parsed.blockName, radius: parsed.radius, total: 0, positions: [] },
+        };
+      }
+      const nearest = foundList[0];
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: `Tìm thấy ${foundList.length} ${parsed.blockName}. Gần nhất: (${nearest.x}, ${nearest.y}, ${nearest.z}), cách ${nearest.distance}m.`,
+        data: { blockName: parsed.blockName, radius: parsed.radius, total: foundList.length, positions: foundList },
+      };
+    }
+
+    if (parsed.action === 'tunnel') {
+      let dir = parsed.dir;
+      if (!dir) {
+        const yaw = bot.entity?.yaw || 0;
+        const fx = -Math.sin(yaw);
+        const fz = -Math.cos(yaw);
+        if (Math.abs(fx) >= Math.abs(fz)) {
+          dir = fx >= 0 ? { dx: 1, dz: 0, label: 'Đông (+X)' } : { dx: -1, dz: 0, label: 'Tây (-X)' };
+        } else {
+          dir = fz >= 0 ? { dx: 0, dz: 1, label: 'Nam (+Z)' } : { dx: 0, dz: -1, label: 'Bắc (-Z)' };
+        }
+      }
+      clearCmdPath();
+      activeTask = {
+        id: nextTaskId++,
+        type: 'tunnel',
+        state: 'tunneling',
+        dx: dir.dx,
+        dz: dir.dz,
+        dirLabel: dir.label,
+        totalLength: parsed.length,
+        dugSteps: 0,
+        stepBusy: false,
+        summary: `Đang đào hầm 1x2 hướng ${dir.label} (0/${parsed.length})`,
+        requester: sender || primaryOwnerName || null,
+        startedAt: now,
+      };
+      log('CMD', activeTask.summary);
+      notifyChanged();
+      return { ok: true, message: activeTask.summary };
+    }
+
+    if (parsed.action === 'pillar') {
+      void performPillarAsync(parsed.height, sender);
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đang xây cột leo lên ${parsed.height} block...` };
+    }
+
+    if (parsed.action === 'plant') {
+      void performPlantAsync(parsed.seedName, parsed.count, sender);
+      return { ok: true, rawWhisper: true, bypassWhisperThrottle: true, message: `Đang tìm đất trống để gieo tối đa ${parsed.count} hạt...` };
+    }
+
+    if (parsed.action === 'use') {
+      void performUseInteractAsync(parsed, sender);
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: parsed.x !== null
+          ? `Đang tương tác block tại (${parsed.x}, ${parsed.y}, ${parsed.z})...`
+          : 'Đang sử dụng/nhấp phải vật phẩm trên tay...',
+      };
+    }
+
+    if (parsed.action === 'take') {
+      void performTakeFromChestAsync(parsed.isAll, parsed.itemName, parsed.count, sender);
+      return {
+        ok: true,
+        rawWhisper: true,
+        bypassWhisperThrottle: true,
+        message: parsed.isAll
+          ? 'Đang mở rương gần nhất để rút tất cả đồ...'
+          : `Đang mở rương gần nhất để lấy ${parsed.itemName}...`,
+      };
+    }
+
+    if (parsed.action === 'give') {
+      const found = findOnlinePlayerEntry(parsed.targetPlayer);
+      if (!found) {
+        return { ok: false, error: `Không thấy người chơi "${parsed.targetPlayer}" đang online để giao đồ.` };
+      }
+      const items = bot.inventory?.items?.() || [];
+      const match = findBestInventoryItemByQuery(items, parsed.itemName);
+      if (!match) {
+        return { ok: false, error: `Bot không có "${parsed.itemName}" trong túi đồ.` };
+      }
+      clearCmdPath();
+      activeTask = {
+        id: nextTaskId++,
+        type: 'give_item',
+        state: 'moving',
+        targetPlayer: found.name,
+        itemQuery: parsed.itemName,
+        requestedCount: parsed.count,
+        giveBusy: false,
+        summary: `Đang mang ${match.name}${parsed.count ? ` x${parsed.count}` : ''} giao cho ${found.name}`,
+        requester: sender || found.name,
+        startedAt: now,
+        lastProgressAt: now,
+        lastProgressPos: { x: pos.x, z: pos.z },
+      };
+      log('CMD', activeTask.summary);
+      notifyChanged();
+      return { ok: true, message: activeTask.summary };
+    }
+
     if (parsed.action === 'tpa') {
       const requestedName = parsed.targetPlayer || sender || primaryOwnerName || null;
       const found = findOnlinePlayerEntry(requestedName);
@@ -3128,6 +3830,7 @@ function createCommandEngine(bot, deps) {
         return { ok: false, error: sendRes.error };
       }
 
+      lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
       startStandaloneTpaWait(found.name, pos, now, 'yêu cầu trực tiếp !tpa');
       // Nếu người gọi từ Web hoặc gọi giùm cho người chơi khác -> nhắn riêng luôn cho người nhận biết để /tpaccept
       if (!fromChat || (sender && sender.toLowerCase() !== found.name.toLowerCase())) {
@@ -3281,6 +3984,7 @@ function createCommandEngine(bot, deps) {
     unreachableBlocks.clear();
 
     if (parsed.action === 'direction') {
+      lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
       const targetX = Math.floor(pos.x) + parsed.dx * parsed.distance + 0.5;
       const targetZ = Math.floor(pos.z) + parsed.dz * parsed.distance + 0.5;
       activeTask = {
@@ -3301,6 +4005,7 @@ function createCommandEngine(bot, deps) {
     }
 
     if (parsed.action === 'goto') {
+      lastSavedBackPos = { x: pos.x, y: pos.y, z: pos.z };
       const targetY = parsed.y !== null ? parsed.y : Math.floor(pos.y);
       activeTask = {
         id: nextTaskId++,
@@ -3904,21 +4609,14 @@ function createCommandEngine(bot, deps) {
           const nearCheck = isDirectionSafeStep(bot, pos, moveYaw, 0.72, false);
 
           if (!nearCheck.safe && !stepCtrl.allowAirborneCarry) {
+            bot.setControlState('forward', false);
+            bot.setControlState('sprint', false);
             clearCmdPath(false);
+            lastPathPlanAt = 0;
           } else {
-            const scoutingSweep =
-              activeTask?.type === 'mine' &&
-              activeTask.state === 'searching' &&
-              !activeTask.currentMineBlock &&
-              !stepCtrl.isStepUpContext &&
-              nearCheck.kind === 'flat' &&
-              stepCtrl.yawErr < 0.35
-                ? Math.sin(now * 0.0022) * 0.28
-                : 0;
-            const scoutingPitch = scoutingSweep !== 0 ? Math.sin(now * 0.0014) * 0.08 : 0;
             setLookTarget(
-              normalizeAngle(moveYaw + scoutingSweep),
-              Math.max(-0.4, Math.min(0.4, (wp.y - pos.y) * 0.28 + scoutingPitch))
+              moveYaw,
+              Math.max(-0.4, Math.min(0.4, (wp.y - pos.y) * 0.28))
             );
             const yawErr = stepCtrl.yawErr;
             if (yawErr > 1.15) {
@@ -3960,12 +4658,21 @@ function createCommandEngine(bot, deps) {
           }
         }
       } else {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
         clearCmdPath(false);
+        lastPathPlanAt = 0;
       }
     }
 
+    const navTargetKey = `${Math.floor(targetPos.x)},${Math.floor(targetPos.y ?? pos.y)},${Math.floor(targetPos.z)}`;
+    if (navTargetKey !== lastNavTargetKey) {
+      lastNavTargetKey = navTargetKey;
+      consecutiveNavFallback = 0;
+    }
+
     // Lập kế hoạch chặng mới bằng Action-Weighted A* 3D (Full Command Budget: 550 nút / 14ms / tầm 30 block)
-    if (now - lastPathPlanAt >= 420) {
+    if (now - lastPathPlanAt >= 260) {
       lastPathPlanAt = now;
       const hopDist = Math.min(distXZ, 26);
       const ratio = distXZ > 0.001 ? hopDist / distXZ : 1;
@@ -3994,42 +4701,35 @@ function createCommandEngine(bot, deps) {
       });
 
       if (plan.waypoints.length > 0) {
+        consecutiveNavFallback = 0;
         activePath = plan.waypoints;
         pathIndex = 0;
         waypointStartedAt = now;
         return 'moving';
       }
 
-      // Dự phòng cuối: thử bước trực tiếp an toàn theo hướng đích (quét đủ 0.62 & 1.05 block để nhảy bậc +1 không hụt!)
-      const directYaw = Math.atan2(-dx, -dz);
-      const angles = [0, 0.42, -0.42, 0.85, -0.85, 1.32, -1.32, 1.75, -1.75];
-      for (let i = 0; i < angles.length; i++) {
-        const candYaw = normalizeAngle(directYaw + angles[i]);
-        const nearChk = isDirectionSafeStep(bot, pos, candYaw, 0.62, false);
-        const farChk = isDirectionSafeStep(bot, pos, candYaw, 1.05, false);
-        if (nearChk.safe || (farChk.safe && farChk.kind === 'step_up')) {
-          const activeKind =
-            nearChk.kind === 'step_up' || farChk.kind === 'step_up'
-              ? 'step_up'
-              : nearChk.kind;
-          const glance =
-            activeTask?.type === 'mine' &&
-            activeTask.state === 'searching' &&
-            !activeTask.currentMineBlock &&
-            activeKind === 'flat'
-              ? Math.sin(now * 0.0024) * 0.25
-              : 0;
-          setLookTarget(normalizeAngle(candYaw + glance), activeKind === 'step_up' ? -0.18 : 0.02);
-          bot.setControlState('sneak', false);
-          bot.setControlState('back', false);
-          bot.setControlState('left', false);
-          bot.setControlState('right', false);
-          bot.setControlState('forward', true);
-          bot.setControlState('sprint', false);
-          if (activeKind === 'step_up' && bot.entity.onGround) {
-            triggerShortJump(320);
+      // Chặn triệt để tình trạng đi thẳng vô định khi A* thất bại liên tiếp
+      consecutiveNavFallback++;
+      if (consecutiveNavFallback <= 2) {
+        const directYaw = Math.atan2(-dx, -dz);
+        const angles = [0, 0.45, -0.45, 0.9, -0.9, 1.35, -1.35];
+        for (let i = 0; i < angles.length; i++) {
+          const candYaw = normalizeAngle(directYaw + angles[i]);
+          const nearChk = isDirectionSafeStep(bot, pos, candYaw, 0.62, false);
+          const farChk = isDirectionSafeStep(bot, pos, candYaw, 1.05, false);
+          if (nearChk.safe && (nearChk.kind === 'step_up' || (farChk.safe && farChk.kind === 'step_up'))) {
+            setLookTarget(candYaw, -0.18);
+            bot.setControlState('sneak', false);
+            bot.setControlState('back', false);
+            bot.setControlState('left', false);
+            bot.setControlState('right', false);
+            bot.setControlState('forward', true);
+            bot.setControlState('sprint', false);
+            if (bot.entity.onGround) {
+              triggerShortJump(320);
+            }
+            return 'moving';
           }
-          return 'moving';
         }
       }
 
@@ -4038,6 +4738,9 @@ function createCommandEngine(bot, deps) {
       return 'blocked';
     }
 
+    // Đang chờ lượt tính A* kế tiếp -> tuyệt đối không giữ forward trôi thẳng vô định
+    bot.setControlState('forward', false);
+    bot.setControlState('sprint', false);
     return 'moving';
   }
 
@@ -4102,39 +4805,54 @@ function createCommandEngine(bot, deps) {
   }
 
   /**
-   * Radar quét tia xa siêu nhẹ (16 tia x 7 mốc, 36..84 block):
-   * CHỈ chạy khi bán kính gần (32 block) hoàn toàn không thấy mục tiêu!
-   * Tự dừng từng tia ngay khi gặp chunk chưa tải — nhẹ hơn hàng nghìn lần so với findBlocks toàn khối 3D lớn.
+   * Radar bắn tia quét xa tốc độ cao (32 tia × mỗi 4 block từ 16..96 block):
+   * - Duyệt theo vòng tròn nở dần từ gần ra xa, trả về NGAY tọa độ mục tiêu đầu tiên tìm thấy.
+   * - Tự ngắt từng tia ngay khi chạm chunk chưa nạp (aliveRays) để cực nhẹ CPU.
+   * - Không lắc đầu nhìn quanh, bỏ qua tọa độ đã từng bị chặn (unreachableBlocks).
    */
   function findDistantTargetHint(pos, blockId, blockName) {
     const baseY = Math.floor(pos.y);
     const isWood = isWoodLikeBlockName(blockName) || Boolean(blockName && blockName.endsWith('_leaves'));
-    const yOffsets = isWood ? [-2, 0, 2, 4, 7, 10] : [-4, -2, 0, 2, 4];
-    const rayCount = 16;
-    const rings = [36, 44, 52, 60, 68, 76, 84];
+    const yOffsets = isWood ? [0, 2, 4, 6, -2, 9, -4] : [0, -2, 2, -4, 4, 6, -6];
+    const rayCount = 32;
+    const dirs = [];
+    const aliveRays = new Uint8Array(rayCount);
+    for (let i = 0; i < rayCount; i++) {
+      const angle = (i * Math.PI * 2) / rayCount;
+      dirs.push({ angle, dx: Math.cos(angle), dz: Math.sin(angle) });
+      aliveRays[i] = 1;
+    }
 
-    for (let r = 0; r < rings.length; r++) {
-      const dist = rings[r];
+    let aliveCount = rayCount;
+    for (let dist = 16; dist <= 96 && aliveCount > 0; dist += 4) {
       for (let i = 0; i < rayCount; i++) {
-        const angle = (i * Math.PI * 2) / rayCount;
-        const dx = Math.cos(angle);
-        const dz = Math.sin(angle);
+        if (!aliveRays[i]) continue;
+        const { angle, dx, dz } = dirs[i];
         const rx = Math.floor(pos.x + dx * dist);
         const rz = Math.floor(pos.z + dz * dist);
 
-        // Kiểm tra nhanh chunk đã nạp chưa trước khi quét cột Y
+        // Chạm chunk chưa nạp -> tắt hẳn tia này ngay lập tức
         const anchorBlk = getBlockSafe(bot, rx, baseY, rz);
-        if (!anchorBlk) continue;
+        if (!anchorBlk) {
+          aliveRays[i] = 0;
+          aliveCount--;
+          continue;
+        }
 
         for (let yi = 0; yi < yOffsets.length; yi++) {
           const ry = baseY + yOffsets[yi];
           const blk = yOffsets[yi] === 0 ? anchorBlk : getBlockSafe(bot, rx, ry, rz);
           if (!blk || blk.type !== blockId) continue;
+          if (unreachableBlocks.has(`${rx},${ry},${rz}`)) continue;
+          if (unreachableBlocks.has(`${rx},${Math.floor(baseY)},${rz}`)) continue;
           const surfY = findSurfaceYNear(rx, ry, rz);
+          const targetY = surfY !== null ? surfY : ry;
+          if (unreachableBlocks.has(`${rx},${Math.floor(targetY)},${rz}`)) continue;
           return {
             x: rx + 0.5,
-            y: surfY !== null ? surfY : baseY,
+            y: targetY,
             z: rz + 0.5,
+            blockPos: { x: rx, y: ry, z: rz },
             dist,
             angle,
             compass: getCompassLabel(dx, dz),
@@ -4143,76 +4861,6 @@ function createCommandEngine(bot, deps) {
       }
     }
     return null;
-  }
-
-  function pickSmartSearchRoamTarget(pos, task, now) {
-    if (!task.emptySectors) task.emptySectors = new Map();
-    // Dọn các hướng cũ sau 45 giây để có thể ghé lại nếu cây/block mới mọc hoặc người chơi đặt thêm
-    for (const [sec, exp] of task.emptySectors.entries()) {
-      if (now >= exp) task.emptySectors.delete(sec);
-    }
-
-    const sectorCount = 12;
-    let bestCandidate = null;
-    let bestScore = -Infinity;
-    const nextRadius = Math.min(72, (task.roamRadius || 16) + 8);
-    task.roamRadius = nextRadius;
-
-    for (let i = 0; i < sectorCount; i++) {
-      const angle = (i * Math.PI * 2) / sectorCount + (Math.random() - 0.5) * 0.18;
-      const rx = task.roamOrigin.x + Math.cos(angle) * nextRadius;
-      const rz = task.roamOrigin.z + Math.sin(angle) * nextRadius;
-      const probeDist = Math.min(30, Math.max(14, Math.hypot(rx - pos.x, rz - pos.z)));
-      const tx = Math.floor(pos.x + ((rx - pos.x) / Math.max(0.1, Math.hypot(rx - pos.x, rz - pos.z))) * probeDist);
-      const tz = Math.floor(pos.z + ((rz - pos.z) / Math.max(0.1, Math.hypot(rx - pos.x, rz - pos.z))) * probeDist);
-
-      const surfY = findSurfaceYNear(tx, pos.y, tz);
-      if (surfY === null) continue; // Bỏ qua chunk chưa load hoặc vách quá sâu!
-
-      let score = 0;
-      if (!task.emptySectors.has(i)) score += 45;
-      score -= Math.abs(surfY - pos.y) * 2.5;
-      // Ưu tiên góc gần hướng đang quay mặt để đỡ xoay 180° vô nghĩa liên tục
-      const candYaw = Math.atan2(-(tx - pos.x), -(tz - pos.z));
-      const yawDiff = Math.abs(normalizeAngle(candYaw - (bot.entity?.yaw || 0)));
-      score -= yawDiff * 5.0;
-      score += Math.random() * 8;
-
-      if (score > bestScore) {
-        bestScore = score;
-        bestCandidate = {
-          sector: i,
-          angle,
-          x: tx + 0.5,
-          y: surfY,
-          z: tz + 0.5,
-          compass: getCompassLabel(Math.cos(angle), Math.sin(angle)),
-        };
-      }
-    }
-
-    if (bestCandidate) {
-      task.roamAngle = bestCandidate.angle;
-      task.lastRoamSector = bestCandidate.sector;
-      task.emptySectors.set(bestCandidate.sector, now + 45000);
-      return {
-        x: bestCandidate.x,
-        y: bestCandidate.y,
-        z: bestCandidate.z,
-        compass: bestCandidate.compass,
-      };
-    }
-
-    // Fallback cuối nếu mọi hướng đều chưa nạp chunk
-    task.roamAngle += 1.05;
-    const fx = Math.floor(pos.x + Math.cos(task.roamAngle) * 20) + 0.5;
-    const fz = Math.floor(pos.z + Math.sin(task.roamAngle) * 20) + 0.5;
-    return {
-      x: fx,
-      y: Math.floor(pos.y),
-      z: fz,
-      compass: getCompassLabel(Math.cos(task.roamAngle), Math.sin(task.roamAngle)),
-    };
   }
 
   function findBestTargetBlock(pos, blockId, now, blockName = '') {
@@ -4920,6 +5568,323 @@ function createCommandEngine(bot, deps) {
     }
   }
 
+  function collectPlayersList() {
+    const out = [];
+    const seen = new Set();
+    const botNameKey = normalizePlayerNameKey(bot.username);
+    const botPos = bot.entity?.position || null;
+    for (const [name, p] of Object.entries(bot.players || {})) {
+      if (!name) continue;
+      const key = normalizePlayerNameKey(name);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const ep = p?.entity?.position || null;
+      const dist = botPos && ep ? Math.round(botPos.distanceTo(ep) * 10) / 10 : null;
+      out.push({
+        name,
+        isSelf: Boolean(botNameKey && key === botNameKey),
+        isBedrock: name.startsWith('.'),
+        ping: typeof p?.ping === 'number' ? p.ping : null,
+        distance: dist,
+        x: ep ? Math.floor(ep.x) : null,
+        y: ep ? Math.floor(ep.y) : null,
+        z: ep ? Math.floor(ep.z) : null,
+      });
+    }
+    out.sort((a, b) => (a.distance ?? 99999) - (b.distance ?? 99999));
+    return out;
+  }
+
+  function findBestInventoryItemByQuery(items, query) {
+    const q = String(query || '').toLowerCase().replace(/^minecraft:/, '').trim();
+    if (!q) return null;
+    const exact = items.find((it) => it && it.name && it.name.toLowerCase() === q);
+    if (exact) return exact;
+    return items.find((it) => it && it.name && it.name.toLowerCase().includes(q)) || null;
+  }
+
+  function performScanBlocks(blockName, radius, originPos) {
+    if (typeof bot.findBlocks !== 'function') return [];
+    const q = String(blockName || '').toLowerCase().replace(/^minecraft:/, '').trim();
+    const ids = [];
+    if (bot.registry?.blocksByName) {
+      for (const [name, def] of Object.entries(bot.registry.blocksByName)) {
+        if (name === q || name.includes(q)) {
+          ids.push(def.id);
+        }
+      }
+    }
+    if (ids.length === 0) return [];
+    let positions = [];
+    try {
+      positions = bot.findBlocks({ matching: ids, maxDistance: radius, count: 16 }) || [];
+    } catch {
+      positions = [];
+    }
+    return positions
+      .map((p) => ({
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        distance: originPos ? Math.round(Math.hypot(p.x + 0.5 - originPos.x, p.y - originPos.y, p.z + 0.5 - originPos.z) * 10) / 10 : 0,
+      }))
+      .sort((a, b) => a.distance - b.distance);
+  }
+
+  async function performSortInventoryAsync(requester) {
+    const inv = bot.inventory;
+    if (!inv || typeof bot.clickWindow !== 'function') {
+      if (requester) safeWhisper(requester, 'Phiên bản bot không hỗ trợ sắp xếp túi đồ.', true);
+      return;
+    }
+    let merges = 0;
+    try {
+      const slots = inv.slots || [];
+      for (let i = 9; i <= 44; i++) {
+        const a = slots[i];
+        if (!a || !a.name || a.count >= (a.stackSize || 64)) continue;
+        for (let j = i + 1; j <= 44; j++) {
+          const b = slots[j];
+          if (!b || b.name !== a.name || b.count <= 0) continue;
+          if (a.count >= (a.stackSize || 64)) break;
+          await bot.clickWindow(j, 0, 0);
+          await bot.clickWindow(i, 0, 0);
+          if (inv.selectedItem) {
+            await bot.clickWindow(j, 0, 0);
+          }
+          merges++;
+          if (merges >= 24) break;
+        }
+        if (merges >= 24) break;
+      }
+      const msg = merges > 0 ? `Đã gộp gọn ${merges} chồng vật phẩm trong túi!` : 'Túi đồ đã gọn, không có chồng lẻ cần gộp.';
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    } catch (err) {
+      const msg = `Chưa sắp xếp xong túi đồ: ${err?.message || err}`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    }
+  }
+
+  async function performPillarAsync(height, requester) {
+    const items = bot.inventory?.items?.() || [];
+    const blockItem = items.find((it) =>
+      it && /^(cobblestone|dirt|netherrack|stone|cobbled_deepslate|oak_planks|spruce_planks|birch_planks|andesite|diorite|granite)$/.test(it.name)
+    );
+    if (!blockItem) {
+      const msg = 'Không có block xây (đá/đất/gỗ) trong túi để xây cột!';
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+      return;
+    }
+    let placed = 0;
+    try {
+      await bot.equip(blockItem, 'hand');
+      for (let i = 0; i < height; i++) {
+        if (!isAlive() || isShuttingDown()) break;
+        const p = bot.entity?.position;
+        if (!p) break;
+        const below = bot.blockAt(p.offset(0, -0.5, 0));
+        if (!below || below.name === 'air') break;
+        const startY = p.y;
+        bot.setControlState('jump', true);
+        let waited = 0;
+        while (waited < 450 && isAlive() && bot.entity.position.y - startY < 1.02) {
+          await new Promise((r) => setTimeout(r, 40));
+          waited += 40;
+        }
+        try {
+          await bot.placeBlock(below, { x: 0, y: 1, z: 0 });
+          placed++;
+        } catch {
+          bot.setControlState('jump', false);
+          break;
+        }
+        bot.setControlState('jump', false);
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      const msg = `Đã xây cột lên ${placed}/${height} block.`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    } catch (err) {
+      try {
+        bot.setControlState('jump', false);
+      } catch {
+        // ignore
+      }
+      const msg = `Lỗi khi xây cột: ${err?.message || err}`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    }
+  }
+
+  async function performPlantAsync(seedName, maxCount, requester) {
+    if (typeof bot.findBlocks !== 'function' || typeof bot.placeBlock !== 'function') {
+      if (requester) safeWhisper(requester, 'Phiên bản bot không hỗ trợ gieo hạt.', true);
+      return;
+    }
+    const items = bot.inventory?.items?.() || [];
+    const seedItem = seedName
+      ? findBestInventoryItemByQuery(items, seedName)
+      : items.find((it) => it && /seeds|carrot|potato|beetroot_seeds|nether_wart|sapling/.test(it.name));
+    if (!seedItem) {
+      const msg = seedName
+        ? `Không có hạt "${seedName}" trong túi đồ.`
+        : 'Không có hạt giống/củ/mầm cây nào trong túi đồ.';
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+      return;
+    }
+    const soilNames = seedItem.name.includes('sapling')
+      ? ['dirt', 'grass_block', 'podzol']
+      : seedItem.name.includes('nether_wart')
+        ? ['soul_sand']
+        : ['farmland'];
+    const soilIds = soilNames
+      .map((n) => bot.registry?.blocksByName?.[n]?.id)
+      .filter((id) => typeof id === 'number');
+    if (soilIds.length === 0) return;
+
+    let planted = 0;
+    try {
+      await bot.equip(seedItem, 'hand');
+      const spots = bot.findBlocks({ matching: soilIds, maxDistance: 6, count: Math.min(32, maxCount * 2) }) || [];
+      for (const spot of spots) {
+        if (planted >= maxCount || !isAlive() || isShuttingDown()) break;
+        const soil = bot.blockAt(spot);
+        const above = bot.blockAt(spot.offset(0, 1, 0));
+        if (!soil || !above || above.name !== 'air') continue;
+        try {
+          await bot.placeBlock(soil, { x: 0, y: 1, z: 0 });
+          planted++;
+          await new Promise((r) => setTimeout(r, 90));
+        } catch {
+          // skip
+        }
+      }
+      const msg = `Đã gieo ${planted} ${seedItem.name} lên đất trống gần bot.`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    } catch (err) {
+      const msg = `Chưa gieo được hạt: ${err?.message || err}`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    }
+  }
+
+  async function performUseInteractAsync(parsed, requester) {
+    try {
+      if (parsed.x !== null && typeof bot.activateBlock === 'function') {
+        const block = bot.blockAt({ x: parsed.x, y: parsed.y, z: parsed.z });
+        if (!block || block.name === 'air') {
+          if (requester) safeWhisper(requester, `Không có block tại (${parsed.x}, ${parsed.y}, ${parsed.z}).`, true);
+          return;
+        }
+        await bot.activateBlock(block);
+        if (requester) safeWhisper(requester, `Đã tương tác ${block.name} tại (${parsed.x}, ${parsed.y}, ${parsed.z}).`, true);
+        return;
+      }
+      if (typeof bot.blockAtCursor === 'function' && typeof bot.activateBlock === 'function') {
+        const cursorBlock = bot.blockAtCursor(4.5);
+        if (cursorBlock && cursorBlock.name !== 'air') {
+          await bot.activateBlock(cursorBlock);
+          if (requester) safeWhisper(requester, `Đã tương tác ${cursorBlock.name} phía trước.`, true);
+          return;
+        }
+      }
+      if (typeof bot.activateItem === 'function') {
+        bot.activateItem();
+        if (requester) safeWhisper(requester, 'Đã sử dụng vật phẩm trên tay chính.', true);
+      }
+    } catch (err) {
+      if (requester) safeWhisper(requester, `Không tương tác được: ${err?.message || err}`, true);
+    }
+  }
+
+  async function performTakeFromChestAsync(isAll, itemName, count, requester) {
+    if (typeof bot.findBlock !== 'function' || typeof bot.openContainer !== 'function') {
+      if (requester) safeWhisper(requester, 'Phiên bản bot không hỗ trợ mở rương.', true);
+      return;
+    }
+    const containerIds = ['chest', 'trapped_chest', 'barrel']
+      .map((n) => bot.registry?.blocksByName?.[n]?.id)
+      .filter((id) => typeof id === 'number');
+    const chestBlock = containerIds.length
+      ? bot.findBlock({ matching: containerIds, maxDistance: 6 })
+      : null;
+    if (!chestBlock) {
+      const msg = 'Không tìm thấy rương/thùng trong tầm với 6 block để rút đồ.';
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+      return;
+    }
+    let container = null;
+    try {
+      container = await bot.openContainer(chestBlock);
+      const items = container.containerItems ? container.containerItems() : [];
+      let remaining = count ?? 2304;
+      let taken = 0;
+      const q = String(itemName || '').toLowerCase();
+      for (const it of items) {
+        if (!it || it.count <= 0 || remaining <= 0) continue;
+        if (!isAll && it.name !== q && !it.name.includes(q)) continue;
+        const amt = Math.min(it.count, remaining);
+        await container.withdraw(it.type, null, amt);
+        taken += amt;
+        remaining -= amt;
+      }
+      const msg = taken > 0
+        ? `Đã rút ${taken} ${isAll ? 'vật phẩm' : itemName} từ rương!`
+        : `Không thấy ${isAll ? 'đồ nào' : itemName} trong rương gần nhất.`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    } catch (err) {
+      const msg = `Lỗi khi rút đồ từ rương: ${err?.message || err}`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+    } finally {
+      try {
+        if (container) container.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function performGiveItemToPlayerAsync(targetEntity, itemQuery, requestedCount, requester) {
+    if (!targetEntity || !targetEntity.position || !activeTask) return;
+    suppressDroppedPickupUntil = Date.now() + 8000;
+    try {
+      bot.clearControlStates();
+      setManualLookLock(true);
+      await bot.lookAt(targetEntity.position.offset(0, 1.38, 0), true);
+      let remaining = requestedCount ?? 2304;
+      let dropped = 0;
+      const q = String(itemQuery || '').toLowerCase();
+      const items = (bot.inventory?.items?.() || []).filter((it) => it && (it.name === q || it.name.includes(q)));
+      for (const it of items) {
+        if (remaining <= 0 || !isAlive() || isShuttingDown()) break;
+        const amt = Math.min(it.count, remaining);
+        await bot.toss(it.type, null, amt);
+        dropped += amt;
+        remaining -= amt;
+        await new Promise((r) => setTimeout(r, 110));
+      }
+      const msg = dropped > 0
+        ? `Đã giao ${dropped} ${itemQuery} cho ${activeTask.targetPlayer}!`
+        : `Không còn ${itemQuery} trong túi để giao.`;
+      log('CMD', msg);
+      if (requester) safeWhisper(requester, msg, true);
+      clearCmdPath(true);
+    } catch (err) {
+      if (requester) safeWhisper(requester, `Lỗi khi giao đồ: ${err?.message || err}`, true);
+      clearCmdPath(true);
+    } finally {
+      setManualLookLock(false);
+    }
+  }
+
   async function tossUnusedItemsToPlayer(targetPlayerEntity) {
     if (deliverBusy || !activeTask || !targetPlayerEntity || !targetPlayerEntity.position) return;
     deliverBusy = true;
@@ -5533,6 +6498,97 @@ function createCommandEngine(bot, deps) {
       return true;
     }
 
+    if (activeTask.type === 'circle') {
+      const targetEntity = activeTask.targetPlayer ? findOnlinePlayerEntry(activeTask.targetPlayer)?.player?.entity : null;
+      const cx = targetEntity?.position?.x ?? activeTask.center.x;
+      const cz = targetEntity?.position?.z ?? activeTask.center.z;
+      const cy = targetEntity?.position?.y ?? activeTask.center.y;
+      if (now - (activeTask.lastStepAt || 0) >= 650) {
+        activeTask.lastStepAt = now;
+        activeTask.angle = (activeTask.angle + 0.65) % (Math.PI * 2);
+      }
+      const r = activeTask.radius || 5;
+      const gx = cx + Math.cos(activeTask.angle) * r;
+      const gz = cz + Math.sin(activeTask.angle) * r;
+      const dx = gx - pos.x;
+      const dz = gz - pos.z;
+      const yaw = Math.atan2(-dx, -dz);
+      setLookTarget(yaw, 0);
+      bot.setControlState('forward', Math.hypot(dx, dz) > 0.6);
+      bot.setControlState('sprint', false);
+      if (cy - pos.y > 0.9) bot.setControlState('jump', true);
+      else bot.setControlState('jump', false);
+      return true;
+    }
+
+    if (activeTask.type === 'tunnel') {
+      if (activeTask.dugSteps >= activeTask.totalLength) {
+        const doneMsg = `Đã đào xong hầm 1x2 dài ${activeTask.totalLength} block hướng ${activeTask.dirLabel}!`;
+        log('CMD', doneMsg);
+        if (activeTask.requester) safeWhisper(activeTask.requester, doneMsg, true);
+        clearCmdPath(true);
+        return true;
+      }
+      if (!activeTask.stepBusy) {
+        activeTask.stepBusy = true;
+        const taskId = activeTask.id;
+        void (async () => {
+          try {
+            const baseX = Math.floor(pos.x) + activeTask.dx;
+            const baseY = Math.floor(pos.y);
+            const baseZ = Math.floor(pos.z) + activeTask.dz;
+            for (const oy of [1, 0]) {
+              if (!isAlive() || isShuttingDown() || !activeTask || activeTask.id !== taskId) break;
+              const blk = bot.blockAt({ x: baseX, y: baseY + oy, z: baseZ });
+              if (blk && blk.name !== 'air' && blk.name !== 'bedrock' && blk.diggable !== false) {
+                if (typeof equipBestToolForBlock === 'function') {
+                  await equipBestToolForBlock(blk);
+                }
+                if (typeof bot.dig === 'function') {
+                  await bot.dig(blk);
+                }
+              }
+            }
+            if (activeTask && activeTask.id === taskId) {
+              activeTask.dugSteps++;
+              activeTask.summary = `Đang đào hầm 1x2 hướng ${activeTask.dirLabel} (${activeTask.dugSteps}/${activeTask.totalLength})`;
+              // Tiến nhẹ 1 bước vào ô vừa đào
+              const yaw = Math.atan2(-activeTask.dx, -activeTask.dz);
+              setLookTarget(yaw, 0);
+              bot.setControlState('forward', true);
+              await new Promise((r) => setTimeout(r, 260));
+              bot.setControlState('forward', false);
+            }
+          } catch (err) {
+            if (activeTask && activeTask.id === taskId) {
+              log('CMD', `Tạm dừng đào hầm: ${err?.message || err}`);
+              clearCmdPath(true);
+            }
+          } finally {
+            if (activeTask && activeTask.id === taskId) activeTask.stepBusy = false;
+          }
+        })();
+      }
+      return true;
+    }
+
+    if (activeTask.type === 'give_item') {
+      const found = findOnlinePlayerEntry(activeTask.targetPlayer);
+      if (!found || !found.player?.entity?.position) {
+        cancelTask(`Không còn thấy ${activeTask.targetPlayer} gần để giao đồ.`);
+        return true;
+      }
+      const tp = found.player.entity.position;
+      const dist = Math.hypot(tp.x - pos.x, tp.z - pos.z);
+      if (dist <= 3.2 && !activeTask.giveBusy) {
+        activeTask.giveBusy = true;
+        void performGiveItemToPlayerAsync(found.player.entity, activeTask.itemQuery, activeTask.requestedCount, activeTask.requester);
+        return true;
+      }
+      navigateTowardTarget(pos, tp, now, 3.0);
+      return true;
+    }
+
     // -------------------------------------------------------------------------
     // 0d. Lệnh vứt đồ không dùng vào người yêu cầu (!vutdo [tên]) — hỗ trợ tự /tpa khi cách >= 100 block!
     // -------------------------------------------------------------------------
@@ -5973,64 +7029,118 @@ function createCommandEngine(bot, deps) {
         }
       }
 
-      // Quét tìm khối mới quanh bot: nhanh hơn (650ms) khi đang di chuyển tìm để KHÔNG chạy lướt qua cây ngay sát bên!
-      const searchIntervalMs = activeTask.goalPos ? 650 : 950;
+        // Quét tìm khối mới quanh bot: thấy trong 32 block thì đi thẳng bằng A* 3D ngay
+      const searchIntervalMs = activeTask.goalPos ? 600 : 700;
       if (now - lastSearchAt >= searchIntervalMs) {
         lastSearchAt = now;
         const foundBlock = findBestTargetBlock(pos, activeTask.blockId, now, activeTask.blockName);
         if (foundBlock) {
           activeTask.currentMineBlock = foundBlock.position.clone();
           activeTask.distantTargetHint = false;
+          activeTask.rayScanMisses = 0;
+          activeTask.rayGoalBlockKey = null;
           activeTask.goalPos = {
             x: foundBlock.position.x + 0.5,
             y: foundBlock.position.y,
             z: foundBlock.position.z + 0.5,
           };
+          activeTask.lastProgressAt = now;
+          activeTask.lastProgressPos = { x: pos.x, z: pos.z };
           clearCmdPath();
           return true;
         }
 
-        // Chưa thấy trong 32 block -> chỉ khi bí mới bật Radar Tia Xa (16 tia x 7 mốc, tối đa mỗi 2.4s)
-        const needNewGoal =
-          !activeTask.goalPos ||
-          Math.hypot(activeTask.goalPos.x - pos.x, activeTask.goalPos.z - pos.z) < 3.6;
-        if (
-          !activeTask.distantTargetHint &&
-          now - (activeTask.lastDistantScanAt || 0) >= 2400
-        ) {
-          activeTask.lastDistantScanAt = now;
+        // Chưa thấy trong 32 block -> bắn ngay 32 tia radar dày đặc (16..96 block, dừng sớm khi gặp chunk chưa tải)
+        if (!activeTask.goalPos) {
           const hint = findDistantTargetHint(pos, activeTask.blockId, activeTask.blockName);
           if (hint) {
             activeTask.distantTargetHint = true;
+            activeTask.rayScanMisses = 0;
+            activeTask.rayGoalBlockKey = hint.blockPos
+              ? `${hint.blockPos.x},${hint.blockPos.y},${hint.blockPos.z}`
+              : `${Math.floor(hint.x)},${Math.floor(hint.y)},${Math.floor(hint.z)}`;
             activeTask.goalPos = { x: hint.x, y: hint.y, z: hint.z };
+            activeTask.lastProgressAt = now;
+            activeTask.lastProgressPos = { x: pos.x, z: pos.z };
             clearCmdPath();
             log(
               'CMD',
-              `Chưa thấy ${activeTask.blockName} gần — tia quét xa phát hiện hướng ${hint.compass} (cách ~${hint.dist} block), đang tiến lại tìm đường!`
+              `Tia quét xa bắt được ${activeTask.blockName} hướng ${hint.compass} (${Math.floor(hint.x)}, ${Math.floor(hint.y)}, ${Math.floor(hint.z)}, cách ~${hint.dist} block) — đi thẳng tới bằng A* 3D.`
             );
             return true;
           }
-        }
 
-        // Vẫn chưa thấy mục tiêu -> chọn hướng mới chưa rà soát và bám đúng cao độ mặt đất thật
-        if (needNewGoal) {
-          activeTask.distantTargetHint = false;
-          const nextRoam = pickSmartSearchRoamTarget(pos, activeTask, now);
-          activeTask.goalPos = { x: nextRoam.x, y: nextRoam.y, z: nextRoam.z };
-          clearCmdPath();
-          log(
-            'CMD',
-            `Chưa thấy ${activeTask.blockName} quanh đây — chủ động dò sang hướng ${nextRoam.compass} (tìm mặt đất thật, tự nhìn đường & nhảy bậc).`
-          );
+          // Không thấy ở cả 32 block lẫn 32 tia xa 96 block -> DỪNG HẲN, TUYỆT ĐỐI KHÔNG đi hướng vô định!
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+          activeTask.rayScanMisses = (activeTask.rayScanMisses || 0) + 1;
+          if (activeTask.rayScanMisses === 1) {
+            log(
+              'CMD',
+              `Không thấy ${activeTask.blockName} trong phạm vi quét 96 block — bot đứng chờ quét lại, không đi lang thang vô định.`
+            );
+          }
+          if (activeTask.rayScanMisses >= 4) {
+            if (activeTask.collected > 0 && activeTask.requester) {
+              activeTask.state = 'delivering';
+              activeTask.summary = `Hết ${activeTask.blockName} quanh đây — mang ${activeTask.collected} đã đào về giao cho ${activeTask.requester}`;
+              log('CMD', activeTask.summary);
+              notifyChanged();
+            } else {
+              const req = activeTask.requester;
+              const name = activeTask.blockName;
+              const msg = `Không tìm thấy ${name} trong phạm vi quét tia 96 block (các chunk đã nạp). Đã dừng lệnh để tránh đi vô định.`;
+              log('CMD', msg);
+              if (req) safeWhisper(req, msg, true);
+              cancelTask(msg);
+            }
+            return true;
+          }
+          lastSearchAt = now + 1100; // Nghỉ nhẹ rồi bắn lại tia để chờ chunk mới nạp
+          return true;
         }
       }
 
       if (activeTask.goalPos) {
         const navSt = navigateTowardTarget(pos, activeTask.goalPos, now, 2.6);
-        if (navSt === 'blocked' || navSt === 'arrived') {
+        const stuckTooLong =
+          now - (activeTask.lastProgressAt || now) > 6000 &&
+          Math.hypot(
+            pos.x - (activeTask.lastProgressPos?.x ?? pos.x),
+            pos.z - (activeTask.lastProgressPos?.z ?? pos.z)
+          ) < 0.8;
+
+        if (navSt === 'blocked' || stuckTooLong) {
+          const gx = Math.floor(activeTask.goalPos.x);
+          const gy = Math.floor(activeTask.goalPos.y);
+          const gz = Math.floor(activeTask.goalPos.z);
+          unreachableBlocks.set(`${gx},${gy},${gz}`, now + 30000);
+          if (activeTask.rayGoalBlockKey) {
+            unreachableBlocks.set(activeTask.rayGoalBlockKey, now + 30000);
+          }
           activeTask.goalPos = null;
+          activeTask.rayGoalBlockKey = null;
           activeTask.distantTargetHint = false;
+          lastSearchAt = 0; // Quét ngay mục tiêu khác ở tick kế tiếp
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+        } else if (navSt === 'arrived') {
+          activeTask.goalPos = null;
+          activeTask.rayGoalBlockKey = null;
+          activeTask.distantTargetHint = false;
+          lastSearchAt = 0;
+        } else if (
+          Math.hypot(
+            pos.x - (activeTask.lastProgressPos?.x ?? pos.x),
+            pos.z - (activeTask.lastProgressPos?.z ?? pos.z)
+          ) >= 0.8
+        ) {
+          activeTask.lastProgressAt = now;
+          activeTask.lastProgressPos = { x: pos.x, z: pos.z };
         }
+      } else {
+        bot.setControlState('forward', false);
+        bot.setControlState('sprint', false);
       }
       return true;
     }

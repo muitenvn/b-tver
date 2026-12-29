@@ -105,7 +105,7 @@ function isPoiBlockName(name) {
 /**
  * Tìm một ô đứng an toàn thoáng trời quanh một điểm mốc.
  */
-function findSafeStandSpotNear(bot, anchorX, anchorY, anchorZ, minDist = 2, maxDist = 4) {
+function findSafeStandSpotNear(bot, anchorX, anchorY, anchorZ, minDist = 2, maxDist = 4, requireOpenSky = false) {
   let best = null;
   for (let dx = -maxDist; dx <= maxDist; dx++) {
     for (let dz = -maxDist; dz <= maxDist; dz++) {
@@ -114,7 +114,7 @@ function findSafeStandSpotNear(bot, anchorX, anchorY, anchorZ, minDist = 2, maxD
       const tx = Math.floor(anchorX + dx);
       const tz = Math.floor(anchorZ + dz);
 
-      for (let dy = 2; dy >= -2; dy--) {
+      for (let dy = 3; dy >= -3; dy--) {
         const y = Math.floor(anchorY + dy);
         const below = getBlockSafe(bot, tx, y - 1, tz);
         const feet = getBlockSafe(bot, tx, y, tz);
@@ -127,11 +127,12 @@ function findSafeStandSpotNear(bot, anchorX, anchorY, anchorZ, minDist = 2, maxD
           isPassableBlock(feet) &&
           isPassableBlock(head) &&
           !isTallObstacle(feet) &&
-          isOpenToSky(bot, tx, y, tz, 18) &&
+          (!requireOpenSky || isOpenToSky(bot, tx, y, tz, 18)) &&
           !isCaveMouthTrap(bot, tx, y, tz)
         ) {
           const mid = (minDist + maxDist) * 0.5;
-          const score = 20 - Math.abs(dist - mid) * 3 - Math.abs(dy) * 2;
+          const skyBonus = isOpenToSky(bot, tx, y, tz, 18) ? 4 : 0;
+          const score = 20 + skyBonus - Math.abs(dist - mid) * 3 - Math.abs(dy) * 2;
           if (!best || score > best.score) {
             best = { x: tx + 0.5, y, z: tz + 0.5, score };
           }
@@ -181,7 +182,7 @@ function createGoalEngine(bot, deps) {
 
   function scheduleSafeCasualChat(playerName, text, delayMs) {
     if (!playerName || !text) return;
-    if (typeof playerName !== 'string' || !/^[A-Za-z0-9_]{3,16}$/.test(playerName)) return;
+    if (typeof playerName !== 'string' || !/^\.?[A-Za-z0-9_]{3,16}$/.test(playerName)) return;
     if (bot?.username && playerName.toLowerCase() === String(bot.username).toLowerCase()) return;
     const cleanText = String(text)
       .replace(/[\r\n\t]+/g, ' ')
@@ -258,12 +259,12 @@ function createGoalEngine(bot, deps) {
   function findVantageGoal(pos, homePos, orbitSign, now) {
     const baseY = Math.floor(pos.y + 0.15);
     const migrating = preferFarDepart || Boolean(shouldMigrateAway?.(pos.x, pos.z, now));
-    const minDist = migrating ? 12 : 8;
-    const maxDist = migrating ? 21 : 16;
+    const minDist = migrating ? 14 : 10;
+    const maxDist = migrating ? 24 : 20;
     let best = null;
 
-    for (let i = 0; i < 18; i++) {
-      const angle = (i * Math.PI * 2) / 18 + randomBetween(-0.18, 0.18);
+    for (let i = 0; i < 20; i++) {
+      const angle = (i * Math.PI * 2) / 20 + randomBetween(-0.14, 0.14);
       const dist = randomBetween(minDist, maxDist);
       const tx = Math.floor(pos.x - Math.sin(angle) * dist);
       const tz = Math.floor(pos.z - Math.cos(angle) * dist);
@@ -272,7 +273,7 @@ function createGoalEngine(bot, deps) {
       if (isGoalOnCooldown(zoneKey, now)) continue;
 
       let surfaceY = null;
-      for (let dy = 5; dy >= -3; dy--) {
+      for (let dy = 6; dy >= -4; dy--) {
         const y = baseY + dy;
         const below = getBlockSafe(bot, tx, y - 1, tz);
         const feet = getBlockSafe(bot, tx, y, tz);
@@ -291,8 +292,8 @@ function createGoalEngine(bot, deps) {
       }
 
       if (surfaceY === null) continue;
-      if (!isOpenToSky(bot, tx, surfaceY, tz, 20)) continue;
       if (isCaveMouthTrap(bot, tx, surfaceY, tz)) continue;
+      const openSky = isOpenToSky(bot, tx, surfaceY, tz, 20);
 
       let safe = true;
       let openHorizon = 0;
@@ -314,7 +315,7 @@ function createGoalEngine(bot, deps) {
       if (!safe) continue;
 
       const elevGain = Math.min(4, surfaceY - baseY);
-      let score = 26 + elevGain * 7 + openHorizon * 4.2;
+      let score = 26 + (openSky ? 8 : 0) + elevGain * 6 + openHorizon * 4.2;
 
       const visits = typeof countRecentVisits === 'function' ? countRecentVisits(tx, tz) : 0;
       score -= visits * 14;
@@ -394,9 +395,8 @@ function createGoalEngine(bot, deps) {
 
       const poiKey = `poi:${Math.floor(m.x / 3)},${Math.floor(m.z / 3)}`;
       if (isGoalOnCooldown(poiKey, now)) continue;
-      if (!isOpenToSky(bot, m.x, m.y, m.z, 18)) continue;
 
-      const standSpot = findSafeStandSpotNear(bot, m.x, m.y, m.z, 2, 4);
+      const standSpot = findSafeStandSpotNear(bot, m.x, m.y, m.z, 2, 4, false);
       if (!standSpot) continue;
 
       const blk = getBlockSafe(bot, m.x, m.y, m.z);
@@ -435,19 +435,16 @@ function createGoalEngine(bot, deps) {
 
       const dist = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
       const dy = Math.abs(e.position.y - pos.y);
-      if (dist < 5.0 || dist > 20 || dy > 4) continue;
+      if (dist < 5.0 || dist > 48 || dy > 10) continue;
 
       const entKey = `player_visit:${e.username || e.id}`;
       if (isGoalOnCooldown(entKey, now)) continue;
-      if (!isOpenToSky(bot, e.position.x, Math.floor(e.position.y + 0.15), e.position.z, 18)) {
-        continue;
-      }
 
-      // Đứng cách lịch sự 4.5..6.2 block — KHÔNG BAO GIỜ nhào sát vào mặt người chơi!
-      const standSpot = findSafeStandSpotNear(bot, e.position.x, e.position.y, e.position.z, 4.5, 6.2);
+      // Đứng cách lịch sự 4.0..5.8 block (không bắt buộc thoáng trời tuyệt đối nên tìm thấy cả trong rừng/mái nhà!)
+      const standSpot = findSafeStandSpotNear(bot, e.position.x, e.position.y, e.position.z, 4.0, 5.8, false);
       if (!standSpot) continue;
 
-      const score = 48 - dist * 0.6 + randomBetween(-2, 2);
+      const score = 48 - dist * 0.4 + randomBetween(-2, 2);
       if (!best || score > best.score) {
         best = {
           type: 'visit_player',
@@ -481,18 +478,15 @@ function createGoalEngine(bot, deps) {
 
       const dist = Math.hypot(e.position.x - pos.x, e.position.z - pos.z);
       const dy = Math.abs(e.position.y - pos.y);
-      if (dist < 2.8 || dist > 14 || dy > 4) continue;
+      if (dist < 2.8 || dist > 22 || dy > 6) continue;
 
       const entKey = `ent:${e.id}`;
       if (isGoalOnCooldown(entKey, now)) continue;
-      if (!isOpenToSky(bot, e.position.x, Math.floor(e.position.y + 0.15), e.position.z, 18)) {
-        continue;
-      }
 
-      const standSpot = findSafeStandSpotNear(bot, e.position.x, e.position.y, e.position.z, 3.2, 5.0);
+      const standSpot = findSafeStandSpotNear(bot, e.position.x, e.position.y, e.position.z, 3.0, 5.0, false);
       if (!standSpot) continue;
 
-      const score = 31 - dist * 1.1 + randomBetween(-3, 3);
+      const score = 31 - dist * 0.8 + randomBetween(-3, 3);
       if (!best || score > best.score) {
         best = {
           type: 'observe_entity',
@@ -595,8 +589,8 @@ function createGoalEngine(bot, deps) {
     bot.setControlState('back', false);
 
     if (activeGoal.type === 'visit_player') {
-      activeGoal.inspectUntil = now + randomInt(2200, 3400);
-      activeGoal.circleUntil = activeGoal.inspectUntil + randomInt(2400, 3800);
+      activeGoal.inspectUntil = now + randomInt(1600, 2600);
+      activeGoal.circleUntil = activeGoal.inspectUntil + randomInt(900, 1500);
       // Cúi nhẹ 1 cái như gật đầu chào
       if (Math.random() < 0.55) {
         activeGoal.greetedPlayer = true;
@@ -607,7 +601,7 @@ function createGoalEngine(bot, deps) {
           } catch {
             // ignore
           }
-        }, randomInt(320, 620));
+        }, randomInt(260, 480));
       }
       // Rất hiếm (35% của những lần ghé hiếm hoi, tối thiểu cách nhau 10 phút) mới nhắn riêng 1 câu siêu ngắn
       const targetPlayerName =
@@ -621,19 +615,16 @@ function createGoalEngine(bot, deps) {
       return;
     }
 
+    // Dừng ngắm cực gọn (1.0–2.1s) rồi đi tiếp — không đứng ngơ 5–6 giây nhìn đất!
     activeGoal.inspectUntil =
       now +
       (activeGoal.type === 'vantage'
-        ? randomInt(3000, 5600)
+        ? randomInt(900, 1600)
         : activeGoal.type === 'poi'
-          ? randomInt(2600, 4600)
-          : randomInt(2400, 4200));
+          ? randomInt(1200, 2100)
+          : randomInt(1100, 1900));
 
-    if (activeGoal.type === 'poi' && Math.random() < 0.25) {
-      bot.setControlState('sneak', true);
-    } else {
-      bot.setControlState('sneak', false);
-    }
+    bot.setControlState('sneak', false);
   }
 
   /**
@@ -667,35 +658,38 @@ function createGoalEngine(bot, deps) {
       const lookYaw = Math.atan2(-dx, -dz);
       setLookTarget(lookYaw, Math.max(-0.5, Math.min(0.4, Math.atan2(dy, Math.max(0.6, dist)))));
 
-      // Pha 1: Đứng nhìn bình tĩnh (nếu người chơi bước sát < 3.6 block thì lùi nhẹ giữ khoảng cách lịch sự)
+      // Pha 1 & 2: Đứng nhìn ngắn rồi chỉ lách ngang khi thực sự thoáng an toàn (không đâm tường/hố)
+      bot.setControlState('sneak', false);
+      bot.setControlState('sprint', false);
       if (now < activeGoal.inspectUntil) {
         bot.setControlState('forward', false);
-        bot.setControlState('sprint', false);
         bot.setControlState('left', false);
         bot.setControlState('right', false);
-        if (dist < 3.6) {
+        if (dist < 3.4) {
           const backYaw = normalizeAngle(bot.entity.yaw + Math.PI);
-          bot.setControlState('back', isDirectionSafeStep(bot, pos, backYaw, 0.9, true).safe);
+          bot.setControlState('back', isDirectionSafeStep(bot, pos, backYaw, 0.9, false).safe);
         } else {
           bot.setControlState('back', false);
         }
         return true;
       }
 
-      // Pha 2: Đi lượn 1 vòng nhỏ quanh khoảng cách 4.2-6.2 block rồi chuẩn bị chạy đi chỗ khác
-      bot.setControlState('sneak', false);
-      bot.setControlState('sprint', false);
       const sideYaw = normalizeAngle(
         bot.entity.yaw + (activeGoal.circleDir < 0 ? Math.PI / 2 : -Math.PI / 2)
       );
-      const sideSafe = isDirectionSafeStep(bot, pos, sideYaw, 0.95, true).safe;
-      if (!sideSafe) {
-        activeGoal.circleDir = -activeGoal.circleDir;
+      const sideCheck = isDirectionSafeStep(bot, pos, sideYaw, 0.95, false);
+      if (!sideCheck.safe || sideCheck.kind !== 'flat') {
+        activeGoal.circleUntil = now;
+        bot.setControlState('left', false);
+        bot.setControlState('right', false);
+        bot.setControlState('back', false);
+        bot.setControlState('forward', false);
+        return true;
       }
-      bot.setControlState('left', sideSafe && activeGoal.circleDir < 0);
-      bot.setControlState('right', sideSafe && activeGoal.circleDir > 0);
-      bot.setControlState('back', dist < 3.8);
-      bot.setControlState('forward', dist > 6.4);
+      bot.setControlState('left', activeGoal.circleDir < 0);
+      bot.setControlState('right', activeGoal.circleDir > 0);
+      bot.setControlState('back', false);
+      bot.setControlState('forward', false);
       return true;
     }
 
@@ -727,20 +721,26 @@ function createGoalEngine(bot, deps) {
         const dy = activeGoal.focusPos.y - (pos.y + 1.62);
         const baseYaw = Math.atan2(-dx, -dz);
         const basePitch = Math.atan2(dy, Math.max(0.5, Math.hypot(dx, dz)));
-        setLookTarget(
-          normalizeAngle(baseYaw + randomBetween(-0.28, 0.28)),
-          basePitch + randomBetween(-0.08, 0.08)
-        );
+        setLookTarget(baseYaw, basePitch);
       } else {
         setLookTarget(
-          normalizeAngle(bot.entity.yaw + randomBetween(-1.35, 1.35)),
-          randomBetween(-0.16, 0.16)
+          normalizeAngle(bot.entity.yaw + randomBetween(-0.55, 0.55)),
+          randomBetween(-0.08, 0.08)
         );
       }
-      activeGoal.nextGlanceAt = now + randomInt(1450, 2600);
+      activeGoal.nextGlanceAt = now + randomInt(900, 1400);
     }
 
     return true;
+  }
+
+  function markGoalUnreachable(goal, now = Date.now()) {
+    if (goal && goal.key) {
+      markGoalCooldown(goal.key, 60000, now);
+    }
+    if (activeGoal && (!goal || activeGoal === goal)) {
+      activeGoal = null;
+    }
   }
 
   function clearGoal() {
@@ -765,6 +765,7 @@ function createGoalEngine(bot, deps) {
     beginInspection,
     tickInspection,
     handleCasualChatReply,
+    markGoalUnreachable,
     clearGoal,
     reset,
   };

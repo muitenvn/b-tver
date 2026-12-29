@@ -208,6 +208,8 @@ let runtimeStatus: RuntimeStatus = 'stopped';
 let currentStartedAt: string | null = null;
 let activeConfig: BotConfigPayload | null = null;
 let activeSessionId: number | null = null;
+let lastError: string | null = null;
+let lastExitCode: number | null = null;
 let stopRequested = false;
 let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -948,6 +950,8 @@ async function createServer() {
     const startedAt = new Date().toISOString();
 
     stopRequested = false;
+    lastError = null;
+    lastExitCode = null;
     resetMapTelemetry();
     runtimeStatus = 'initializing';
     currentStartedAt = startedAt;
@@ -975,6 +979,12 @@ async function createServer() {
       session_id: sessionId,
       server_time: Date.now(),
       state: latestModState,
+    });
+    broadcastModEvent('bots', {
+      bots: getActiveBotsList(),
+      bots_detail: getActiveBotsDetail(),
+      active_bot_name: getActiveBotName(),
+      server_time: Date.now(),
     });
 
     const botHeapMb = process.env.RENDER === 'true' ? 200 : 256;
@@ -1076,7 +1086,8 @@ async function createServer() {
     });
 
     child.on('error', (err) => {
-      pushLog('stderr', `Lỗi khởi chạy tiến trình bot: ${err.message}`);
+      lastError = `Lỗi khởi chạy tiến trình bot: ${err.message}`;
+      pushLog('stderr', lastError);
     });
 
     child.on('close', (code) => {
@@ -1115,6 +1126,11 @@ async function createServer() {
         `Phiên #${sessionId} đã kết thúc (${finalStatus}, mã thoát: ${code ?? 'null'}).`
       );
 
+      lastExitCode = code;
+      if (finalStatus === 'error') {
+        lastError = `Tiến trình bot thoát bất thường (mã: ${code ?? 'null'}).`;
+      }
+
       if (activeChild === child) {
         activeChild = null;
         runtimeStatus = 'stopped';
@@ -1127,7 +1143,15 @@ async function createServer() {
           status: runtimeStatus,
           session_id: null,
           server_time: Date.now(),
+          last_error: lastError,
+          last_exit_code: lastExitCode,
           state: null,
+        });
+        broadcastModEvent('bots', {
+          bots: getActiveBotsList(),
+          bots_detail: getActiveBotsDetail(),
+          active_bot_name: null,
+          server_time: Date.now(),
         });
       }
     });
@@ -1137,12 +1161,17 @@ async function createServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const activeName = getActiveBotName();
+    pruneIdleModClients();
     res.json({
       ok: true,
       status: runtimeStatus,
       bot_running: runtimeStatus === 'running',
       bot_name: activeName,
       bots: getActiveBotsList(),
+      active_clients: connectedModClients.size,
+      queued_commands: queuedCommandCount,
+      last_error: lastError,
+      last_exit_code: lastExitCode,
       uptime_sec: Math.floor(process.uptime()),
       memory_mb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
       mod_protocol: MOD_BRIDGE_PROTOCOL_VERSION,
@@ -1308,6 +1337,10 @@ async function createServer() {
       bot_name: activeName,
       bots: getActiveBotsList(),
       bots_detail: getActiveBotsDetail(),
+      active_clients: connectedModClients.size,
+      queued_commands: queuedCommandCount,
+      last_error: lastError,
+      last_exit_code: lastExitCode,
       mineflayer_version: mfInfo.mineflayerVersion,
       max_mc_version: mfInfo.max,
       capabilities: [
@@ -1318,6 +1351,9 @@ async function createServer() {
         'batch',
         'sse_events',
         'lifecycle',
+        'restart',
+        'bots_list',
+        'logs',
         'bedrock_dot_names',
         'bot_selector',
         'whisper_fallback',
@@ -1329,14 +1365,54 @@ async function createServer() {
         ping: '/api/mod/ping',
         handshake: '/api/mod/handshake',
         commands: '/api/mod/commands',
+        bots: '/api/mod/bots',
+        logs: '/api/mod/logs',
         state: '/api/mod/state',
         command: '/api/mod/command',
         batch: '/api/mod/batch',
         events: '/api/mod/events',
         start: '/api/mod/bot/start',
         stop: '/api/mod/bot/stop',
+        restart: '/api/mod/bot/restart',
       },
       state: latestModState,
+    });
+  });
+
+  // 2c. Danh sách bot & cấu hình đa bot cho App/Plugin
+  app.get('/api/mod/bots', requireModAuth, (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 120)) return;
+    pruneIdleModClients();
+    res.json({
+      ok: true,
+      protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      server_time: Date.now(),
+      status: runtimeStatus,
+      host_mode: process.env.RENDER === 'true' ? 'render' : 'standard',
+      max_concurrent_bots: 1,
+      active_bot_name: getActiveBotName(),
+      bots: getActiveBotsList(),
+      bots_detail: getActiveBotsDetail(),
+      active_clients: connectedModClients.size,
+      queued_commands: queuedCommandCount,
+      last_error: lastError,
+      last_exit_code: lastExitCode,
+    });
+  });
+
+  // 2d. Lấy log gần nhất phục vụ chẩn đoán từ App/Plugin (giới hạn 1..100 dòng)
+  app.get('/api/mod/logs', requireModAuth, (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 60)) return;
+    const rawLimit = Number(req.query.limit ?? 30);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 30;
+    const logs = logBuffer.slice(-limit);
+    res.json({
+      ok: true,
+      protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      server_time: Date.now(),
+      status: runtimeStatus,
+      total: logs.length,
+      logs,
     });
   });
 
@@ -1421,7 +1497,11 @@ async function createServer() {
           : runtimeStatus === 'initializing'
             ? 'Bot đang khởi tạo.'
             : 'Bot đang dừng.',
-      error: null,
+      error: lastError,
+      last_error: lastError,
+      last_exit_code: lastExitCode,
+      active_clients: connectedModClients.size,
+      queued_commands: queuedCommandCount,
       session_id: activeSessionId,
       bot_name: activeName,
       bots: getActiveBotsList(),
@@ -1689,6 +1769,79 @@ async function createServer() {
     });
   });
 
+  // Khởi động lại bot an toàn (giữ cấu hình gần nhất hoặc nhận cấu hình mới)
+  app.post('/api/mod/bot/restart', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 10)) return;
+    const bodyObj = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const botCheck = checkBotSelectorMatch(extractRequestedBotName(bodyObj, req.query as Record<string, unknown>));
+    if (!botCheck.ok && activeChild) {
+      res.status(404).json({
+        ok: false,
+        status: runtimeStatus,
+        error: botCheck.error,
+        bots: getActiveBotsList(),
+        state: latestModState,
+      });
+      return;
+    }
+
+    let nextCfg: BotConfigPayload | null = activeConfig;
+    const hasOverrideKeys = Object.keys(bodyObj).some(
+      (k) => !['bot', 'bot_name', 'botName'].includes(k)
+    );
+    if (hasOverrideKeys) {
+      const validated = validateConfig({ ...(activeConfig || {}), ...bodyObj });
+      if (!validated.ok) {
+        res.status(400).json({ ok: false, status: runtimeStatus, error: validated.error });
+        return;
+      }
+      nextCfg = validated.data;
+    }
+    if (!nextCfg) {
+      res.status(400).json({
+        ok: false,
+        status: runtimeStatus,
+        error: 'Chưa có cấu hình bot trước đó để khởi động lại. Hãy truyền host/port hoặc gọi /api/mod/bot/start.',
+      });
+      return;
+    }
+
+    if (activeChild) {
+      stopRunningBot();
+      let waited = 0;
+      while (activeChild && waited < 2800) {
+        await new Promise((r) => setTimeout(r, 150));
+        waited += 150;
+      }
+    }
+    if (activeChild) {
+      res.status(409).json({
+        ok: false,
+        status: runtimeStatus,
+        error: 'Tiến trình bot cũ chưa thoát kịp. Vui lòng thử lại sau vài giây.',
+      });
+      return;
+    }
+
+    const started = startBotSession(nextCfg);
+    if (!started.ok) {
+      res.status(started.statusCode).json({
+        ok: false,
+        status: runtimeStatus,
+        error: started.error,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      restarted: true,
+      session_id: started.session_id,
+      status: started.status,
+      bot_name: getActiveBotName(),
+      message: `Đã khởi động lại bot (phiên #${started.session_id}).`,
+    });
+  });
+
   const isProduction =
     process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
 
@@ -1715,6 +1868,9 @@ async function createServer() {
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Minecraft AFK Bot Console server listening on http://0.0.0.0:${port}`);
   });
+  // Tối ưu giữ kết nối ổn định phía sau reverse proxy của Render
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
 
   const handleExit = () => {
     stopRunningBot();

@@ -1714,20 +1714,11 @@ function attachSmartBehaviors(bot) {
     const yawToLook = Math.atan2(-ldx, -ldz);
     const blendYaw = !stepCtrl.climbingThisWp && Math.abs(normalizeAngle(yawToLook - moveYaw)) < 0.55 ? yawToLook : moveYaw;
 
-    // Thỉnh thoảng liếc ngang nhẹ khi đang đi trên đoạn phẳng thoáng
-    if (!stepCtrl.isStepUpContext && now > glanceUntil && Math.random() < 0.015 && nearCheck.kind === 'flat') {
-      glanceOffsetYaw = randomBetween(-0.36, 0.36);
-      glanceOffsetPitch = randomBetween(-0.12, 0.08);
-      glanceUntil = now + randomInt(420, 780);
-    }
-
-    const activeGlanceYaw = !stepCtrl.isStepUpContext && now < glanceUntil ? glanceOffsetYaw : 0;
-    const activeGlancePitch = !stepCtrl.isStepUpContext && now < glanceUntil ? glanceOffsetPitch : 0;
-
-    targetYaw = normalizeAngle(blendYaw + activeGlanceYaw);
+    // Nhìn thẳng về điểm tiếp theo của đường đi (không giật đầu ngó ngang ngẫu nhiên như ngơ ngáo!)
+    targetYaw = blendYaw;
     targetPitch = Math.max(
       -0.42,
-      Math.min(0.4, Math.atan2(ldy * 0.5, lookDist) + activeGlancePitch)
+      Math.min(0.4, Math.atan2(ldy * 0.5, lookDist))
     );
 
     const signedYawErr = normalizeAngle(moveYaw - bot.entity.yaw);
@@ -2176,7 +2167,7 @@ function attachSmartBehaviors(bot) {
     if (phase === 'unstuck') {
       if (now < unstuckUntil) {
         const backYaw = normalizeAngle(bot.entity.yaw + Math.PI);
-        const backSafe = isDirectionSafeStep(bot, pos, backYaw, 0.85, true).safe;
+        const backSafe = isDirectionSafeStep(bot, pos, backYaw, 0.85, false).safe;
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
         bot.setControlState('back', backSafe);
@@ -2254,11 +2245,15 @@ function attachSmartBehaviors(bot) {
         targetYaw = escape ? escape.yaw : normalizeAngle(bot.entity.yaw + randomBetween(1.8, 3.6));
         targetPitch = randomBetween(-0.08, 0.06);
         phase = 'unstuck';
-        unstuckUntil = now + 560;
+        unstuckUntil = now + 320;
+        if (goal) {
+          goalEngine.markGoalUnreachable(goal, now);
+          goal = null;
+        }
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
         if (bot.entity.onGround) {
-          triggerShortJump(220);
+          triggerShortJump(240);
         }
         return;
       } else {
@@ -2268,20 +2263,32 @@ function attachSmartBehaviors(bot) {
 
     // 6. Thực thi hành trình tới mục tiêu hiện tại bằng Micro-A* 3D tốc độ cao + bắc cầu ngắn / đặt bậc đệm
     if (goal && goal.targetPos) {
-      // Nếu là mục tiêu ghé thăm người chơi hiếm hoi -> luôn dừng ở khoảng cách lịch sự (~4.8-5.2 block), KHÔNG nhào vào sát mặt!
-      if (goal.type === 'visit_player' && goal.entityId !== null && bot.entities?.[goal.entityId]?.position) {
-        const pPos = bot.entities[goal.entityId].position;
-        const distPlayer = Math.hypot(pPos.x - pos.x, pPos.z - pos.z);
-        if (distPlayer <= 5.2 && Math.abs(pPos.y - pos.y) <= 3.5) {
+      // Bám theo tọa độ thật của người chơi / động vật khi chúng di chuyển (không đi tới chỗ trống cũ!)
+      if (
+        (goal.type === 'visit_player' || goal.type === 'observe_entity') &&
+        goal.entityId !== null &&
+        bot.entities?.[goal.entityId]?.position
+      ) {
+        const ePos = bot.entities[goal.entityId].position;
+        const distEnt = Math.hypot(ePos.x - pos.x, ePos.z - pos.z);
+        const stopAt = goal.type === 'visit_player' ? 5.2 : 3.8;
+        if (distEnt <= stopAt && Math.abs(ePos.y - pos.y) <= 3.5) {
           clearActivePath();
           goalEngine.beginInspection(pos, now);
           return;
+        }
+        // Cập nhật điểm đến mới nếu thực thể đã bước đi xa hơn 2 block khỏi target cũ
+        if (Math.hypot(ePos.x - goal.targetPos.x, ePos.z - goal.targetPos.z) > 2.0) {
+          goal.targetPos = { x: ePos.x, y: ePos.y, z: ePos.z };
+          goal.focusPos = { x: ePos.x, y: ePos.y + 1.45, z: ePos.z };
+          clearActivePath();
+          lastPathPlanAt = 0;
         }
       }
 
       const distGoal = Math.hypot(goal.targetPos.x - pos.x, goal.targetPos.z - pos.z);
       const dyGoal = Math.abs(goal.targetPos.y - pos.y);
-      if (distGoal <= 1.4 && dyGoal <= 1.5) {
+      if (distGoal <= 1.5 && dyGoal <= 1.6) {
         clearActivePath();
         goalEngine.beginInspection(pos, now);
         return;
@@ -2308,7 +2315,7 @@ function attachSmartBehaviors(bot) {
       }
 
       if (pathMode === 'goal' && activePath.length > 0) {
-        const status = followActivePathTick(pos, now, { requireOpenSky: true, allowSprint: true });
+        const status = followActivePathTick(pos, now, { requireOpenSky: false, allowSprint: true });
         if (status === 'following') return;
         if (status === 'arrived') {
           goalEngine.beginInspection(pos, now);
@@ -2316,13 +2323,13 @@ function attachSmartBehaviors(bot) {
         }
       }
 
-      if (now - lastPathPlanAt >= 500) {
+      if (now - lastPathPlanAt >= 420) {
         lastPathPlanAt = now;
         const plan = findPath3D(bot, pos, goal.targetPos, {
-          avoidCaves: true,
-          maxNodes: 200,
-          maxRange: 22,
-          goalRadius: 1.4,
+          avoidCaves: false,
+          maxNodes: 260,
+          maxRange: 26,
+          goalRadius: 1.5,
           humanJitter: true,
           visitedPenaltyFn: (x, z) =>
             countRecentVisits(x, z) * 0.55 + areaSensor.getZonePenalty(x, z, now) * 0.45,
@@ -2332,10 +2339,10 @@ function attachSmartBehaviors(bot) {
           pathIndex = 0;
           pathMode = 'goal';
           waypointStartedAt = now;
-          const st = followActivePathTick(pos, now, { requireOpenSky: true, allowSprint: true });
+          const st = followActivePathTick(pos, now, { requireOpenSky: false, allowSprint: true });
           if (st === 'following') return;
         } else {
-          // Không tìm thấy đường tới mục tiêu này -> thử xem có khe/vách đặt khối qua được không, nếu không đổi mục tiêu khác
+          // Không tìm thấy đường tới mục tiêu này -> thử xem có khe/vách đặt khối qua được không, nếu không khóa mục tiêu 60s để chọn điểm khác
           if (blockPlacer.isAvailable()) {
             const bridgeOpp = detectBridgeOpportunity(bot, pos, desiredGoalYaw);
             if (bridgeOpp) {
@@ -2350,21 +2357,22 @@ function attachSmartBehaviors(bot) {
               return;
             }
           }
-          goalEngine.clearGoal();
+          goalEngine.markGoalUnreachable(goal, now);
+          lastPathPlanAt = 0;
         }
       }
     }
 
-    // 7. Dự phòng nếu xung quanh không có điểm mốc/đồi phù hợp: chọn điểm thoáng mặt đất rồi tìm đường Micro-A*
-    if (now - lastPathPlanAt >= 550) {
+    // 7. Dự phòng nếu xung quanh không có điểm mốc/đồi phù hợp: chọn điểm thoáng mặt đất rồi tìm đường A* 3D
+    if (now - lastPathPlanAt >= 500) {
       lastPathPlanAt = now;
       const wpTarget = pickSmartSurfaceWaypoint(bot, pos, homePos, orbitSign, countRecentVisits);
       if (wpTarget) {
         const plan = findPath3D(bot, pos, wpTarget, {
-          avoidCaves: true,
-          maxNodes: 180,
-          maxRange: 20,
-          goalRadius: 1.4,
+          avoidCaves: false,
+          maxNodes: 240,
+          maxRange: 24,
+          goalRadius: 1.5,
           humanJitter: true,
           visitedPenaltyFn: (x, z) =>
             countRecentVisits(x, z) * 0.65 + areaSensor.getZonePenalty(x, z, now) * 0.45,
@@ -2374,13 +2382,13 @@ function attachSmartBehaviors(bot) {
           pathIndex = 0;
           pathMode = 'goal';
           waypointStartedAt = now;
-          const st = followActivePathTick(pos, now, { requireOpenSky: true, allowSprint: true });
+          const st = followActivePathTick(pos, now, { requireOpenSky: false, allowSprint: true });
           if (st === 'following') return;
         }
       }
     }
 
-    // 8. Cảm biến quạt 3D dự phòng cuối cùng (hoặc leo/đào thoát nếu bị vây kín 360 độ)
+    // 8. Khi chưa lập được đường A* 3D: KHÔNG đi thẳng vô định; chỉ giữ an toàn, quay tìm hướng mới hoặc thoát hố kín 360 độ
     const forwardBest = findBestDirection3D(pos, bot.entity.yaw, false);
     if (!forwardBest || !forwardBest.walkable) {
       bot.setControlState('forward', false);
@@ -2409,18 +2417,15 @@ function attachSmartBehaviors(bot) {
           ? 0.14
           : randomBetween(-0.08, 0.06);
 
-    const yawError = Math.abs(normalizeAngle(targetYaw - bot.entity.yaw));
-    if (yawError > 1.1) {
-      bot.setControlState('forward', false);
-      bot.setControlState('sprint', false);
-      return;
-    }
-
-    bot.setControlState('sneak', false);
-    bot.setControlState('forward', true);
+    bot.setControlState('forward', false);
     bot.setControlState('sprint', false);
     if (forwardBest.firstStepKind === 'step_up' && bot.entity.onGround) {
-      triggerShortJump(240);
+      const yawError = Math.abs(normalizeAngle(targetYaw - bot.entity.yaw));
+      if (yawError <= 0.75) {
+        bot.setControlState('sneak', false);
+        bot.setControlState('forward', true);
+        triggerShortJump(260);
+      }
     }
   }
 
