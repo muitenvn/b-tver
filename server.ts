@@ -26,6 +26,7 @@ interface BotConfigPayload {
   enable_chat_commands: boolean;
   command_owners: string;
   enable_spawn_chest: boolean;
+  exclude_usernames?: string[];
 }
 
 interface BotLogEntry {
@@ -173,8 +174,16 @@ interface ModClientRecord {
   modName: string;
   modVersion: string;
   playerName: string | null;
+  channel: string;
   connectedAt: number;
   lastSeenAt: number;
+}
+
+interface ModSseClientEntry {
+  res: Response;
+  instanceId: string;
+  channel: string;
+  botFilter: string | null;
 }
 
 interface CommandDispatchResult {
@@ -234,13 +243,49 @@ let commandDispatchChain: Promise<void> = Promise.resolve();
 let queuedCommandCount = 0;
 
 // Quản lý Mod client kết nối trực tiếp & luồng SSE thời gian thực
-const modSseClients = new Set<Response>();
+const modSseClients = new Set<ModSseClientEntry>();
 const connectedModClients = new Map<string, ModClientRecord>();
+const modRequestChannelMap = new WeakMap<Request, string>();
 let lastModPingAt: number | null = null;
 let lastSseStateBroadcastAt = 0;
 
 // Rate limiter trượt gọn nhẹ theo IP cho /api/mod/*
 const modRateLimitMap = new Map<string, number[]>();
+
+const INSTANCE_TAG_REGEX = /^[A-Za-z0-9_.-]{1,32}$/;
+
+function normalizeInstanceSlug(raw: string): string {
+  const lower = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_.-]/g, '');
+  if (lower === 'ai-studio' || lower === 'ai_studio' || lower === 'studio') return 'aistudio';
+  if (lower === 'render-web' || lower === 'render_web') return 'render';
+  return lower.slice(0, 32);
+}
+
+function getInstanceId(): string {
+  const envId = normalizeInstanceSlug(process.env.BOT_INSTANCE_ID || process.env.BOT_CHANNEL || '');
+  if (envId) return envId;
+  if (process.env.RENDER === 'true' || Boolean(process.env.RENDER_SERVICE_ID)) return 'render';
+  if (process.env.K_SERVICE || String(process.env.APP_URL || '').includes('run.app')) return 'aistudio';
+  return 'default';
+}
+
+function getInstanceLabel(): string {
+  const custom = String(process.env.BOT_INSTANCE_LABEL || '').trim().slice(0, 32);
+  if (custom) return custom;
+  const id = getInstanceId();
+  if (id === 'render') return 'Render';
+  if (id === 'aistudio') return 'AI Studio';
+  return id;
+}
+
+function getLockedBotName(): string | null {
+  const raw = String(process.env.BOT_LOCKED_NAME || process.env.BOT_ALLOWED_NAME || '').trim();
+  if (!raw) return null;
+  return BEDROCK_PLAYER_NAME_REGEX.test(raw) ? raw : null;
+}
 
 function getConfiguredModApiKey(): string {
   return String(process.env.MOD_API_KEY || '').trim();
@@ -259,6 +304,50 @@ function extractModApiKeyFromHeaders(req: Request): string {
   }
   const directHeader = req.header('x-mod-key') || '';
   return directHeader.trim();
+}
+
+function splitKeyAndInlineTag(rawProvided: string): { secret: string; tag: string | null } {
+  const hashIdx = rawProvided.lastIndexOf('#');
+  const atIdx = rawProvided.lastIndexOf('@');
+  const idx = Math.max(hashIdx, atIdx);
+  if (idx > 0 && idx < rawProvided.length - 1) {
+    const tag = rawProvided.slice(idx + 1).trim();
+    if (INSTANCE_TAG_REGEX.test(tag)) {
+      return { secret: rawProvided.slice(0, idx), tag };
+    }
+  }
+  return { secret: rawProvided, tag: null };
+}
+
+function extractRequestedInstance(
+  body: Record<string, unknown> | null,
+  query?: Record<string, unknown>,
+  req?: Request
+): string {
+  const hInst = req
+    ? req.header('x-bot-instance') || req.header('x-bot-channel') || req.header('x-instance-id') || ''
+    : '';
+  const qInst =
+    typeof query?.instance === 'string'
+      ? query.instance
+      : typeof query?.instance_id === 'string'
+        ? query.instance_id
+        : typeof query?.channel === 'string'
+          ? query.channel
+          : typeof query?.node === 'string'
+            ? query.node
+            : '';
+  const bInst =
+    typeof body?.instance_id === 'string'
+      ? body.instance_id
+      : typeof body?.instance === 'string'
+        ? body.instance
+        : typeof body?.channel === 'string'
+          ? body.channel
+          : typeof body?.node === 'string'
+            ? body.node
+            : '';
+  return String(hInst || bInst || qInst || '').trim();
 }
 
 // Chấp nhận cả tên Java và tên Bedrock/Geyser có dấu "." ở đầu (VD: Ngocmuiten hoặc .Ngocmuiten)
@@ -302,16 +391,49 @@ function getActiveBotsDetail(): Array<{
 }
 
 function extractRequestedBotName(body: Record<string, unknown> | null, query?: Record<string, unknown>): string {
-  const qBot = typeof query?.bot === 'string' ? query.bot : typeof query?.bot_name === 'string' ? query.bot_name : '';
+  const qBot =
+    typeof query?.bot === 'string'
+      ? query.bot
+      : typeof query?.bot_name === 'string'
+        ? query.bot_name
+        : typeof query?.expected_bot === 'string'
+          ? query.expected_bot
+          : '';
   const bBot =
     typeof body?.bot_name === 'string'
       ? body.bot_name
       : typeof body?.botName === 'string'
         ? body.botName
-        : typeof body?.bot === 'string'
-          ? body.bot
-          : '';
+        : typeof body?.expected_bot === 'string'
+          ? body.expected_bot
+          : typeof body?.bot === 'string'
+            ? body.bot
+            : '';
   return (bBot || qBot || '').trim();
+}
+
+function getPreferredBotName(): string | null {
+  return getLockedBotName() || getActiveBotName() || (activeConfig && !activeConfig.random_username ? activeConfig.custom_username : null);
+}
+
+function matchesInlineTag(tag: string): boolean {
+  const normalizedTag = normalizeInstanceSlug(tag);
+  const currentId = getInstanceId();
+  if (normalizedTag && normalizedTag === currentId) return true;
+  if (BEDROCK_PLAYER_NAME_REGEX.test(tag)) {
+    const tagKey = normalizePlayerKey(tag);
+    const locked = getLockedBotName();
+    if (locked && normalizePlayerKey(locked) === tagKey) return true;
+    const active = getActiveBotName();
+    if (active && runtimeStatus !== 'stopped' && normalizePlayerKey(active) === tagKey) return true;
+    const pref = getPreferredBotName();
+    if (pref && normalizePlayerKey(pref) === tagKey) return true;
+  }
+  return false;
+}
+
+function getRequestChannel(req: Request): string {
+  return modRequestChannelMap.get(req) || getInstanceId();
 }
 
 let cachedCommandRegistry: ModCommandDescriptor[] | null = null;
@@ -331,7 +453,10 @@ function getCommandRegistryCatalog(): ModCommandDescriptor[] {
   return [];
 }
 
-function checkBotSelectorMatch(requestedBot: unknown): { ok: true } | { ok: false; error: string } {
+function checkBotSelectorMatch(
+  requestedBot: unknown,
+  options?: { allowWhenStopped?: boolean }
+): { ok: true } | { ok: false; error: string; wrongBot?: boolean } {
   if (typeof requestedBot !== 'string' || !requestedBot.trim()) {
     return { ok: true };
   }
@@ -339,17 +464,34 @@ function checkBotSelectorMatch(requestedBot: unknown): { ok: true } | { ok: fals
   if (!BEDROCK_PLAYER_NAME_REGEX.test(clean)) {
     return { ok: false, error: 'Tên bot_name không hợp lệ (3–16 ký tự chữ, số, _ hoặc dấu . ở đầu).' };
   }
+  const reqKey = normalizePlayerKey(clean);
+  const lockedName = getLockedBotName();
   const activeName = getActiveBotName();
-  if (!activeName || runtimeStatus === 'stopped') {
-    return { ok: false, error: `Hiện không có bot "${clean}" đang chạy.` };
+
+  if (activeName && runtimeStatus !== 'stopped') {
+    if (normalizePlayerKey(activeName) !== reqKey) {
+      return {
+        ok: false,
+        wrongBot: true,
+        error: `Không tìm thấy bot "${clean}" trên luồng "${getInstanceId()}". Bot đang chạy hiện tại: ${activeName}.`,
+      };
+    }
+    return { ok: true };
   }
-  if (normalizePlayerKey(activeName) !== normalizePlayerKey(clean)) {
+
+  if (lockedName && normalizePlayerKey(lockedName) !== reqKey) {
     return {
       ok: false,
-      error: `Không tìm thấy bot "${clean}". Bot đang chạy hiện tại: ${activeName}.`,
+      wrongBot: true,
+      error: `Luồng "${getInstanceId()}" (${getInstanceLabel()}) đang khóa riêng cho bot "${lockedName}", không nhận "${clean}".`,
     };
   }
-  return { ok: true };
+
+  if (options?.allowWhenStopped) {
+    return { ok: true };
+  }
+
+  return { ok: false, error: `Hiện không có bot "${clean}" đang chạy trên luồng "${getInstanceId()}".` };
 }
 
 function normalizeModState(raw: ModBotState | null): ModBotState | null {
@@ -415,20 +557,96 @@ function isVersionSupportedByMineflayer(version: string): { ok: boolean; max: st
 
 function requireModAuth(req: Request, res: Response, next: NextFunction): void {
   const expectedKey = getConfiguredModApiKey();
-  if (!expectedKey) {
-    next();
-    return;
-  }
   const provided = extractModApiKeyFromHeaders(req);
-  if (!provided || !constantTimeSecretMatch(provided, expectedKey)) {
-    res.status(401).json({
-      ok: false,
-      status: runtimeStatus,
-      error: 'Thiếu hoặc sai khóa kết nối Mod (gửi qua header Authorization: Bearer <key> hoặc X-Mod-Key).',
-      state: latestModState,
-    });
-    return;
+  let keyTag: string | null = null;
+
+  if (expectedKey) {
+    if (!provided) {
+      res.status(401).json({
+        ok: false,
+        status: runtimeStatus,
+        error: 'Thiếu hoặc sai khóa kết nối Mod (gửi qua header Authorization: Bearer <key> hoặc X-Mod-Key).',
+      });
+      return;
+    }
+    if (!constantTimeSecretMatch(provided, expectedKey)) {
+      const split = splitKeyAndInlineTag(provided);
+      if (!split.tag || !constantTimeSecretMatch(split.secret, expectedKey)) {
+        res.status(401).json({
+          ok: false,
+          status: runtimeStatus,
+          error: 'Thiếu hoặc sai khóa kết nối Mod (gửi qua header Authorization: Bearer <key> hoặc X-Mod-Key).',
+        });
+        return;
+      }
+      keyTag = split.tag;
+    }
+  } else if (provided) {
+    const split = splitKeyAndInlineTag(provided);
+    if (split.tag) {
+      keyTag = split.tag;
+    }
   }
+
+  const currentInstanceId = getInstanceId();
+  const currentLabel = getInstanceLabel();
+  res.setHeader('X-Bot-Instance', currentInstanceId);
+  res.setHeader('X-Bot-Channel', currentInstanceId);
+
+  const bodyObj =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : null;
+  const explicitInstance = extractRequestedInstance(bodyObj, req.query as Record<string, unknown>, req);
+
+  if (explicitInstance) {
+    if (!INSTANCE_TAG_REGEX.test(explicitInstance)) {
+      res.status(400).json({
+        ok: false,
+        status: runtimeStatus,
+        instance_id: currentInstanceId,
+        error: 'Giá trị instance/channel không hợp lệ (1–32 ký tự chữ, số, _, -, .).',
+      });
+      return;
+    }
+    const requestedSlug = normalizeInstanceSlug(explicitInstance);
+    if (requestedSlug !== currentInstanceId) {
+      res.status(409).json({
+        ok: false,
+        wrong_instance: true,
+        status: runtimeStatus,
+        current_instance: currentInstanceId,
+        current_label: currentLabel,
+        requested_instance: explicitInstance,
+        bot_name: getActiveBotName(),
+        locked_bot_name: getLockedBotName(),
+        bots: getActiveBotsList(),
+        error: `Yêu cầu dành cho luồng "${explicitInstance}" nhưng máy chủ này là "${currentInstanceId}" (${currentLabel}).`,
+      });
+      return;
+    }
+    modRequestChannelMap.set(req, requestedSlug);
+  } else if (keyTag) {
+    if (!matchesInlineTag(keyTag)) {
+      res.status(409).json({
+        ok: false,
+        wrong_instance: true,
+        status: runtimeStatus,
+        current_instance: currentInstanceId,
+        current_label: currentLabel,
+        requested_instance: keyTag,
+        bot_name: getActiveBotName(),
+        locked_bot_name: getLockedBotName(),
+        bots: getActiveBotsList(),
+        error: `Khóa có gắn luồng "${keyTag}" nhưng máy chủ này là "${currentInstanceId}" (${currentLabel})${getPreferredBotName() ? ` (bot: ${getPreferredBotName()})` : ''}.`,
+      });
+      return;
+    }
+    modRequestChannelMap.set(req, normalizeInstanceSlug(keyTag) || currentInstanceId);
+  } else {
+    modRequestChannelMap.set(req, currentInstanceId);
+  }
+
   next();
 }
 
@@ -479,10 +697,16 @@ function pruneIdleModClients(now = Date.now()): void {
   }
 }
 
-function registerOrTouchModClient(modName: string, modVersion: string, playerName: string | null): ModClientRecord {
+function registerOrTouchModClient(
+  modName: string,
+  modVersion: string,
+  playerName: string | null,
+  channel?: string
+): ModClientRecord {
   const now = Date.now();
   pruneIdleModClients(now);
-  const key = `${modName.toLowerCase()}|${(playerName || 'anon').toLowerCase()}`;
+  const resolvedChannel = normalizeInstanceSlug(channel || getInstanceId()) || getInstanceId();
+  const key = `${resolvedChannel}|${modName.toLowerCase()}|${(playerName || 'anon').toLowerCase()}`;
   const existing = connectedModClients.get(key);
   if (existing) {
     existing.modVersion = modVersion;
@@ -494,6 +718,7 @@ function registerOrTouchModClient(modName: string, modVersion: string, playerNam
     modName,
     modVersion,
     playerName,
+    channel: resolvedChannel,
     connectedAt: now,
     lastSeenAt: now,
   };
@@ -503,17 +728,38 @@ function registerOrTouchModClient(modName: string, modVersion: string, playerNam
 
 function broadcastModEvent(eventName: string, payload: unknown): void {
   if (modSseClients.size === 0) return;
-  let frame = '';
+  const instanceId = getInstanceId();
+  const instanceLabel = getInstanceLabel();
+  const enriched =
+    payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? { instance_id: instanceId, instance_label: instanceLabel, ...(payload as Record<string, unknown>) }
+      : payload;
+  const payloadBotName =
+    enriched && typeof enriched === 'object'
+      ? String(
+          (enriched as Record<string, unknown>).bot_name ||
+            ((enriched as Record<string, unknown>).state as Record<string, unknown> | null)?.bot_username ||
+            ((enriched as Record<string, unknown>).state as Record<string, unknown> | null)?.username ||
+            ''
+        ).trim()
+      : '';
+  const payloadBotKey = payloadBotName ? normalizePlayerKey(payloadBotName) : '';
+  const shouldFilterByBot = eventName === 'state' || eventName === 'command_result';
+
+  let defaultFrame = '';
   try {
-    frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    defaultFrame = `event: ${eventName}\ndata: ${JSON.stringify(enriched)}\n\n`;
   } catch {
     return;
   }
-  for (const clientRes of modSseClients) {
+  for (const clientEntry of modSseClients) {
+    if (shouldFilterByBot && clientEntry.botFilter && payloadBotKey && payloadBotKey !== clientEntry.botFilter) {
+      continue;
+    }
     try {
-      clientRes.write(frame);
+      clientEntry.res.write(defaultFrame);
     } catch {
-      modSseClients.delete(clientRes);
+      modSseClients.delete(clientEntry);
     }
   }
 }
@@ -522,12 +768,16 @@ function buildModBridgePublicSummary() {
   pruneIdleModClients();
   return {
     protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+    instance_id: getInstanceId(),
+    instance_label: getInstanceLabel(),
+    locked_bot_name: getLockedBotName(),
     auth_required: Boolean(getConfiguredModApiKey()),
     sse_clients: modSseClients.size,
     active_mods: Array.from(connectedModClients.values()).map((m) => ({
       modName: m.modName,
       modVersion: m.modVersion,
       playerName: m.playerName,
+      channel: m.channel,
       lastSeenAt: m.lastSeenAt,
     })),
     last_mod_ping_at: lastModPingAt,
@@ -873,6 +1123,25 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
   }
   const commandOwners = parsedOwners.slice(0, 12).join(', ');
 
+  const rawExclude = raw.exclude_usernames;
+  const excludeListRaw: string[] = Array.isArray(rawExclude)
+    ? rawExclude.map((v) => String(v ?? '').trim())
+    : typeof rawExclude === 'string' && rawExclude.trim()
+      ? rawExclude
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+      : [];
+  const excludeSeen = new Set<string>();
+  const excludeUsernames: string[] = [];
+  for (const name of excludeListRaw) {
+    if (!name || !BEDROCK_PLAYER_NAME_REGEX.test(name)) continue;
+    const key = normalizePlayerKey(name);
+    if (!key || excludeSeen.has(key)) continue;
+    excludeSeen.add(key);
+    excludeUsernames.push(name);
+    if (excludeUsernames.length >= 200) break;
+  }
+
   return {
     ok: true,
     data: {
@@ -891,6 +1160,7 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
       enable_chat_commands: enableChatCommands,
       command_owners: commandOwners,
       enable_spawn_chest: enableSpawnChest,
+      ...(excludeUsernames.length > 0 ? { exclude_usernames: excludeUsernames } : {}),
     },
   };
 }
@@ -1010,6 +1280,7 @@ async function createServer() {
         ENABLE_CHAT_COMMANDS: cfg.enable_chat_commands ? 'true' : 'false',
         COMMAND_OWNERS: cfg.command_owners,
         ENABLE_SPAWN_CHEST: cfg.enable_spawn_chest ? 'true' : 'false',
+        EXCLUDE_USERNAMES: (cfg.exclude_usernames || []).join(','),
       },
     });
 
@@ -1164,6 +1435,9 @@ async function createServer() {
     pruneIdleModClients();
     res.json({
       ok: true,
+      instance_id: getInstanceId(),
+      instance_label: getInstanceLabel(),
+      locked_bot_name: getLockedBotName(),
       status: runtimeStatus,
       bot_running: runtimeStatus === 'running',
       bot_name: activeName,
@@ -1278,9 +1552,15 @@ async function createServer() {
   app.get('/api/mod/ping', (req: Request, res: Response) => {
     if (!checkModRateLimit(req, res, 180)) return;
     lastModPingAt = Date.now();
+    const instanceId = getInstanceId();
+    res.setHeader('X-Bot-Instance', instanceId);
+    res.setHeader('X-Bot-Channel', instanceId);
     res.json({
       ok: true,
       protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      instance_id: instanceId,
+      instance_label: getInstanceLabel(),
+      locked_bot_name: getLockedBotName(),
       server_time: lastModPingAt,
       status: runtimeStatus,
       session_id: activeSessionId,
@@ -1289,7 +1569,7 @@ async function createServer() {
     });
   });
 
-  // 2. Bắt tay Mod Client (đăng ký phiên Mod & kiểm tra năng lực máy chủ)
+  // 2. Bắt tay Mod Client (đăng ký phiên Mod, kiểm tra luồng instance/tên bot & năng lực máy chủ)
   app.post('/api/mod/handshake', requireModAuth, (req: Request, res: Response) => {
     if (!checkModRateLimit(req, res, 60)) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -1306,18 +1586,37 @@ async function createServer() {
       res.status(400).json({
         ok: false,
         status: runtimeStatus,
+        instance_id: getInstanceId(),
         error: 'Tên người chơi Minecraft không hợp lệ (3–16 ký tự, chấp nhận dấu . ở đầu cho Bedrock).',
         state: latestModState,
       });
       return;
     }
 
-    const client = registerOrTouchModClient(modName, modVersion, rawPlayer || null);
+    const requestedBot = extractRequestedBotName(body, req.query as Record<string, unknown>);
+    const botCheck = checkBotSelectorMatch(requestedBot, { allowWhenStopped: true });
+    if (!botCheck.ok) {
+      res.status(botCheck.wrongBot ? 409 : 404).json({
+        ok: false,
+        wrong_bot: Boolean(botCheck.wrongBot),
+        instance_id: getInstanceId(),
+        instance_label: getInstanceLabel(),
+        locked_bot_name: getLockedBotName(),
+        status: runtimeStatus,
+        error: botCheck.error,
+        bots: getActiveBotsList(),
+        state: null,
+      });
+      return;
+    }
+
+    const channel = getRequestChannel(req);
+    const client = registerOrTouchModClient(modName, modVersion, rawPlayer || null, channel);
     const mfInfo = getSupportedMineflayerVersions();
     lastModPingAt = Date.now();
     pushLog(
       'system',
-      `Mod ${client.modName} v${client.modVersion}${client.playerName ? ` (${client.playerName})` : ''} đã kết nối cầu nối máy chủ (v${MOD_BRIDGE_PROTOCOL_VERSION}).`
+      `Mod ${client.modName} v${client.modVersion}${client.playerName ? ` (${client.playerName})` : ''} đã kết nối luồng "${client.channel}" (${getInstanceLabel()}, v${MOD_BRIDGE_PROTOCOL_VERSION}).`
     );
 
     const activeName = getActiveBotName();
@@ -1325,14 +1624,18 @@ async function createServer() {
       ok: true,
       client_id: client.id,
       protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      instance_id: getInstanceId(),
+      instance_label: getInstanceLabel(),
+      channel: client.channel,
+      locked_bot_name: getLockedBotName(),
       server_time: Date.now(),
       status: runtimeStatus,
       message:
         runtimeStatus === 'running'
-          ? `Kết nối thành công! Bot ${activeName || ''} đang hoạt động (mineflayer ${mfInfo.mineflayerVersion}, hỗ trợ tối đa MC ${mfInfo.max}).`.trim()
+          ? `Kết nối thành công luồng ${getInstanceLabel()}! Bot ${activeName || ''} đang hoạt động (mineflayer ${mfInfo.mineflayerVersion}, hỗ trợ tối đa MC ${mfInfo.max}).`.trim()
           : runtimeStatus === 'initializing'
-            ? `Kết nối thành công! Bot đang khởi tạo (mineflayer ${mfInfo.mineflayerVersion}, hỗ trợ tối đa MC ${mfInfo.max}).`
-            : `Kết nối thành công! Bot hiện đang dừng (mineflayer ${mfInfo.mineflayerVersion}, hỗ trợ tối đa MC ${mfInfo.max}).`,
+            ? `Kết nối thành công luồng ${getInstanceLabel()}! Bot đang khởi tạo (mineflayer ${mfInfo.mineflayerVersion}, hỗ trợ tối đa MC ${mfInfo.max}).`
+            : `Kết nối thành công luồng ${getInstanceLabel()}! Bot hiện đang dừng (mineflayer ${mfInfo.mineflayerVersion}, hỗ trợ tối đa MC ${mfInfo.max}).`,
       session_id: activeSessionId,
       bot_name: activeName,
       bots: getActiveBotsList(),
@@ -1354,8 +1657,17 @@ async function createServer() {
         'restart',
         'bots_list',
         'logs',
+        'inventory_endpoint',
+        'players_endpoint',
+        'pos_endpoint',
+        'vitals_endpoint',
+        'chat_endpoint',
+        'typed_actions',
         'bedrock_dot_names',
         'bot_selector',
+        'instance_routing',
+        'inline_key_channel',
+        'locked_bot_name',
         'whisper_fallback',
         'health_wakeup',
         'inventory_json',
@@ -1368,6 +1680,12 @@ async function createServer() {
         bots: '/api/mod/bots',
         logs: '/api/mod/logs',
         state: '/api/mod/state',
+        inventory: '/api/mod/inventory',
+        players: '/api/mod/players',
+        pos: '/api/mod/pos',
+        vitals: '/api/mod/health',
+        chat: '/api/mod/chat',
+        action: '/api/mod/action',
         command: '/api/mod/command',
         batch: '/api/mod/batch',
         events: '/api/mod/events',
@@ -1386,9 +1704,13 @@ async function createServer() {
     res.json({
       ok: true,
       protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      instance_id: getInstanceId(),
+      instance_label: getInstanceLabel(),
+      channel: getRequestChannel(req),
+      locked_bot_name: getLockedBotName(),
       server_time: Date.now(),
       status: runtimeStatus,
-      host_mode: process.env.RENDER === 'true' ? 'render' : 'standard',
+      host_mode: process.env.RENDER === 'true' ? 'render' : getInstanceId(),
       max_concurrent_bots: 1,
       active_bot_name: getActiveBotName(),
       bots: getActiveBotsList(),
@@ -1489,14 +1811,18 @@ async function createServer() {
     res.json({
       ok: true,
       protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      instance_id: getInstanceId(),
+      instance_label: getInstanceLabel(),
+      channel: getRequestChannel(req),
+      locked_bot_name: getLockedBotName(),
       server_time: lastModPingAt,
       status: runtimeStatus,
       message:
         runtimeStatus === 'running'
-          ? `Bot ${activeName || ''} đang hoạt động.`
+          ? `Bot ${activeName || ''} đang hoạt động (${getInstanceLabel()}).`
           : runtimeStatus === 'initializing'
-            ? 'Bot đang khởi tạo.'
-            : 'Bot đang dừng.',
+            ? `Bot đang khởi tạo (${getInstanceLabel()}).`
+            : `Bot đang dừng (${getInstanceLabel()}).`,
       error: lastError,
       last_error: lastError,
       last_exit_code: lastExitCode,
@@ -1555,6 +1881,225 @@ async function createServer() {
       return;
     }
     res.json({ ...result, status: runtimeStatus, bots: getActiveBotsList() });
+  });
+
+  // 4b. Endpoint chuyên biệt túi đồ JSON cho App/Plugin
+  app.get('/api/mod/inventory', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 60)) return;
+    const botCheck = checkBotSelectorMatch(extractRequestedBotName(null, req.query as Record<string, unknown>));
+    if (!botCheck.ok) {
+      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      return;
+    }
+    if (!activeChild) {
+      res.status(409).json({ ok: false, status: runtimeStatus, error: 'Bot chưa chạy.', bots: getActiveBotsList() });
+      return;
+    }
+    const result = await dispatchCommandToBot('!tui', null, 'mod_bridge', 2500);
+    const dataObj = (result.data && typeof result.data === 'object' ? result.data : {}) as Record<string, unknown>;
+    res.json({
+      ok: result.ok,
+      status: runtimeStatus,
+      bot_name: getActiveBotName(),
+      used_slots: dataObj.usedSlots ?? latestModState?.usedSlots ?? 0,
+      total_slots: dataObj.totalSlots ?? latestModState?.totalSlots ?? 36,
+      empty_slots: dataObj.emptySlots ?? 0,
+      armor: dataObj.armor ?? latestModState?.armor ?? null,
+      items: result.items ?? dataObj.items ?? [],
+      message: result.message,
+      error: result.error ?? null,
+    });
+  });
+
+  // 4c. Endpoint chuyên biệt danh sách người chơi online (Java + Bedrock dấu chấm)
+  app.get('/api/mod/players', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 60)) return;
+    const botCheck = checkBotSelectorMatch(extractRequestedBotName(null, req.query as Record<string, unknown>));
+    if (!botCheck.ok) {
+      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      return;
+    }
+    if (!activeChild) {
+      res.status(409).json({ ok: false, status: runtimeStatus, error: 'Bot chưa chạy.', bots: getActiveBotsList() });
+      return;
+    }
+    const result = await dispatchCommandToBot('!players', null, 'mod_bridge', 2500);
+    const dataObj = (result.data && typeof result.data === 'object' ? result.data : {}) as Record<string, unknown>;
+    res.json({
+      ok: result.ok,
+      status: runtimeStatus,
+      bot_name: getActiveBotName(),
+      total: dataObj.total ?? 0,
+      players: dataObj.players ?? [],
+      message: result.message,
+      error: result.error ?? null,
+    });
+  });
+
+  // 4d. Endpoint lấy tọa độ chính xác hiện tại của bot
+  app.get('/api/mod/pos', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 90)) return;
+    const botCheck = checkBotSelectorMatch(extractRequestedBotName(null, req.query as Record<string, unknown>));
+    if (!botCheck.ok) {
+      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      return;
+    }
+    if (!activeChild) {
+      res.status(409).json({ ok: false, status: runtimeStatus, error: 'Bot chưa chạy.', bots: getActiveBotsList() });
+      return;
+    }
+    const result = await dispatchCommandToBot('!pos', null, 'mod_bridge', 2000);
+    const dataObj = (result.data && typeof result.data === 'object' ? result.data : {}) as Record<string, unknown>;
+    res.json({
+      ok: result.ok,
+      status: runtimeStatus,
+      bot_name: getActiveBotName(),
+      ...dataObj,
+      message: result.message,
+      error: result.error ?? null,
+    });
+  });
+
+  // 4e. Endpoint chỉ số sinh tồn bot + tài nguyên server (có xác thực)
+  app.get('/api/mod/health', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 60)) return;
+    pruneIdleModClients();
+    let vitals: Record<string, unknown> | null = null;
+    if (activeChild) {
+      const result = await dispatchCommandToBot('!health', null, 'mod_bridge', 2000);
+      if (result.ok && result.data && typeof result.data === 'object') {
+        vitals = result.data as Record<string, unknown>;
+      }
+    }
+    res.json({
+      ok: true,
+      status: runtimeStatus,
+      bot_name: getActiveBotName(),
+      bots: getActiveBotsList(),
+      vitals,
+      active_clients: connectedModClients.size,
+      queued_commands: queuedCommandCount,
+      last_error: lastError,
+      last_exit_code: lastExitCode,
+      uptime_sec: Math.floor(process.uptime()),
+      memory_mb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
+      server_time: Date.now(),
+    });
+  });
+
+  // 4f. Gửi tin nhắn chat hoặc lệnh slash server gọn nhẹ cho App/Plugin
+  app.post('/api/mod/chat', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 45)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawMsg = typeof body.message === 'string' ? body.message.replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim() : '';
+    if (!rawMsg || rawMsg.length > 220) {
+      res.status(400).json({ ok: false, status: runtimeStatus, error: 'Nội dung chat trống hoặc vượt quá 220 ký tự.' });
+      return;
+    }
+    const botCheck = checkBotSelectorMatch(extractRequestedBotName(body, req.query as Record<string, unknown>));
+    if (!botCheck.ok) {
+      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      return;
+    }
+    if (!activeChild) {
+      res.status(409).json({ ok: false, status: runtimeStatus, error: 'Bot chưa chạy.', bots: getActiveBotsList() });
+      return;
+    }
+    const result = await dispatchCommandToBot(`!chat ${rawMsg}`, null, 'mod_bridge', 2500);
+    res.json({ ...result, status: runtimeStatus, bots: getActiveBotsList() });
+  });
+
+  // 4g. Gọi tác vụ cấu trúc (JSON) an toàn không cần tự ghép chuỗi lệnh
+  app.post('/api/mod/action', requireModAuth, async (req: Request, res: Response) => {
+    if (!checkModRateLimit(req, res, 60)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+    const args = body.args && typeof body.args === 'object' && !Array.isArray(body.args)
+      ? (body.args as Record<string, unknown>)
+      : {};
+    const rawSender = typeof body.sender === 'string' ? body.sender.trim() : '';
+    if (rawSender && !BEDROCK_PLAYER_NAME_REGEX.test(rawSender)) {
+      res.status(400).json({ ok: false, status: runtimeStatus, error: 'Tên sender không hợp lệ.' });
+      return;
+    }
+    const botCheck = checkBotSelectorMatch(extractRequestedBotName(body, req.query as Record<string, unknown>));
+    if (!botCheck.ok) {
+      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      return;
+    }
+
+    const safeName = (val: unknown): string => {
+      const s = typeof val === 'string' ? val.trim() : '';
+      return BEDROCK_PLAYER_NAME_REGEX.test(s) ? s : '';
+    };
+    const safeId = (val: unknown): string => {
+      const s = typeof val === 'string' ? val.trim().toLowerCase().replace(/^minecraft:/, '') : '';
+      return /^[a-z0-9_]{2,48}$/.test(s) ? s : '';
+    };
+    const safeInt = (val: unknown, min: number, max: number): number | null => {
+      const n = Number(val);
+      return Number.isInteger(n) && n >= min && n <= max ? n : null;
+    };
+
+    let cmd = '';
+    if (action === 'stop' || action === 'dung') {
+      cmd = '!dung';
+    } else if (action === 'resume' || action === 'tiep') {
+      cmd = '!tiep';
+    } else if (action === 'home') {
+      const h = typeof args.name === 'string' && /^[a-z0-9_\-]{1,24}$/i.test(args.name) ? args.name : '';
+      cmd = h ? `!home ${h}` : '!home';
+    } else if (action === 'spawn') {
+      cmd = '!spawn';
+    } else if (action === 'warp') {
+      const w = typeof args.name === 'string' && /^[a-z0-9_\-]{1,32}$/i.test(args.name) ? args.name : '';
+      if (!w) { res.status(400).json({ ok: false, error: 'Thiếu tên warp hợp lệ.' }); return; }
+      cmd = `!warp ${w}`;
+    } else if (action === 'goto') {
+      const x = safeInt(args.x, -30000000, 30000000);
+      const z = safeInt(args.z, -30000000, 30000000);
+      const y = args.y !== undefined ? safeInt(args.y, -64, 320) : null;
+      if (x === null || z === null) { res.status(400).json({ ok: false, error: 'Tọa độ x, z không hợp lệ.' }); return; }
+      cmd = y !== null ? `!goto ${x} ${y} ${z}` : `!goto ${x} ${z}`;
+    } else if (action === 'mine' || action === 'dao') {
+      const block = safeId(args.block);
+      if (!block) { res.status(400).json({ ok: false, error: 'Tên block không hợp lệ.' }); return; }
+      const count = args.count !== undefined ? safeInt(args.count, 1, 2304) : null;
+      const recipient = safeName(args.recipient);
+      cmd = `!dao ${block}${count ? ` ${count}` : ''}${recipient ? ` ${recipient}` : ''}`;
+    } else if (action === 'follow' || action === 'tpa' || action === 'come') {
+      if (args.mode === 'off' && action === 'follow') {
+        cmd = '!follow off';
+      } else {
+        const target = safeName(args.player || rawSender);
+        if (!target) { res.status(400).json({ ok: false, error: 'Thiếu tên người chơi hợp lệ.' }); return; }
+        cmd = action === 'come' ? `!den ${target}` : `!${action} ${target}`;
+      }
+    } else if (action === 'give') {
+      const target = safeName(args.player || rawSender);
+      const item = safeId(args.item);
+      const count = args.count !== undefined ? safeInt(args.count, 1, 2304) : null;
+      if (!target || !item) { res.status(400).json({ ok: false, error: 'Thiếu player hoặc item hợp lệ.' }); return; }
+      cmd = `!give ${target} ${item}${count ? ` ${count}` : ''}`;
+    } else if (action === 'scan') {
+      const block = safeId(args.block);
+      const radius = args.radius !== undefined ? safeInt(args.radius, 4, 48) : 32;
+      if (!block || radius === null) { res.status(400).json({ ok: false, error: 'Tham số scan không hợp lệ.' }); return; }
+      cmd = `!scan ${block} ${radius}`;
+    } else if (action === 'near') {
+      const radius = args.radius !== undefined ? safeInt(args.radius, 4, 48) : 20;
+      cmd = `!near ${radius ?? 20}`;
+    } else {
+      res.status(400).json({ ok: false, status: runtimeStatus, error: `Action "${action}" chưa được hỗ trợ.` });
+      return;
+    }
+
+    if (!activeChild) {
+      res.status(409).json({ ok: false, status: runtimeStatus, error: 'Bot chưa chạy.', bots: getActiveBotsList() });
+      return;
+    }
+    const result = await dispatchCommandToBot(cmd, rawSender || null, 'mod_bridge', 2500);
+    res.json({ ...result, dispatched_command: cmd, status: runtimeStatus, bots: getActiveBotsList() });
   });
 
   // 5. Gửi chuỗi tối đa 20 lệnh tuần tự trong 1 lần gọi (chống rơi/nuốt lệnh khi gửi dồn dập!)
@@ -1645,18 +2190,39 @@ async function createServer() {
     });
   });
 
-  // 6. Luồng đẩy thời gian thực SSE (Server-Sent Events) cho Mod — tự giữ kết nối chống ngủ Render/Proxy
+  // 6. Luồng đẩy thời gian thực SSE (Server-Sent Events) cho Mod — tự tách luồng theo instance/bot
   app.get('/api/mod/events', requireModAuth, (req: Request, res: Response) => {
     if (!checkModRateLimit(req, res, 30)) return;
     if (modSseClients.size >= MAX_MOD_SSE_CLIENTS) {
       res.status(503).json({
         ok: false,
         status: runtimeStatus,
+        instance_id: getInstanceId(),
         error: 'Đã đạt giới hạn kết nối thời gian thực đồng thời tới máy chủ bot.',
         state: latestModState,
       });
       return;
     }
+
+    const requestedBot = extractRequestedBotName(null, req.query as Record<string, unknown>);
+    const botCheck = checkBotSelectorMatch(requestedBot, { allowWhenStopped: true });
+    if (!botCheck.ok) {
+      res.status(botCheck.wrongBot ? 409 : 404).json({
+        ok: false,
+        wrong_bot: Boolean(botCheck.wrongBot),
+        instance_id: getInstanceId(),
+        instance_label: getInstanceLabel(),
+        status: runtimeStatus,
+        error: botCheck.error,
+        bots: getActiveBotsList(),
+        state: null,
+      });
+      return;
+    }
+
+    const instanceId = getInstanceId();
+    const channel = getRequestChannel(req);
+    const botFilter = requestedBot ? normalizePlayerKey(requestedBot) : null;
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1664,11 +2230,21 @@ async function createServer() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    modSseClients.add(res);
+    const clientEntry: ModSseClientEntry = {
+      res,
+      instanceId,
+      channel,
+      botFilter,
+    };
+    modSseClients.add(clientEntry);
     lastModPingAt = Date.now();
 
     const initialPayload = {
       protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
+      instance_id: instanceId,
+      instance_label: getInstanceLabel(),
+      channel,
+      locked_bot_name: getLockedBotName(),
       server_time: Date.now(),
       status: runtimeStatus,
       session_id: activeSessionId,
@@ -1682,24 +2258,65 @@ async function createServer() {
         res.write(`: heartbeat ${Date.now()}\n\n`);
       } catch {
         clearInterval(heartbeatTimer);
-        modSseClients.delete(res);
+        modSseClients.delete(clientEntry);
       }
     }, 15000);
 
     req.on('close', () => {
       clearInterval(heartbeatTimer);
-      modSseClients.delete(res);
+      modSseClients.delete(clientEntry);
     });
   });
 
-  // 7. Bật / Tắt bot trực tiếp từ Mod Minecraft (tái dùng kiểm tra cấu hình & tương thích phiên bản Mineflayer)
+  // 7. Bật / Tắt bot trực tiếp từ Mod Minecraft (kiểm tra khóa tên bot & tách riêng từng luồng)
   app.post('/api/mod/bot/start', requireModAuth, (req: Request, res: Response) => {
     if (!checkModRateLimit(req, res, 15)) return;
-    const bodyObj = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : null;
-    const rawBody = bodyObj && Object.keys(bodyObj).length > 0 ? { ...(activeConfig || {}), ...bodyObj } : activeConfig || {};
-    const validated = validateConfig(rawBody);
+    const bodyObj = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : null;
+    const lockedName = getLockedBotName();
+    const instanceId = getInstanceId();
+    const instanceLabel = getInstanceLabel();
+
+    if (bodyObj) {
+      const requestedTarget = extractRequestedBotName(bodyObj, req.query as Record<string, unknown>);
+      const explicitCustomName = typeof bodyObj.custom_username === 'string' ? bodyObj.custom_username.trim() : '';
+      const wantsCustomName = bodyObj.random_username === false && Boolean(explicitCustomName);
+      if (lockedName) {
+        if (requestedTarget && normalizePlayerKey(requestedTarget) !== normalizePlayerKey(lockedName)) {
+          res.status(409).json({
+            ok: false,
+            wrong_bot: true,
+            instance_id: instanceId,
+            instance_label: instanceLabel,
+            locked_bot_name: lockedName,
+            status: runtimeStatus,
+            error: `Luồng "${instanceId}" (${instanceLabel}) chỉ cho phép bật bot "${lockedName}", không bật "${requestedTarget}".`,
+          });
+          return;
+        }
+        if (wantsCustomName && normalizePlayerKey(explicitCustomName) !== normalizePlayerKey(lockedName)) {
+          res.status(409).json({
+            ok: false,
+            wrong_bot: true,
+            instance_id: instanceId,
+            instance_label: instanceLabel,
+            locked_bot_name: lockedName,
+            status: runtimeStatus,
+            error: `Luồng "${instanceId}" (${instanceLabel}) đang khóa tên bot "${lockedName}", không nhận "${explicitCustomName}".`,
+          });
+          return;
+        }
+      }
+    }
+
+    const baseCfg = bodyObj && Object.keys(bodyObj).length > 0 ? { ...(activeConfig || {}), ...bodyObj } : { ...(activeConfig || {}) };
+    if (lockedName) {
+      baseCfg.random_username = false;
+      baseCfg.custom_username = lockedName;
+    }
+
+    const validated = validateConfig(baseCfg);
     if (!validated.ok) {
-      res.status(400).json({ ok: false, status: runtimeStatus, error: validated.error, state: latestModState });
+      res.status(400).json({ ok: false, status: runtimeStatus, instance_id: instanceId, error: validated.error, state: latestModState });
       return;
     }
 
@@ -1708,6 +2325,7 @@ async function createServer() {
       res.status(400).json({
         ok: false,
         status: runtimeStatus,
+        instance_id: instanceId,
         error: `Phiên bản Minecraft "${validated.data.version}" chưa được mineflayer ${verCheck.mineflayerVersion} hỗ trợ (hỗ trợ tối đa ${verCheck.max}).`,
         max_mc_version: verCheck.max,
         state: latestModState,
@@ -1719,6 +2337,11 @@ async function createServer() {
     if (!started.ok) {
       res.status(started.statusCode).json({
         ok: false,
+        already_running: started.statusCode === 409,
+        instance_id: instanceId,
+        instance_label: instanceLabel,
+        bot_name: getActiveBotName(),
+        locked_bot_name: lockedName,
         status: runtimeStatus,
         error: started.error,
         state: latestModState,
@@ -1728,8 +2351,14 @@ async function createServer() {
     res.status(202).json({
       ok: true,
       session_id: started.session_id,
+      instance_id: instanceId,
+      instance_label: instanceLabel,
+      channel: getRequestChannel(req),
+      locked_bot_name: lockedName,
+      expected_bot_name: validated.data.random_username ? null : validated.data.custom_username,
+      excluded_usernames_count: validated.data.exclude_usernames?.length ?? 0,
       status: started.status,
-      message: `Đang khởi tạo bot tới ${validated.data.host}:${validated.data.port} (MC ${validated.data.version}, mineflayer ${verCheck.mineflayerVersion}).`,
+      message: `Đang khởi tạo bot trên luồng ${instanceLabel} tới ${validated.data.host}:${validated.data.port} (MC ${validated.data.version}, mineflayer ${verCheck.mineflayerVersion}).`,
       max_mc_version: verCheck.max,
       state: latestModState,
     });
@@ -1787,10 +2416,29 @@ async function createServer() {
 
     let nextCfg: BotConfigPayload | null = activeConfig;
     const hasOverrideKeys = Object.keys(bodyObj).some(
-      (k) => !['bot', 'bot_name', 'botName'].includes(k)
+      (k) => !['bot', 'bot_name', 'botName', 'expected_bot', 'instance', 'instance_id', 'channel', 'node'].includes(k)
     );
+    const lockedName = getLockedBotName();
     if (hasOverrideKeys) {
-      const validated = validateConfig({ ...(activeConfig || {}), ...bodyObj });
+      const merged: Record<string, unknown> = { ...(activeConfig || {}), ...bodyObj };
+      const explicitCustomName = typeof bodyObj.custom_username === 'string' ? bodyObj.custom_username.trim() : '';
+      if (lockedName && bodyObj.random_username === false && explicitCustomName && normalizePlayerKey(explicitCustomName) !== normalizePlayerKey(lockedName)) {
+        res.status(409).json({
+          ok: false,
+          wrong_bot: true,
+          instance_id: getInstanceId(),
+          instance_label: getInstanceLabel(),
+          locked_bot_name: lockedName,
+          status: runtimeStatus,
+          error: `Luồng "${getInstanceId()}" đang khóa tên bot "${lockedName}", không đổi sang "${explicitCustomName}".`,
+        });
+        return;
+      }
+      if (lockedName) {
+        merged.random_username = false;
+        merged.custom_username = lockedName;
+      }
+      const validated = validateConfig(merged);
       if (!validated.ok) {
         res.status(400).json({ ok: false, status: runtimeStatus, error: validated.error });
         return;

@@ -114,11 +114,15 @@ export interface ModBridgeActiveClient {
   modName: string;
   modVersion: string;
   playerName: string | null;
+  channel?: string;
   lastSeenAt: number;
 }
 
 export interface ModBridgeSummary {
   protocol_version: number;
+  instance_id?: string;
+  instance_label?: string;
+  locked_bot_name?: string | null;
   auth_required: boolean;
   sse_clients: number;
   active_mods: ModBridgeActiveClient[];

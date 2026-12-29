@@ -1116,6 +1116,14 @@ export function BotCommandPanel({
                 <span className="text-[#e3b341]">Bảo vệ:</span>{' '}
                 {modBridge?.auth_required ? 'Đã bật khóa MOD_API_KEY' : 'Chưa đặt MOD_API_KEY'}
               </div>
+              <div className="text-[#b9cbc1] sm:col-span-2">
+                <span className="text-[#3fd8ee]">Luồng hiện tại:</span>{' '}
+                <span className="text-[#e8f1ec]">{modBridge?.instance_label || modBridge?.instance_id || 'default'}</span>{' '}
+                <span className="text-[#8ca397]">
+                  (tách 2 máy chủ chung 1 key bằng <span className="text-[#27d884]">KEY@{modBridge?.instance_id || 'render'}</span> hoặc header <span className="text-[#27d884]">X-Bot-Instance: {modBridge?.instance_id || 'render'}</span>
+                  {modBridge?.locked_bot_name ? ` · khóa bot: ${modBridge.locked_bot_name}` : ''})
+                </span>
+              </div>
             </div>
           </div>
 

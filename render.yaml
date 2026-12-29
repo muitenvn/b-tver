@@ -15,3 +15,8 @@ services:
         value: "22"
       - key: NODE_OPTIONS
         value: --max-old-space-size=160
+      - key: BOT_INSTANCE_ID
+        value: render
+      - key: BOT_INSTANCE_LABEL
+        value: Render
+

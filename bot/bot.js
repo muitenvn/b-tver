@@ -72,6 +72,15 @@ function parseOwnerList(raw) {
     .slice(0, 12);
 }
 
+function parseExcludeUsernames(raw) {
+  const list = String(raw || '')
+    .split(/[,\s]+/)
+    .map((s) => s.trim().replace(/^\.+/, '').toLowerCase())
+    .filter((s) => /^[a-z0-9_]{3,16}$/.test(s))
+    .slice(0, 200);
+  return new Set(list);
+}
+
 const CONFIG = {
   host: (process.env.HOST || 'crossplayvn.seedloaf.gg').trim(),
   port: Math.round(parseNumber(process.env.PORT, 25565, 1, 65535)),
@@ -79,6 +88,7 @@ const CONFIG = {
   playMinutes: parseNumber(process.env.PLAY_MINUTES, 60, 1, 21600),
   randomUsername: parseBool(process.env.RANDOM_USERNAME, true),
   customUsername: (process.env.CUSTOM_USERNAME || 'MinhKhoi_09').trim(),
+  excludeUsernames: parseExcludeUsernames(process.env.EXCLUDE_USERNAMES || ''),
   enableAttack: parseBool(process.env.ENABLE_ATTACK, true),
   minAttackSec: parseNumber(process.env.MIN_ATTACK_SEC, 0.5, 0.2, 300),
   maxAttackSec: parseNumber(process.env.MAX_ATTACK_SEC, 30, 0.2, 600),
@@ -123,7 +133,10 @@ function sanitizeUsername(name) {
   return cleaned.length >= 3 ? cleaned : 'MinhKhoi_09';
 }
 
-function generateRealisticUsername() {
+function generateRealisticUsername(excludeSet = CONFIG.excludeUsernames) {
+  const excluded = excludeSet instanceof Set ? excludeSet : new Set();
+  const isExcluded = (name) => excluded.has(String(name || '').toLowerCase());
+
   const stems = [
     'MinhKhoi',
     'HuuPhuc',
@@ -172,16 +185,25 @@ function generateRealisticUsername() {
     '05',
   ];
 
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 80; attempt++) {
     const stem = stems[randomInt(0, stems.length - 1)];
     const suffix = suffixes[randomInt(0, suffixes.length - 1)];
     const candidate = `${stem}${suffix}`.replace(/[^A-Za-z0-9_]/g, '');
-    if (candidate.length >= 8 && candidate.length <= 16) {
+    if (candidate.length >= 8 && candidate.length <= 16 && !isExcluded(candidate)) {
       return candidate;
     }
   }
 
-  return `MinhKhoi_${randomInt(10, 99)}`;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const stem = stems[randomInt(0, stems.length - 1)].slice(0, 11);
+    const num = randomInt(100, 999);
+    const candidate = `${stem}_${num}`.slice(0, 16);
+    if (!isExcluded(candidate)) {
+      return candidate;
+    }
+  }
+
+  return `MinhKhoi_${randomInt(1000, 9999)}`.slice(0, 16);
 }
 
 function stripColorCodes(text) {
