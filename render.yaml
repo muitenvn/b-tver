@@ -19,4 +19,6 @@ services:
         value: render
       - key: BOT_INSTANCE_LABEL
         value: Render
+      - key: HOST_PROFILE
+        value: render
 

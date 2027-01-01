@@ -1,6 +1,7 @@
 'use strict';
 
 const dns = require('node:dns');
+const os = require('node:os');
 try {
   if (typeof dns.setDefaultResultOrder === 'function') {
     dns.setDefaultResultOrder('ipv4first');
@@ -14,6 +15,7 @@ const mc = require('minecraft-protocol');
 const { createSurvivalController } = require('./survival');
 const { createHumanizer } = require('./humanizer');
 const { createVanillaSessionProfile, attachProtocolStealth } = require('./protocolStealth');
+const { attachZeroDecodeFilter } = require('./zeroDecodeFilter');
 const { createCommandEngine, parseIncomingWhisperLine } = require('./commandEngine');
 const { createSpawnChestRefiller } = require('./spawnChest');
 const {
@@ -28,6 +30,7 @@ const { digBlockReliably } = require('./digHelper');
 const {
   normalizeAngle,
   getBlockSafe,
+  getBlockFast,
   isHazardBlock,
   isWaterBlock,
   isTallObstacle,
@@ -81,6 +84,129 @@ function parseExcludeUsernames(raw) {
   return new Set(list);
 }
 
+function resolveHostProfile() {
+  const explicit = String(process.env.HOST_PROFILE || '').trim().toLowerCase();
+  if (explicit === 'render' || explicit === 'render-web' || explicit === 'render_web') return 'render';
+  if (explicit === 'aistudio' || explicit === 'ai-studio' || explicit === 'ai_studio' || explicit === 'studio') return 'aistudio';
+  if (explicit === 'standard' || explicit === 'vps' || explicit === 'local' || explicit === 'full') return 'standard';
+
+  const instanceEnv = String(process.env.BOT_INSTANCE_ID || process.env.BOT_CHANNEL || '').trim().toLowerCase();
+  if (
+    parseBool(process.env.RENDER, false) ||
+    Boolean(process.env.RENDER_SERVICE_ID) ||
+    instanceEnv === 'render'
+  ) {
+    return 'render';
+  }
+  const appUrl = String(process.env.APP_URL || '').toLowerCase();
+  if (
+    Boolean(process.env.K_SERVICE) ||
+    appUrl.includes('run.app') ||
+    appUrl.includes('ai.studio') ||
+    instanceEnv === 'aistudio' ||
+    instanceEnv === 'ai-studio' ||
+    instanceEnv === 'ai_studio'
+  ) {
+    return 'aistudio';
+  }
+  if (parseBool(process.env.LOW_CPU_MODE, false)) {
+    return 'render';
+  }
+  return 'standard';
+}
+
+function buildProfileSpec(profile) {
+  const cpuCount = Math.max(1, (typeof os.cpus === 'function' ? os.cpus().length : 1) || 1);
+  const totalMemMb = Math.max(0, Math.round((typeof os.totalmem === 'function' ? os.totalmem() : 0) / 1048576));
+  const scaledHeapMb = totalMemMb >= 2048 ? 512 : totalMemMb >= 1024 ? 384 : 256;
+
+  if (profile === 'render') {
+    return {
+      hostProfile: 'render',
+      label: 'Render (siêu nhẹ)',
+      cpuCount,
+      totalMemMb,
+      botHeapMb: 200,
+      viewDistanceRange: '4-6',
+      chunkBatchMax: 4.0,
+      wanderMs: 145,
+      lookMs: 65,
+      combatMs: 60,
+      mapMs: 8000,
+      mapCacheMs: 7000,
+      mapGridRadius: 10,
+      mapEntitiesMax: 18,
+      modTelemetryMs: 1500,
+      mapInitDelayMs: 2500,
+      escapeMaxNodes: 200,
+      escapeMaxMs: 8,
+      goalMaxNodes: 200,
+      wanderMaxNodes: 190,
+      cmdMaxNodes: 380,
+      cmdMaxMs: 12,
+      checkTimeoutInterval: 60000,
+      keepAliveDelayMs: 10000,
+    };
+  }
+  if (profile === 'aistudio') {
+    return {
+      hostProfile: 'aistudio',
+      label: 'AI Studio (tối ưu sâu ≤6 chunk)',
+      cpuCount,
+      totalMemMb,
+      botHeapMb: scaledHeapMb,
+      viewDistanceRange: '6',
+      chunkBatchMax: 16.0,
+      wanderMs: 85,
+      lookMs: 40,
+      combatMs: 40,
+      mapMs: 2500,
+      mapCacheMs: 2500,
+      mapGridRadius: 18,
+      mapEntitiesMax: 40,
+      modTelemetryMs: 600,
+      mapInitDelayMs: 1200,
+      escapeMaxNodes: 420,
+      escapeMaxMs: 18,
+      goalMaxNodes: 420,
+      wanderMaxNodes: 360,
+      cmdMaxNodes: 900,
+      cmdMaxMs: 26,
+      checkTimeoutInterval: 60000,
+      keepAliveDelayMs: 10000,
+    };
+  }
+  return {
+    hostProfile: 'standard',
+    label: 'VPS / Tiêu chuẩn (≤6 chunk)',
+    cpuCount,
+    totalMemMb,
+    botHeapMb: scaledHeapMb,
+    viewDistanceRange: '6',
+    chunkBatchMax: 64.0,
+    wanderMs: 80,
+    lookMs: 35,
+    combatMs: 35,
+    mapMs: 2000,
+    mapCacheMs: 2000,
+    mapGridRadius: 20,
+    mapEntitiesMax: 48,
+    modTelemetryMs: 500,
+    mapInitDelayMs: 0,
+    escapeMaxNodes: 520,
+    escapeMaxMs: 22,
+    goalMaxNodes: 520,
+    wanderMaxNodes: 440,
+    cmdMaxNodes: 1100,
+    cmdMaxMs: 32,
+    checkTimeoutInterval: 45000,
+    keepAliveDelayMs: 12000,
+  };
+}
+
+const HOST_PROFILE = resolveHostProfile();
+const HOST_SPEC = buildProfileSpec(HOST_PROFILE);
+
 const CONFIG = {
   host: (process.env.HOST || 'crossplayvn.seedloaf.gg').trim(),
   port: Math.round(parseNumber(process.env.PORT, 25565, 1, 65535)),
@@ -98,8 +224,31 @@ const CONFIG = {
   enableChatCommands: parseBool(process.env.ENABLE_CHAT_COMMANDS, true),
   commandOwners: parseOwnerList(process.env.COMMAND_OWNERS || ''),
   enableSpawnChest: parseBool(process.env.ENABLE_SPAWN_CHEST, true),
-  lowResourceMode:
-    parseBool(process.env.RENDER, false) || parseBool(process.env.LOW_CPU_MODE, false),
+  hostProfile: HOST_PROFILE,
+  hostSpec: HOST_SPEC,
+  lowResourceMode: HOST_PROFILE === 'render',
+  engineMode: String(process.env.ENGINE_MODE || 'mineflayer_lean').trim().toLowerCase() === 'mineflayer_full'
+    ? 'mineflayer_full'
+    : 'mineflayer_lean',
+};
+
+// 14 plugin nội bộ Mineflayer không sử dụng tới (đã đối chiếu toàn bộ mã bot/),
+// giữ nguyên resource_pack (protocolStealth), rain (bed), experience, spawn_point, vật lý, túi đồ, PvP.
+const LEAN_DISABLED_PLUGINS = {
+  scoreboard: false,
+  boss_bar: false,
+  particle: false,
+  sound: false,
+  title: false,
+  book: false,
+  command_block: false,
+  enchantment_table: false,
+  anvil: false,
+  villager: false,
+  creative: false,
+  block_actions: false,
+  tablist: false,
+  team: false,
 };
 
 if (CONFIG.maxAttackSec < CONFIG.minAttackSec) {
@@ -307,6 +456,30 @@ function containsBanKeyword(reasonText) {
   return englishBanRegex.test(normalized) || vietnameseBanRegex.test(normalized);
 }
 
+function isDuplicateLoginReason(reasonText) {
+  const normalized = String(reasonText || '').toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized.includes('logged in from another location') ||
+    normalized.includes('logged in from another') ||
+    normalized.includes('already online') ||
+    normalized.includes('already connected') ||
+    normalized.includes('duplicate login') ||
+    normalized.includes('session is already active') ||
+    normalized.includes('đăng nhập từ nơi khác') ||
+    normalized.includes('tài khoản đang đăng nhập')
+  );
+}
+
+function isFlyingKickReason(reasonText) {
+  const normalized = String(reasonText || '').toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized.includes('flying is not enabled') ||
+    normalized.includes('floating too long')
+  );
+}
+
 // =============================================================================
 // 3. Dò trạng thái server bằng mc.ping trước khi vào game
 // =============================================================================
@@ -384,8 +557,108 @@ function evaluateServerPing(result) {
 let shuttingDown = false;
 let fatalExit = false;
 let activeBot = null;
+let sessionInProgress = false;
+let lastSocketClosedAt = 0;
+const MIN_RECONNECT_GAP_MS = 4500;
 let sessionStartTime = null;
 let sessionLimitTimer = null;
+
+function teardownBotInstance(bot, reason = 'cleanup') {
+  return new Promise((resolve) => {
+    if (!bot) {
+      resolve();
+      return;
+    }
+
+    const client = bot._client || null;
+    const sock = client?.socket || null;
+    let done = false;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      lastSocketClosedAt = Date.now();
+      if (activeBot === bot) activeBot = null;
+      resolve();
+    };
+
+    try {
+      bot._protocolStealth?.cleanup?.();
+    } catch {
+      // ignore
+    }
+
+    try {
+      if (typeof bot.clearControlStates === 'function') bot.clearControlStates();
+    } catch {
+      // ignore
+    }
+
+    // Gỡ toàn bộ listener cũ (gắn handler rỗng cho 'error' để đóng socket không văng uncaught error)
+    try {
+      if (typeof bot.removeAllListeners === 'function') {
+        bot.removeAllListeners();
+        bot.on('error', () => {});
+      }
+    } catch {
+      // ignore
+    }
+
+    try {
+      if (client && typeof client.removeAllListeners === 'function') {
+        client.removeAllListeners();
+        client.on('error', () => {});
+      }
+    } catch {
+      // ignore
+    }
+
+    const waitTimer = setTimeout(() => {
+      try {
+        if (sock && !sock.destroyed && typeof sock.destroy === 'function') {
+          sock.destroy();
+        }
+      } catch {
+        // ignore
+      }
+      finish();
+    }, 1800);
+
+    if (sock && !sock.destroyed && typeof sock.once === 'function') {
+      sock.once('close', () => {
+        clearTimeout(waitTimer);
+        finish();
+      });
+    }
+
+    try {
+      if (typeof bot.quit === 'function') {
+        bot.quit(reason);
+      } else if (typeof bot.end === 'function') {
+        bot.end(reason);
+      }
+    } catch {
+      try {
+        if (typeof bot.end === 'function') bot.end(reason);
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      if (sock && !sock.destroyed && typeof sock.end === 'function') {
+        sock.end();
+      }
+    } catch {
+      // ignore
+    }
+
+    if (!sock || sock.destroyed) {
+      clearTimeout(waitTimer);
+      finish();
+    }
+  });
+}
 
 function getRemainingSessionMs() {
   if (!sessionStartTime) {
@@ -428,27 +701,21 @@ function gracefulShutdown(exitCode = 0, reason = 'Shutdown requested') {
     sessionLimitTimer = null;
   }
 
-  if (activeBot) {
-    try {
-      activeBot.clearControlStates();
-    } catch {
-      // ignore
-    }
-    try {
-      activeBot.quit(reason);
-    } catch {
-      try {
-        activeBot.end();
-      } catch {
-        // ignore
-      }
-    }
-    activeBot = null;
+  if (typeof globalThis.__emitBotBenchStats === 'function') {
+    try { globalThis.__emitBotBenchStats(); } catch { /* ignore */ }
   }
+
+  const botToClose = activeBot;
+  activeBot = null;
+  teardownBotInstance(botToClose, reason).finally(() => {
+    setTimeout(() => {
+      process.exit(exitCode);
+    }, 200);
+  });
 
   setTimeout(() => {
     process.exit(exitCode);
-  }, 400);
+  }, 2400);
 }
 
 process.on('SIGINT', () => {
@@ -830,10 +1097,13 @@ function attachSmartBehaviors(bot) {
   let lookInterval = null;
   let combatFastInterval = null;
   let mapTelemetryInterval = null;
+  let mapInitTimeout = null;
   let attackTimeout = null;
   let respawnTimeout = null;
   let jumpReleaseTimeout = null;
   let strafeTimeout = null;
+  let airborneStuckSince = 0;
+  let lastAirborneWarnAt = 0;
 
   // Vòng đệm cố định 48 ô 2x2 đã đi qua (<2KB RAM) để bot đi vòng rộng, tránh lặp lối cũ
   const VISITED_LIMIT = 48;
@@ -1023,6 +1293,8 @@ function attachSmartBehaviors(bot) {
       homePos = newHome;
     },
     allowedChatOwners: CONFIG.commandOwners,
+    pathMaxNodes: CONFIG.hostSpec.cmdMaxNodes,
+    pathMaxMs: CONFIG.hostSpec.cmdMaxMs,
     getSurvivalController: () => survivalController,
     getRuntimeConfig: () => ({
       enableWander: CONFIG.enableWander,
@@ -1188,6 +1460,10 @@ function attachSmartBehaviors(bot) {
     if (mapTelemetryInterval) {
       clearInterval(mapTelemetryInterval);
       mapTelemetryInterval = null;
+    }
+    if (mapInitTimeout) {
+      clearTimeout(mapInitTimeout);
+      mapInitTimeout = null;
     }
     if (modTelemetryInterval) {
       clearInterval(modTelemetryInterval);
@@ -1944,6 +2220,39 @@ function attachSmartBehaviors(bot) {
       return;
     }
 
+    // Chặn đứng treo giữa không trung (chunk chưa tải / physics bị khựng -> Paper kick "floating too long!")
+    if (bot.entity.onGround === false && !bot.entity.isInWater && !bot.entity.isInLava) {
+      const belowBlock = getBlockSafe(bot, Math.floor(pos.x), Math.floor(pos.y - 0.5), Math.floor(pos.z));
+      const vyAbs = Math.abs(Number(bot.entity.velocity?.y || 0));
+      const belowUnloadedOrAir = !belowBlock || belowBlock.boundingBox !== 'block';
+      if (belowUnloadedOrAir && vyAbs < 0.02) {
+        if (airborneStuckSince === 0) {
+          airborneStuckSince = now;
+        } else if (now - airborneStuckSince >= 2500) {
+          clearActivePath();
+          for (const key of ['forward', 'back', 'left', 'right', 'sprint', 'jump']) {
+            try {
+              bot.setControlState(key, false);
+            } catch {
+              // ignore
+            }
+          }
+          if (now - lastAirborneWarnAt >= 10000) {
+            lastAirborneWarnAt = now;
+            log(
+              'PHYSICS',
+              `Phát hiện treo giữa không trung (${((now - airborneStuckSince) / 1000).toFixed(1)}s, block dưới=${belowBlock ? belowBlock.name : 'chưa tải chunk'}, y=${pos.y.toFixed(1)}) — tạm nhả phím di chuyển để tránh kick floating too long.`
+            );
+          }
+          return;
+        }
+      } else {
+        airborneStuckSince = 0;
+      }
+    } else {
+      airborneStuckSince = 0;
+    }
+
     recordVisitedZone(pos.x, pos.z);
     areaSensor.update(pos, now);
 
@@ -2090,8 +2399,8 @@ function attachSmartBehaviors(bot) {
           const escPlan = findPath3D(bot, pos, homePos, {
             escapeMode: true,
             avoidCaves: false,
-            maxNodes: 260,
-            maxMs: 10,
+            maxNodes: CONFIG.hostSpec.escapeMaxNodes,
+            maxMs: CONFIG.hostSpec.escapeMaxMs,
             maxRange: 22,
             allowActions: true,
             allowMlgDrop: false,
@@ -2349,7 +2658,7 @@ function attachSmartBehaviors(bot) {
         lastPathPlanAt = now;
         const plan = findPath3D(bot, pos, goal.targetPos, {
           avoidCaves: false,
-          maxNodes: 260,
+          maxNodes: CONFIG.hostSpec.goalMaxNodes,
           maxRange: 26,
           goalRadius: 1.5,
           humanJitter: true,
@@ -2392,7 +2701,7 @@ function attachSmartBehaviors(bot) {
       if (wpTarget) {
         const plan = findPath3D(bot, pos, wpTarget, {
           avoidCaves: false,
-          maxNodes: 240,
+          maxNodes: CONFIG.hostSpec.wanderMaxNodes,
           maxRange: 24,
           goalRadius: 1.5,
           humanJitter: true,
@@ -2512,9 +2821,10 @@ function attachSmartBehaviors(bot) {
     'ghast',
     'shulker',
   ]);
-  const MAP_GRID_RADIUS = 12;
+  const MAP_GRID_RADIUS = CONFIG.hostSpec.mapGridRadius;
   let cachedGridStr = '';
   let cachedGridX = null;
+  let cachedGridY = null;
   let cachedGridZ = null;
   let cachedGridAt = 0;
 
@@ -2522,12 +2832,17 @@ function attachSmartBehaviors(bot) {
     const cx = Math.floor(pos.x);
     const cy = Math.floor(pos.y + 0.15);
     const cz = Math.floor(pos.z);
+    const idleCacheMs =
+      CONFIG.engineMode === 'mineflayer_lean'
+        ? Math.max(CONFIG.hostSpec.mapCacheMs, 10000)
+        : CONFIG.hostSpec.mapCacheMs;
 
     if (
       cachedGridStr &&
       cachedGridX === cx &&
+      cachedGridY === cy &&
       cachedGridZ === cz &&
-      now - cachedGridAt < 6000
+      now - cachedGridAt < idleCacheMs
     ) {
       return { cx: cachedGridX, cz: cachedGridZ, radius: MAP_GRID_RADIUS, cells: cachedGridStr };
     }
@@ -2538,8 +2853,8 @@ function attachSmartBehaviors(bot) {
       for (let dx = -r; dx <= r; dx++) {
         const wx = cx + dx;
         const wz = cz + dz;
-        const feet = getBlockSafe(bot, wx, cy, wz);
-        const head = getBlockSafe(bot, wx, cy + 1, wz);
+        const feet = getBlockFast(bot, wx, cy, wz);
+        const head = getBlockFast(bot, wx, cy + 1, wz);
 
         if (isPoiBlockName(feet?.name) || isPoiBlockName(head?.name)) {
           chars.push('p');
@@ -2572,6 +2887,7 @@ function attachSmartBehaviors(bot) {
 
     cachedGridStr = chars.join('');
     cachedGridX = cx;
+    cachedGridY = cy;
     cachedGridZ = cz;
     cachedGridAt = now;
     return { cx, cz, radius: r, cells: cachedGridStr };
@@ -2637,7 +2953,7 @@ function attachSmartBehaviors(bot) {
         }
       }
       entities.sort((a, b) => a.dist - b.dist);
-      const compactEntities = entities.slice(0, 24).map(({ kind, name, x, y, z }) => ({
+      const compactEntities = entities.slice(0, CONFIG.hostSpec.mapEntitiesMax).map(({ kind, name, x, y, z }) => ({
         kind,
         name,
         x,
@@ -2748,15 +3064,19 @@ function attachSmartBehaviors(bot) {
     areaSensor.reset();
     cachedGridStr = '';
     cachedGridX = null;
+    cachedGridY = null;
     cachedGridZ = null;
 
     phase = 'walk';
-    // Trên Render Free (0.1 vCPU): giãn nhẹ nhịp phụ để vòng lặp luôn rảnh trả lời gói keep_alive kịp thời, tránh ECONNRESET!
-    const wanderMs = CONFIG.lowResourceMode ? 145 : 100;
-    const lookMs = CONFIG.lowResourceMode ? 65 : 50;
-    const combatMs = CONFIG.lowResourceMode ? 60 : 50;
-    const mapMs = CONFIG.lowResourceMode ? 8000 : 5000;
-    const modTelemetryMs = CONFIG.lowResourceMode ? 1500 : 1000;
+    // Nhịp lặp theo hồ sơ máy chủ (Render siêu nhẹ, AI Studio cân bằng mượt, Standard/VPS tối đa)
+    const {
+      wanderMs,
+      lookMs,
+      combatMs,
+      mapMs,
+      modTelemetryMs,
+      mapInitDelayMs,
+    } = CONFIG.hostSpec;
 
     wanderInterval = setInterval(tickWanderSensor, wanderMs);
     lookInterval = setInterval(tickSmoothLook, lookMs);
@@ -2766,8 +3086,18 @@ function attachSmartBehaviors(bot) {
       scheduleNextAttack();
     }
 
-    // Phát bản đồ 2D siêu nhẹ để tiết kiệm CPU tối đa
-    emitMapSnapshot2D();
+    // Phát bản đồ 2D (trì hoãn nhẹ sau spawn trên Render/AI Studio để tránh nghẽn CPU khi tải chunk đầu)
+    if (mapInitDelayMs > 0) {
+      if (mapInitTimeout) clearTimeout(mapInitTimeout);
+      mapInitTimeout = setTimeout(() => {
+        mapInitTimeout = null;
+        if (alive && !shuttingDown) {
+          emitMapSnapshot2D();
+        }
+      }, mapInitDelayMs);
+    } else {
+      emitMapSnapshot2D();
+    }
     mapTelemetryInterval = setInterval(emitMapSnapshot2D, mapMs);
 
     // Phát trạng thái Mod Bridge siêu nhẹ (diff-throttled) để Mod cập nhật HUD thời gian thực
@@ -2839,143 +3169,326 @@ function attachSmartBehaviors(bot) {
 // =============================================================================
 // 6. Kết nối một phiên Bot & xử lý Kick/Ban
 // =============================================================================
-function runBotSession(username) {
-  return new Promise((resolve) => {
-    log(
-      'CONNECT',
-      `Đang kết nối tới ${CONFIG.host}:${CONFIG.port} (v${CONFIG.version}) với tên "${username}"${CONFIG.lowResourceMode ? ' [Chế độ nhẹ Render]' : ''}...`
-    );
+function isVersion121Plus(ver) {
+  return /^1\.(?:2[1-9]|[3-9]\d)(?:\.\d+)?$/.test(String(ver || '').trim());
+}
 
-    const sessionProfile = createVanillaSessionProfile({
-      lowResource: CONFIG.lowResourceMode,
-    });
-    const sessionStartedAt = Date.now();
-    let spawnedOnce = false;
-    let lastKeepAliveAt = 0;
-    let lastSocketErrorCode = null;
-
-    const bot = mineflayer.createBot({
-      host: CONFIG.host,
-      port: CONFIG.port,
-      username,
-      version: CONFIG.version,
-      auth: 'offline',
-      ...sessionProfile.toCreateBotOptions(),
-      respawn: false,
-      // Nới ngưỡng timeout trên Render Free (0.1 vCPU) để không tự ngắt khi gặp đợt tải chunk nặng
-      checkTimeoutInterval: CONFIG.lowResourceMode ? 60000 : 45000,
-    });
-
-    // Gắn lớp chuẩn hóa gói tin Vanilla ngay trước bắt tay Configuration/Play để không lọt gói tin đặc trưng của Mineflayer
-    const protocolStealth = attachProtocolStealth(bot, sessionProfile, { log });
-    bot._protocolStealth = protocolStealth;
-
-    // Tối ưu hóa TCP độ trễ thấp & giữ kết nối NAT trên Render không bị cắt khi yên lặng
-    const keepAliveDelayMs = CONFIG.lowResourceMode ? 10000 : 15000;
-    const tuneSocketLowLatency = (sock) => {
-      if (!sock) return;
-      try {
-        if (typeof sock.setNoDelay === 'function') sock.setNoDelay(true);
-        if (typeof sock.setKeepAlive === 'function') sock.setKeepAlive(true, keepAliveDelayMs);
-      } catch {
-        // ignore
-      }
+async function runBotSession(username, connectVersion = CONFIG.version) {
+  // Singleton guard: tuyệt đối không cho phép 2 phiên mineflayer cùng mở socket
+  if (sessionInProgress) {
+    log('SINGLETON', 'Đã có một phiên kết nối đang hoạt động — bỏ qua lệnh mở chồng phiên thứ hai.');
+    return {
+      reason: 'singleton_busy',
+      durationMs: 0,
+      spawnedOnce: false,
+      loginTimedOut: false,
+      duplicateLogin: false,
+      lastSocketErrorCode: null,
+      lastKeepAliveAgoMs: null,
+      versionUsed: connectVersion,
     };
-    if (bot._client) {
-      tuneSocketLowLatency(bot._client.socket);
-      bot._client.on('connect', () => {
-        tuneSocketLowLatency(bot._client?.socket);
-      });
-      bot._client.on('keep_alive', () => {
-        lastKeepAliveAt = Date.now();
-      });
-    }
-    bot.once('spawn', () => {
-      spawnedOnce = true;
-    });
+  }
 
-    activeBot = bot;
-    const cleanupBehaviors = attachSmartBehaviors(bot);
-    let handledKick = false;
-    let resolved = false;
+  sessionInProgress = true;
 
-    function finishSession(reason) {
-      if (resolved) return;
-      resolved = true;
-      cleanupBehaviors();
-      protocolStealth.cleanup();
-      if (activeBot === bot) activeBot = null;
-      const durationMs = Math.max(0, Date.now() - sessionStartedAt);
-      resolve({
-        reason,
-        durationMs,
-        spawnedOnce,
-        lastSocketErrorCode,
-        lastKeepAliveAgoMs: lastKeepAliveAt > 0 ? Math.max(0, Date.now() - lastKeepAliveAt) : null,
-      });
+  try {
+    if (activeBot) {
+      log('SINGLETON', 'Đang đóng sạch phiên bot cũ trước khi tạo phiên mới...');
+      await teardownBotInstance(activeBot, 'Replacing previous session');
     }
 
-    function handleKickReason(source, rawReason) {
-      const decoded = extractText(rawReason) || 'Không rõ lý do';
-      if (!handledKick) {
-        handledKick = true;
-        log('KICK', `[${source}] Bị ngắt kết nối với lý do: "${decoded}"`);
+    const sinceCloseMs = lastSocketClosedAt > 0 ? Date.now() - lastSocketClosedAt : MIN_RECONNECT_GAP_MS;
+    if (sinceCloseMs < MIN_RECONNECT_GAP_MS) {
+      const waitMs = MIN_RECONNECT_GAP_MS - sinceCloseMs;
+      log('SINGLETON', `Chờ ${(waitMs / 1000).toFixed(1)}s để socket cũ đóng hẳn trước khi đăng nhập lại...`);
+      await sleep(waitMs);
+    }
+
+    if (shuttingDown || fatalExit) {
+      return {
+        reason: 'shutdown',
+        durationMs: 0,
+        spawnedOnce: false,
+        loginTimedOut: false,
+        duplicateLogin: false,
+        lastSocketErrorCode: null,
+        lastKeepAliveAgoMs: null,
+        versionUsed: connectVersion,
+      };
+    }
+
+    return await new Promise((resolve) => {
+      log(
+        'CONNECT',
+        `Đang kết nối tới ${CONFIG.host}:${CONFIG.port} (v${connectVersion}) với tên "${username}" [Hồ sơ: ${CONFIG.hostSpec.label}, view ${CONFIG.hostSpec.viewDistanceRange}, chunk/tick ≤${CONFIG.hostSpec.chunkBatchMax}]...`
+      );
+
+      const sessionProfile = createVanillaSessionProfile({
+        hostProfile: CONFIG.hostProfile,
+        chunkBatchMax: CONFIG.hostSpec.chunkBatchMax,
+      });
+      const sessionStartedAt = Date.now();
+      let spawnedOnce = false;
+      let loginTimedOut = false;
+      let duplicateLogin = false;
+      let floatingKick = false;
+      let lastKickReason = '';
+      let lastKeepAliveAt = 0;
+      let lastSocketErrorCode = null;
+      let loginWatchdogTimer = null;
+
+      // Giám sát độ trễ event-loop (siêu nhẹ, O(1)) để phát hiện container AI Studio/Cloud Run bị bóp CPU khi idle HTTP
+      let lastLoopTickAt = Date.now();
+      let maxEventLoopLagMs = 0;
+      let lagSpikeCount = 0;
+      let lastLagLogAt = 0;
+      const loopLagInterval = setInterval(() => {
+        const now = Date.now();
+        const lagMs = Math.max(0, now - lastLoopTickAt - 1000);
+        lastLoopTickAt = now;
+        if (lagMs > maxEventLoopLagMs) maxEventLoopLagMs = lagMs;
+        if (lagMs >= 1200) {
+          lagSpikeCount += 1;
+          if (now - lastLagLogAt >= 5000) {
+            lastLagLogAt = now;
+            const kaAge = lastKeepAliveAt > 0 ? `${Math.round((now - lastKeepAliveAt) / 1000)}s` : 'chưa có';
+            const pos = bot.entity?.position;
+            const posText = pos ? `(${pos.x.toFixed(1)},${pos.y.toFixed(1)},${pos.z.toFixed(1)})` : 'chưa spawn';
+            log(
+              'DIAG',
+              `Độ trễ event-loop: ${lagMs}ms (max ${maxEventLoopLagMs}ms, ${lagSpikeCount} lần khựng) | keep_alive cuối: ${kaAge} | pos=${posText} onGround=${Boolean(bot.entity?.onGround)} — khả năng container bị bóp CPU khi không có HTTP/SSE mở!`
+            );
+          }
+        }
+      }, 1000);
+
+      const bot = mineflayer.createBot({
+        host: CONFIG.host,
+        port: CONFIG.port,
+        username,
+        version: connectVersion,
+        auth: 'offline',
+        keepAlive: true,
+        ...sessionProfile.toCreateBotOptions(),
+        plugins: CONFIG.engineMode === 'mineflayer_lean' ? LEAN_DISABLED_PLUGINS : {},
+        respawn: false,
+        // Nới ngưỡng timeout trên Render / AI Studio để không tự ngắt khi tải chunk nặng
+        checkTimeoutInterval: CONFIG.hostSpec.checkTimeoutInterval,
+      });
+
+      // Gắn lớp chuẩn hóa gói tin Vanilla ngay trước bắt tay Configuration/Play để không lọt gói tin đặc trưng của Mineflayer
+      const protocolStealth = attachProtocolStealth(bot, sessionProfile, { log });
+      bot._protocolStealth = protocolStealth;
+
+      // Chế độ an toàn (mineflayer_lean): gắn bộ lọc Zero-Decode tầng byte thô + bỏ nạp ánh sáng nhúng trong map_chunk
+      const zeroDecodeFilter =
+        CONFIG.engineMode === 'mineflayer_lean' && bot._client
+          ? attachZeroDecodeFilter(bot._client, connectVersion, 'safe', { log })
+          : null;
+      if (CONFIG.engineMode === 'mineflayer_lean' && bot._client && typeof bot._client.prependListener === 'function') {
+        bot._client.prependListener('map_chunk', (packet) => {
+          if (packet) {
+            packet.skyLight = undefined;
+            packet.blockLight = undefined;
+          }
+        });
+      }
+      const sessionCpuStart = typeof process.cpuUsage === 'function' ? process.cpuUsage() : null;
+      const sessionWallHr = typeof process.hrtime?.bigint === 'function' ? process.hrtime.bigint() : null;
+      const emitZeroDecodeStats = () => {
+        if (zeroDecodeFilter) {
+          const s = zeroDecodeFilter.getStats();
+          log(
+            'ZERODECODE',
+            `${CONFIG.engineMode}:${s.mode} cpu=${s.cpuPct}% rss=${s.rssMb}M heap=${s.heapUsedMb}M drop=${s.packetsDropped}/${s.packetsSeen}(${s.dropPct}%) ${(s.bytesDropped / 1024).toFixed(1)}KB(${s.byteDropPct}%)`
+          );
+          return;
+        }
+        const mem = process.memoryUsage();
+        let cpuPct = 0;
+        if (sessionCpuStart && sessionWallHr && typeof process.cpuUsage === 'function') {
+          const used = process.cpuUsage(sessionCpuStart);
+          const elapsedUs = Number(process.hrtime.bigint() - sessionWallHr) / 1000;
+          if (elapsedUs > 0) cpuPct = Math.round(((used.user + used.system) / elapsedUs) * 1000) / 10;
+        }
+        const rssMb = Math.round((mem.rss / 1048576) * 10) / 10;
+        const heapMb = Math.round((mem.heapUsed / 1048576) * 10) / 10;
+        log('ZERODECODE', `${CONFIG.engineMode}:none cpu=${cpuPct}% rss=${rssMb}M heap=${heapMb}M drop=0/0(0%) 0.0KB(0%)`);
+      };
+      globalThis.__emitBotBenchStats = emitZeroDecodeStats;
+      const zeroDecodeStatsInterval = setInterval(emitZeroDecodeStats, 15000);
+      if (CONFIG.engineMode === 'mineflayer_lean') {
+        log('ENGINE', `Chế độ An toàn (Mineflayer gọn): đã tắt ${Object.keys(LEAN_DISABLED_PLUGINS).length} plugin thừa.`);
+      } else {
+        log('ENGINE', 'Chế độ Gốc (Mineflayer đầy đủ 41 plugin, dùng để so sánh CPU/RAM).');
       }
 
-      if (containsBanKeyword(decoded)) {
-        fatalExit = true;
-        log('ANTI-BAN', `Phát hiện từ khóa cấm/khóa trong lý do kick ("${decoded}"). Thoát tiến trình ngay lập tức!`);
-        cleanupBehaviors();
+      // Tối ưu hóa TCP độ trễ thấp & giữ kết nối NAT không bị cắt khi yên lặng
+      const keepAliveDelayMs = CONFIG.hostSpec.keepAliveDelayMs;
+      const tuneSocketLowLatency = (sock) => {
+        if (!sock) return;
         try {
-          bot.end();
+          if (typeof sock.setNoDelay === 'function') sock.setNoDelay(true);
+          if (typeof sock.setKeepAlive === 'function') sock.setKeepAlive(true, keepAliveDelayMs);
         } catch {
           // ignore
         }
-        process.exit(0);
+      };
+      if (bot._client) {
+        tuneSocketLowLatency(bot._client.socket);
+        bot._client.on('connect', () => {
+          tuneSocketLowLatency(bot._client?.socket);
+        });
+        bot._client.on('keep_alive', () => {
+          lastKeepAliveAt = Date.now();
+        });
       }
-    }
 
-    bot.on('kicked', (reason) => {
-      handleKickReason('kicked', reason);
-    });
+      // Chặn kẹt pha Login/Configuration (ví dụ Paper 1.21.4 timeout ở GameProfile ~15–22s)
+      loginWatchdogTimer = setTimeout(() => {
+        if (spawnedOnce || resolved) return;
+        loginTimedOut = true;
+        log('WARN', `Quá 22s chưa hoàn tất đăng nhập (v${connectVersion}, pha Login/Configuration). Đang đóng socket cũ để tránh treo GameProfile...`);
+        finishSession('login_timeout');
+      }, 22000);
 
-    if (bot._client) {
-      bot._client.on('kick_disconnect', (packet) => {
-        handleKickReason('kick_disconnect', packet?.reason ?? packet);
+      bot.once('spawn', () => {
+        spawnedOnce = true;
+        if (loginWatchdogTimer) {
+          clearTimeout(loginWatchdogTimer);
+          loginWatchdogTimer = null;
+        }
       });
-      bot._client.on('disconnect', (packet) => {
-        handleKickReason('disconnect', packet?.reason ?? packet);
-      });
-    }
 
-    bot.on('error', (err) => {
-      if (err && typeof err.code === 'string') {
-        lastSocketErrorCode = err.code;
+      activeBot = bot;
+      const cleanupBehaviors = attachSmartBehaviors(bot);
+      let handledKick = false;
+      let resolved = false;
+
+      function finishSession(reason) {
+        if (resolved) return;
+        resolved = true;
+        if (loginWatchdogTimer) {
+          clearTimeout(loginWatchdogTimer);
+          loginWatchdogTimer = null;
+        }
+        clearInterval(loopLagInterval);
+        if (zeroDecodeStatsInterval) clearInterval(zeroDecodeStatsInterval);
+        emitZeroDecodeStats();
+        if (globalThis.__emitBotBenchStats === emitZeroDecodeStats) {
+          globalThis.__emitBotBenchStats = null;
+        }
+        if (zeroDecodeFilter) {
+          try { zeroDecodeFilter.detach(); } catch { /* ignore */ }
+        }
+        cleanupBehaviors();
+        protocolStealth.cleanup();
+        const durationMs = Math.max(0, Date.now() - sessionStartedAt);
+        const kaAgeSec = lastKeepAliveAt > 0 ? Math.round((Date.now() - lastKeepAliveAt) / 1000) : null;
+        log(
+          'DIAG',
+          `Kết thúc phiên sau ${(durationMs / 1000).toFixed(1)}s | spawned=${spawnedOnce} | lag_max=${maxEventLoopLagMs}ms (${lagSpikeCount} lần khựng >=1.2s) | keep_alive cuối: ${kaAgeSec !== null ? `${kaAgeSec}s` : 'chưa có'} | lý do: ${lastKickReason || reason || 'end'}`
+        );
+        teardownBotInstance(bot, reason || 'end').finally(() => {
+          resolve({
+            reason,
+            lastKickReason,
+            durationMs,
+            spawnedOnce,
+            loginTimedOut,
+            duplicateLogin,
+            floatingKick,
+            maxEventLoopLagMs,
+            lagSpikeCount,
+            lastSocketErrorCode,
+            lastKeepAliveAgoMs: lastKeepAliveAt > 0 ? Math.max(0, Date.now() - lastKeepAliveAt) : null,
+            versionUsed: connectVersion,
+          });
+        });
       }
-      const aliveSec = ((Date.now() - sessionStartedAt) / 1000).toFixed(1);
-      const kaHint =
-        lastKeepAliveAt > 0 ? ` | keep_alive cuối cách ${Math.round((Date.now() - lastKeepAliveAt) / 1000)}s` : '';
-      log('WARN', `Lỗi socket/bot (${aliveSec}s${spawnedOnce ? ', đã vào game' : ', chưa kịp vào game'}${kaHint}): ${err?.message || err}`);
-    });
 
-    bot.on('end', (reason) => {
-      log('DISCONNECT', `Đã rời máy chủ (${reason || 'end'}).`);
-      finishSession(reason || 'end');
+      function handleKickReason(source, rawReason) {
+        const decoded = extractText(rawReason) || 'Không rõ lý do';
+        lastKickReason = decoded;
+        if (!handledKick) {
+          handledKick = true;
+          log('KICK', `[${source}] Bị ngắt kết nối với lý do: "${decoded}"`);
+        }
+
+        if (isFlyingKickReason(decoded)) {
+          floatingKick = true;
+        }
+
+        if (isDuplicateLoginReason(decoded)) {
+          duplicateLogin = true;
+          fatalExit = true;
+          log(
+            'ANTI-LOOP',
+            `Phát hiện trùng phiên đăng nhập ("${decoded}"). Dừng tự động kết nối lại để tránh vòng lặp tự đá chính mình!`
+          );
+          finishSession('duplicate_login');
+          return;
+        }
+
+        if (containsBanKeyword(decoded)) {
+          fatalExit = true;
+          log('ANTI-BAN', `Phát hiện từ khóa cấm/khóa trong lý do kick ("${decoded}"). Thoát tiến trình ngay lập tức!`);
+          finishSession('banned');
+        }
+      }
+
+      bot.on('kicked', (reason) => {
+        handleKickReason('kicked', reason);
+      });
+
+      if (bot._client) {
+        bot._client.on('kick_disconnect', (packet) => {
+          handleKickReason('kick_disconnect', packet?.reason ?? packet);
+        });
+        bot._client.on('disconnect', (packet) => {
+          handleKickReason('disconnect', packet?.reason ?? packet);
+        });
+      }
+
+      bot.on('error', (err) => {
+        if (err && typeof err.code === 'string') {
+          lastSocketErrorCode = err.code;
+        }
+        const aliveSec = ((Date.now() - sessionStartedAt) / 1000).toFixed(1);
+        const kaHint =
+          lastKeepAliveAt > 0 ? ` | keep_alive cuối cách ${Math.round((Date.now() - lastKeepAliveAt) / 1000)}s` : '';
+        log('WARN', `Lỗi socket/bot (${aliveSec}s${spawnedOnce ? ', đã vào game' : ', chưa kịp vào game'}${kaHint}): ${err?.message || err}`);
+      });
+
+      bot.on('end', (reason) => {
+        log('DISCONNECT', `Đã rời máy chủ (${reason || 'end'}).`);
+        finishSession(reason || 'end');
+      });
     });
-  });
+  } finally {
+    sessionInProgress = false;
+  }
 }
 
 // =============================================================================
-// 7. Vòng lặp chính: Dò server -> Vào game -> Tự thoát khi hết giờ / bị ban
+// 7. Vòng lặp chính: Dò server -> Vào game -> Backoff tăng dần / Fallback 1.20.4
 // =============================================================================
 async function main() {
   const sessionUsername = CONFIG.randomUsername
     ? generateRealisticUsername()
     : sanitizeUsername(CONFIG.customUsername);
 
+  let activeVersion = CONFIG.version;
+  let fellBackTo1204 = false;
+  let reconnectAttempt = 0;
+
   log(
     'CONFIG',
-    `Host: ${CONFIG.host}:${CONFIG.port} | Version: ${CONFIG.version} | Thời gian: ${CONFIG.playMinutes} phút${CONFIG.lowResourceMode ? ' | Chế độ nhẹ Render: BẬT' : ''}`
+    `Host: ${CONFIG.host}:${CONFIG.port} | Version: ${activeVersion} | Thời gian: ${CONFIG.playMinutes} phút`
+  );
+  log(
+    'CONFIG',
+    `Hồ sơ máy chủ: ${CONFIG.hostProfile} (${CONFIG.hostSpec.label}) | CPU: ${CONFIG.hostSpec.cpuCount} | RAM: ${CONFIG.hostSpec.totalMemMb} MB | view: ${CONFIG.hostSpec.viewDistanceRange} | chunk/tick: ≤${CONFIG.hostSpec.chunkBatchMax} | A* lệnh: ${CONFIG.hostSpec.cmdMaxNodes} node/${CONFIG.hostSpec.cmdMaxMs}ms | bản đồ: r=${CONFIG.hostSpec.mapGridRadius} (${CONFIG.hostSpec.mapMs}ms) | combat/look: ${CONFIG.hostSpec.combatMs}/${CONFIG.hostSpec.lookMs}ms`
   );
   log(
     'CONFIG',
@@ -2992,7 +3505,7 @@ async function main() {
     }
 
     // Bước 1: Dò server bằng mc.ping (bỏ qua ping lặp nếu vừa xác nhận server online trong 3 phút gần đây
-    // và không bị ngắt liên tiếp >= 2 lần, tránh làm tường lửa server cắt kết nối vì mở 2 kết nối liền kề từ IP Render!)
+    // và không bị ngắt liên tiếp >= 2 lần, tránh làm tường lửa server cắt kết nối vì mở 2 kết nối liền kề)
     const skipRedundantPing =
       lastServerConfirmedOnlineAt > 0 &&
       Date.now() - lastServerConfirmedOnlineAt < 180000 &&
@@ -3003,7 +3516,7 @@ async function main() {
       while (!serverReady && !shuttingDown && !fatalExit) {
         try {
           log('PING', `Đang kiểm tra trạng thái máy chủ ${CONFIG.host}:${CONFIG.port}...`);
-          const pingRes = await pingServerOnce(CONFIG.host, CONFIG.port, CONFIG.version);
+          const pingRes = await pingServerOnce(CONFIG.host, CONFIG.port, activeVersion);
           const status = evaluateServerPing(pingRes);
 
           if (status.ready) {
@@ -3028,8 +3541,7 @@ async function main() {
 
       if (shuttingDown || fatalExit || getRemainingSessionMs() <= 5000) break;
 
-      // QUAN TRỌNG: Nghỉ 4.5–6.5 giây sau khi mc.ping để vượt ngưỡng connection-throttle (mặc định 4000ms của Spigot/Paper/Velocity)
-      // — nguyên nhân phổ biến gây lỗi read ECONNRESET ngay khi vừa nối từ IP dùng chung của Render!
+      // Nghỉ 4.5–6.5 giây sau mc.ping để vượt ngưỡng connection-throttle (mặc định 4000ms của Paper/Spigot/Velocity)
       const postPingDelayMs = randomInt(4500, 6500);
       log('CONNECT', `Chờ ${(postPingDelayMs / 1000).toFixed(1)}s sau bước dò máy chủ để tránh bị giới hạn kết nối...`);
       await sleep(postPingDelayMs);
@@ -3037,8 +3549,14 @@ async function main() {
 
     if (shuttingDown || fatalExit || getRemainingSessionMs() <= 5000) break;
 
-    // Bước 2: Kết nối vào game
-    const outcome = await runBotSession(sessionUsername);
+    // Bước 2: Kết nối vào game (luôn đi qua singleton lock & cooldown đóng socket cũ)
+    const outcome = await runBotSession(sessionUsername, activeVersion);
+
+    if (outcome?.duplicateLogin) {
+      log('ANTI-LOOP', 'Thoát tiến trình sạch sau khi bị trùng phiên đăng nhập — không tự reconnect để tránh lặp vô hạn.');
+      gracefulShutdown(0, 'Duplicate login detected');
+      return;
+    }
 
     if (shuttingDown || fatalExit) break;
 
@@ -3047,31 +3565,58 @@ async function main() {
       break;
     }
 
-    if (outcome && outcome.spawnedOnce && outcome.durationMs >= 20000) {
-      lastServerConfirmedOnlineAt = Date.now();
-      consecutiveQuickDrops = 0;
-    } else if (outcome && outcome.durationMs < 15000) {
-      consecutiveQuickDrops += 1;
-    } else {
-      consecutiveQuickDrops = 0;
+    const isPreSpawnTimeout =
+      outcome &&
+      !outcome.spawnedOnce &&
+      (outcome.loginTimedOut ||
+        /timed\s*out|keepaliveerror|login_timeout/i.test(String(outcome.reason || '')));
+
+    if (isPreSpawnTimeout && isVersion121Plus(activeVersion) && !fellBackTo1204) {
+      fellBackTo1204 = true;
+      const oldVer = activeVersion;
+      activeVersion = '1.20.4';
+      lastServerConfirmedOnlineAt = 0;
+      log(
+        'CONNECT',
+        `Đăng nhập MC ${oldVer} bị timeout trước khi vào game (pha GameProfile/Configuration). Tự chuyển dự phòng sang MC 1.20.4 cho lần thử kế tiếp!`
+      );
     }
 
-    let reconnectSec = randomInt(16, 28);
-    if (consecutiveQuickDrops >= 3) {
-      reconnectSec = randomInt(50, 75);
-      log(
-        'RECONNECT',
-        `Bị cắt kết nối nhanh ${consecutiveQuickDrops} lần liên tiếp (${outcome?.lastSocketErrorCode || outcome?.reason || 'socketClosed'}). Giãn nhịp chờ ${reconnectSec} giây để tránh bị tường lửa giới hạn IP...`
-      );
-    } else if (consecutiveQuickDrops === 2) {
-      reconnectSec = randomInt(30, 45);
-      log(
-        'RECONNECT',
-        `Mất kết nối sớm (${outcome?.lastSocketErrorCode || outcome?.reason || 'socketClosed'}). Sẽ kết nối lại sau ${reconnectSec} giây...`
-      );
+    // Chỉ reset backoff khi bot thực sự ổn định >= 2 phút (tránh reset nhầm khi bị kick Timed out ở ~31–32s!)
+    if (outcome && outcome.spawnedOnce && outcome.durationMs >= 120000) {
+      lastServerConfirmedOnlineAt = Date.now();
+      consecutiveQuickDrops = 0;
+      reconnectAttempt = 0;
     } else {
-      log('RECONNECT', `Mất kết nối ngoài ý muốn. Sẽ kiểm tra lại server sau ${reconnectSec} giây...`);
+      reconnectAttempt += 1;
+      if (outcome && outcome.durationMs < 60000) {
+        consecutiveQuickDrops += 1;
+      } else {
+        consecutiveQuickDrops = 0;
+      }
     }
+
+    // Backoff tăng dần mạnh hơn: 10s -> 20s -> 40s -> 60s -> 90s -> 120s -> tối đa 180s (không spam 36 lần/giờ)
+    const BACKOFF_STEPS = [10, 20, 40, 60, 90, 120, 180];
+    let reconnectSec = BACKOFF_STEPS[Math.min(BACKOFF_STEPS.length - 1, Math.max(0, reconnectAttempt - 1))];
+    if (outcome?.floatingKick && reconnectSec < 45) {
+      reconnectSec = 45;
+    }
+
+    if (
+      reconnectAttempt >= 3 &&
+      ((outcome?.maxEventLoopLagMs || 0) >= 1200 || (outcome?.durationMs >= 25000 && outcome?.durationMs <= 45000))
+    ) {
+      log(
+        'DIAG',
+        `Bot rụng liên tiếp ${reconnectAttempt} lần (sống ${((outcome?.durationMs || 0) / 1000).toFixed(0)}s, lag_max=${outcome?.maxEventLoopLagMs || 0}ms). Khả năng cao host AI Studio/Cloud Run đang bóp CPU khi không có kết nối HTTP/SSE mở — nên giữ luồng GET /api/mod/events hoặc chuyển bot sang host luôn bật CPU (như Render/VPS).`
+      );
+    }
+
+    log(
+      'RECONNECT',
+      `Mất kết nối (lần ${reconnectAttempt}, ${outcome?.lastKickReason || outcome?.lastSocketErrorCode || outcome?.reason || 'socketClosed'}, v${activeVersion}). Sẽ chờ ${reconnectSec} giây trước khi thử lại...`
+    );
     await sleep(reconnectSec * 1000);
   }
 

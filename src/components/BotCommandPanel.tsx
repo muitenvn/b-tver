@@ -1124,6 +1124,21 @@ export function BotCommandPanel({
                   {modBridge?.locked_bot_name ? ` · khóa bot: ${modBridge.locked_bot_name}` : ''})
                 </span>
               </div>
+              {modBridge?.host_profile ? (
+                <div className="text-[#b9cbc1] sm:col-span-2">
+                  <span className="text-[#27d884]">Tối ưu máy chủ:</span>{' '}
+                  <span className="text-[#e8f1ec]">
+                    {modBridge.host_profile === 'render'
+                      ? 'Render (siêu nhẹ)'
+                      : modBridge.host_profile === 'aistudio'
+                        ? 'AI Studio (tối ưu sâu ≤6 chunk)'
+                        : 'VPS / Tiêu chuẩn (≤6 chunk)'}
+                  </span>
+                  <span className="text-[#8ca397]">
+                    {` · ${modBridge.cpu_count ?? '?'} CPU · ${modBridge.total_mem_mb ?? '?'} MB RAM · heap ${modBridge.bot_heap_mb ?? '?'} MB · view ${modBridge.view_distance_range ?? '?'} chunk · ≤${modBridge.chunk_batch_max ?? '?'} chunk/tick · A* ${modBridge.path_max_nodes ?? '?'} node · radar r=${modBridge.map_grid_radius ?? '?'} · phản xạ ${modBridge.combat_tick_ms ?? '?'}ms`}
+                  </span>
+                </div>
+              ) : null}
             </div>
           </div>
 

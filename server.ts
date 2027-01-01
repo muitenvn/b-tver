@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -9,6 +10,8 @@ import express, { type NextFunction, type Request, type Response } from 'express
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const requireFromEsm = createRequire(import.meta.url);
+
+type EngineMode = 'mineflayer_lean' | 'corezero_world' | 'experimental_zerodecode' | 'mineflayer_full';
 
 interface BotConfigPayload {
   host: string;
@@ -26,6 +29,7 @@ interface BotConfigPayload {
   enable_chat_commands: boolean;
   command_owners: string;
   enable_spawn_chest: boolean;
+  engine_mode?: EngineMode;
   exclude_usernames?: string[];
 }
 
@@ -213,11 +217,16 @@ const MAX_MOD_SSE_CLIENTS = 12;
 const MOD_CLIENT_IDLE_MS = 5 * 60 * 1000;
 
 let activeChild: ChildProcessWithoutNullStreams | null = null;
+let isSpawningBot = false;
+let lastChildExitedAt = 0;
+const MIN_SESSION_RESTART_GAP_MS = 3500;
 let runtimeStatus: RuntimeStatus = 'stopped';
 let currentStartedAt: string | null = null;
 let activeConfig: BotConfigPayload | null = null;
 let activeSessionId: number | null = null;
 let lastError: string | null = null;
+let lastDiagSummary: string | null = null;
+let lastZeroDecodeSummary: string | null = null;
 let lastExitCode: number | null = null;
 let stopRequested = false;
 let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -264,11 +273,30 @@ function normalizeInstanceSlug(raw: string): string {
   return lower.slice(0, 32);
 }
 
+type HostProfileId = 'render' | 'aistudio' | 'standard';
+
+interface HostProfileSpec {
+  hostProfile: HostProfileId;
+  label: string;
+  cpuCount: number;
+  totalMemMb: number;
+  botHeapMb: number;
+  viewDistanceRange: string;
+  chunkBatchMax: number;
+  pathMaxNodes: number;
+  mapGridRadius: number;
+  combatTickMs: number;
+  maxLogs: number;
+  maxMapTrail: number;
+  modBroadcastMinMs: number;
+}
+
 function getInstanceId(): string {
   const envId = normalizeInstanceSlug(process.env.BOT_INSTANCE_ID || process.env.BOT_CHANNEL || '');
   if (envId) return envId;
   if (process.env.RENDER === 'true' || Boolean(process.env.RENDER_SERVICE_ID)) return 'render';
-  if (process.env.K_SERVICE || String(process.env.APP_URL || '').includes('run.app')) return 'aistudio';
+  const appUrl = String(process.env.APP_URL || '').toLowerCase();
+  if (process.env.K_SERVICE || appUrl.includes('run.app') || appUrl.includes('ai.studio')) return 'aistudio';
   return 'default';
 }
 
@@ -279,6 +307,89 @@ function getInstanceLabel(): string {
   if (id === 'render') return 'Render';
   if (id === 'aistudio') return 'AI Studio';
   return id;
+}
+
+function getHostProfile(): HostProfileId {
+  const explicit = String(process.env.HOST_PROFILE || '').trim().toLowerCase();
+  if (explicit === 'render' || explicit === 'render-web' || explicit === 'render_web') return 'render';
+  if (explicit === 'aistudio' || explicit === 'ai-studio' || explicit === 'ai_studio' || explicit === 'studio') {
+    return 'aistudio';
+  }
+  if (explicit === 'standard' || explicit === 'vps' || explicit === 'local' || explicit === 'full') {
+    return 'standard';
+  }
+
+  const instanceId = getInstanceId();
+  if (process.env.RENDER === 'true' || Boolean(process.env.RENDER_SERVICE_ID) || instanceId === 'render') {
+    return 'render';
+  }
+  const appUrl = String(process.env.APP_URL || '').toLowerCase();
+  if (
+    Boolean(process.env.K_SERVICE) ||
+    appUrl.includes('run.app') ||
+    appUrl.includes('ai.studio') ||
+    instanceId === 'aistudio'
+  ) {
+    return 'aistudio';
+  }
+  return 'standard';
+}
+
+function getHostProfileSpec(): HostProfileSpec {
+  const hostProfile = getHostProfile();
+  const cpuCount = Math.max(1, os.cpus().length || 1);
+  const totalMemMb = Math.max(0, Math.round(os.totalmem() / 1048576));
+  const scaledHeapMb = totalMemMb >= 2048 ? 512 : totalMemMb >= 1024 ? 384 : 256;
+
+  if (hostProfile === 'render') {
+    return {
+      hostProfile,
+      label: 'Render (siêu nhẹ)',
+      cpuCount,
+      totalMemMb,
+      botHeapMb: 200,
+      viewDistanceRange: '4-6',
+      chunkBatchMax: 4.0,
+      pathMaxNodes: 380,
+      mapGridRadius: 10,
+      combatTickMs: 60,
+      maxLogs: 180,
+      maxMapTrail: 60,
+      modBroadcastMinMs: 450,
+    };
+  }
+  if (hostProfile === 'aistudio') {
+    return {
+      hostProfile,
+      label: 'AI Studio (tối ưu sâu ≤6 chunk)',
+      cpuCount,
+      totalMemMb,
+      botHeapMb: scaledHeapMb,
+      viewDistanceRange: '6',
+      chunkBatchMax: 16.0,
+      pathMaxNodes: 900,
+      mapGridRadius: 18,
+      combatTickMs: 40,
+      maxLogs: 600,
+      maxMapTrail: 180,
+      modBroadcastMinMs: 200,
+    };
+  }
+  return {
+    hostProfile,
+    label: 'VPS / Tiêu chuẩn (≤6 chunk)',
+    cpuCount,
+    totalMemMb,
+    botHeapMb: scaledHeapMb,
+    viewDistanceRange: '6',
+    chunkBatchMax: 64.0,
+    pathMaxNodes: 1100,
+    mapGridRadius: 20,
+    combatTickMs: 35,
+    maxLogs: 800,
+    maxMapTrail: 240,
+    modBroadcastMinMs: 150,
+  };
 }
 
 function getLockedBotName(): string | null {
@@ -766,10 +877,24 @@ function broadcastModEvent(eventName: string, payload: unknown): void {
 
 function buildModBridgePublicSummary() {
   pruneIdleModClients();
+  const hostSpec = getHostProfileSpec();
   return {
     protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
     instance_id: getInstanceId(),
     instance_label: getInstanceLabel(),
+    host_profile: hostSpec.hostProfile,
+    cpu_count: hostSpec.cpuCount,
+    total_mem_mb: hostSpec.totalMemMb,
+    bot_heap_mb: hostSpec.botHeapMb,
+    view_distance_range: hostSpec.viewDistanceRange,
+    chunk_batch_max: hostSpec.chunkBatchMax,
+    path_max_nodes: hostSpec.pathMaxNodes,
+    map_grid_radius: hostSpec.mapGridRadius,
+    combat_tick_ms: hostSpec.combatTickMs,
+    max_logs: hostSpec.maxLogs,
+    max_map_trail: hostSpec.maxMapTrail,
+    engine_mode: activeConfig?.engine_mode || 'mineflayer_lean',
+    last_zerodecode: lastZeroDecodeSummary,
     locked_bot_name: getLockedBotName(),
     auth_required: Boolean(getConfiguredModApiKey()),
     sse_clients: modSseClients.size,
@@ -813,10 +938,11 @@ function ingestMapTelemetryLine(line: string): boolean {
     if (typeof raw?.x !== 'number' || typeof raw?.z !== 'number') return true;
 
     const lastPt = mapTrail[mapTrail.length - 1];
+    const maxMapTrail = getHostProfileSpec().maxMapTrail || MAX_MAP_TRAIL;
     if (!lastPt || Math.hypot(raw.x - lastPt[0], raw.z - lastPt[1]) >= 0.7) {
       mapTrail.push([raw.x, raw.z]);
-      if (mapTrail.length > MAX_MAP_TRAIL) {
-        mapTrail.splice(0, mapTrail.length - MAX_MAP_TRAIL);
+      if (mapTrail.length > maxMapTrail) {
+        mapTrail.splice(0, mapTrail.length - maxMapTrail);
       }
     }
 
@@ -837,7 +963,8 @@ function ingestModStateLine(line: string): boolean {
     if (!parsed || typeof parsed !== 'object') return true;
     latestModState = normalizeModState(parsed);
     const now = Date.now();
-    if (now - lastSseStateBroadcastAt >= 320) {
+    const minBroadcastMs = getHostProfileSpec().modBroadcastMinMs || 320;
+    if (now - lastSseStateBroadcastAt >= minBroadcastMs) {
       lastSseStateBroadcastAt = now;
       broadcastModEvent('state', {
         status: runtimeStatus,
@@ -1038,8 +1165,9 @@ function pushLog(stream: 'stdout' | 'stderr' | 'system', message: string): void 
     stream,
     message: cleaned,
   });
-  if (logBuffer.length > MAX_LOGS) {
-    logBuffer.splice(0, logBuffer.length - MAX_LOGS);
+  const maxLogs = getHostProfileSpec().maxLogs || MAX_LOGS;
+  if (logBuffer.length > maxLogs) {
+    logBuffer.splice(0, logBuffer.length - maxLogs);
   }
 }
 
@@ -1105,6 +1233,7 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
   const enableMobCombat = Boolean(raw.enable_mob_combat ?? true);
   const enableChatCommands = Boolean(raw.enable_chat_commands ?? true);
   const enableSpawnChest = Boolean(raw.enable_spawn_chest ?? true);
+  const engineMode: EngineMode = 'mineflayer_lean';
 
   const rawOwners = String(raw.command_owners ?? '').trim();
   const parsedOwners = rawOwners
@@ -1160,6 +1289,7 @@ function validateConfig(body: unknown): { ok: true; data: BotConfigPayload } | {
       enable_chat_commands: enableChatCommands,
       command_owners: commandOwners,
       enable_spawn_chest: enableSpawnChest,
+      engine_mode: engineMode,
       ...(excludeUsernames.length > 0 ? { exclude_usernames: excludeUsernames } : {}),
     },
   };
@@ -1198,23 +1328,43 @@ async function createServer() {
 
   function startBotSession(
     cfg: BotConfigPayload
-  ): { ok: true; session_id: number; status: RuntimeStatus } | { ok: false; statusCode: number; error: string } {
-    if (activeChild) {
+  ):
+    | { ok: true; session_id: number; status: RuntimeStatus }
+    | { ok: false; statusCode: number; error: string; retry_after_ms?: number } {
+    if (isSpawningBot || activeChild || runtimeStatus !== 'stopped') {
       return {
         ok: false,
         statusCode: 409,
-        error: 'Bot đang chạy hoặc đang khởi tạo. Hãy tắt phiên hiện tại trước khi bật phiên mới.',
+        error: 'Bot đang chạy hoặc đang khởi tạo/kết nối. Hãy tắt phiên hiện tại trước khi bật phiên mới.',
       };
     }
 
-    const botScriptPath = path.resolve(__dirname, 'bot', 'bot.js');
+    const sinceExitMs = lastChildExitedAt > 0 ? Date.now() - lastChildExitedAt : MIN_SESSION_RESTART_GAP_MS;
+    if (sinceExitMs < MIN_SESSION_RESTART_GAP_MS) {
+      const retryAfterMs = MIN_SESSION_RESTART_GAP_MS - sinceExitMs;
+      return {
+        ok: false,
+        statusCode: 409,
+        retry_after_ms: retryAfterMs,
+        error: `Phiên bot cũ vừa thoát, vui lòng chờ ${(retryAfterMs / 1000).toFixed(1)}s để đóng sạch socket trước khi bật phiên mới.`,
+      };
+    }
+
+    const engineMode: EngineMode = cfg.engine_mode || 'mineflayer_lean';
+    const targetScriptName =
+      engineMode === 'experimental_zerodecode' || engineMode === 'corezero_world'
+        ? 'zeroDecodeEngine.js'
+        : 'bot.js';
+    const botScriptPath = path.resolve(__dirname, 'bot', targetScriptName);
     if (!fs.existsSync(botScriptPath)) {
       return {
         ok: false,
         statusCode: 500,
-        error: 'Không tìm thấy tệp mã nguồn bot/bot.js trên máy chủ.',
+        error: `Không tìm thấy tệp mã nguồn bot/${targetScriptName} trên máy chủ.`,
       };
     }
+
+    isSpawningBot = true;
 
     const sessionId = nextSessionId++;
     const startedAt = new Date().toISOString();
@@ -1222,6 +1372,7 @@ async function createServer() {
     stopRequested = false;
     lastError = null;
     lastExitCode = null;
+    lastZeroDecodeSummary = null;
     resetMapTelemetry();
     runtimeStatus = 'initializing';
     currentStartedAt = startedAt;
@@ -1257,14 +1408,22 @@ async function createServer() {
       server_time: Date.now(),
     });
 
-    const botHeapMb = process.env.RENDER === 'true' ? 200 : 256;
-    const child = spawn(process.execPath, [`--max-old-space-size=${botHeapMb}`, botScriptPath], {
+    const hostSpec = getHostProfileSpec();
+    pushLog(
+      'system',
+      `Hồ sơ máy chủ: ${hostSpec.hostProfile} (${hostSpec.label}) · ${hostSpec.cpuCount} CPU · ${hostSpec.totalMemMb} MB RAM · heap ${hostSpec.botHeapMb} MB · view ${hostSpec.viewDistanceRange} · chunk/tick ≤${hostSpec.chunkBatchMax} · A* ${hostSpec.pathMaxNodes} node · radar r=${hostSpec.mapGridRadius} · phản xạ ${hostSpec.combatTickMs}ms.`
+    );
+    const child = spawn(process.execPath, [`--max-old-space-size=${hostSpec.botHeapMb}`, botScriptPath], {
       cwd: path.resolve(__dirname, 'bot'),
       shell: false,
       env: {
         ...process.env,
         MOD_API_KEY: '',
         NODE_OPTIONS: '',
+        HOST_PROFILE: hostSpec.hostProfile,
+        LOW_CPU_MODE: hostSpec.hostProfile === 'render' ? 'true' : 'false',
+        ENGINE_MODE: engineMode,
+        ZERODECODE_LOAD_MAP: engineMode === 'corezero_world' ? 'true' : 'false',
         HOST: cfg.host,
         PORT: cfg.port,
         MC_VERSION: cfg.version,
@@ -1285,6 +1444,7 @@ async function createServer() {
     });
 
     activeChild = child;
+    isSpawningBot = false;
 
     const MAX_STREAM_REMAINDER = 65536;
     let stdoutRemainder = '';
@@ -1327,10 +1487,16 @@ async function createServer() {
           continue;
         }
         pushLog('stdout', cleanedLine);
-        if (
-          runtimeStatus === 'initializing' &&
-          (cleanedLine.includes('[BOT] Đã vào game') || cleanedLine.includes('[CONNECT]'))
-        ) {
+        if (cleanedLine.includes('[ANTI-LOOP]') || cleanedLine.includes('[ANTI-BAN]')) {
+          lastError = cleanedLine.replace(/^\[[^\]]+\]\s*/, '').slice(0, 260);
+        }
+        if (cleanedLine.includes('[DIAG]') || cleanedLine.includes('[PHYSICS]')) {
+          lastDiagSummary = cleanedLine.replace(/^\[[^\]]+\]\s*/, '').slice(0, 320);
+        }
+        if (cleanedLine.includes('[ZERODECODE]')) {
+          lastZeroDecodeSummary = cleanedLine.replace(/^\[[^\]]+\]\s*/, '').slice(0, 320);
+        }
+        if (runtimeStatus === 'initializing' && cleanedLine.includes('[BOT] Đã vào game')) {
           runtimeStatus = 'running';
           updateSessionRecord(sessionId, { status: 'running' });
           broadcastModEvent('status', {
@@ -1398,12 +1564,14 @@ async function createServer() {
       );
 
       lastExitCode = code;
+      lastChildExitedAt = Date.now();
       if (finalStatus === 'error') {
         lastError = `Tiến trình bot thoát bất thường (mã: ${code ?? 'null'}).`;
       }
 
       if (activeChild === child) {
         activeChild = null;
+        isSpawningBot = false;
         runtimeStatus = 'stopped';
         currentStartedAt = null;
         activeSessionId = null;
@@ -1432,11 +1600,25 @@ async function createServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const activeName = getActiveBotName();
+    const hostSpec = getHostProfileSpec();
     pruneIdleModClients();
     res.json({
       ok: true,
       instance_id: getInstanceId(),
       instance_label: getInstanceLabel(),
+      host_profile: hostSpec.hostProfile,
+      cpu_count: hostSpec.cpuCount,
+      total_mem_mb: hostSpec.totalMemMb,
+      bot_heap_mb: hostSpec.botHeapMb,
+      view_distance_range: hostSpec.viewDistanceRange,
+      chunk_batch_max: hostSpec.chunkBatchMax,
+      path_max_nodes: hostSpec.pathMaxNodes,
+      map_grid_radius: hostSpec.mapGridRadius,
+      combat_tick_ms: hostSpec.combatTickMs,
+      max_logs: hostSpec.maxLogs,
+      max_map_trail: hostSpec.maxMapTrail,
+      engine_mode: activeConfig?.engine_mode || 'mineflayer_lean',
+      last_zerodecode: lastZeroDecodeSummary,
       locked_bot_name: getLockedBotName(),
       status: runtimeStatus,
       bot_running: runtimeStatus === 'running',
@@ -1620,12 +1802,24 @@ async function createServer() {
     );
 
     const activeName = getActiveBotName();
+    const hostSpec = getHostProfileSpec();
     res.json({
       ok: true,
       client_id: client.id,
       protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
       instance_id: getInstanceId(),
       instance_label: getInstanceLabel(),
+      host_profile: hostSpec.hostProfile,
+      cpu_count: hostSpec.cpuCount,
+      total_mem_mb: hostSpec.totalMemMb,
+      bot_heap_mb: hostSpec.botHeapMb,
+      view_distance_range: hostSpec.viewDistanceRange,
+      chunk_batch_max: hostSpec.chunkBatchMax,
+      path_max_nodes: hostSpec.pathMaxNodes,
+      map_grid_radius: hostSpec.mapGridRadius,
+      combat_tick_ms: hostSpec.combatTickMs,
+      max_logs: hostSpec.maxLogs,
+      max_map_trail: hostSpec.maxMapTrail,
       channel: client.channel,
       locked_bot_name: getLockedBotName(),
       server_time: Date.now(),
@@ -1701,16 +1895,28 @@ async function createServer() {
   app.get('/api/mod/bots', requireModAuth, (req: Request, res: Response) => {
     if (!checkModRateLimit(req, res, 120)) return;
     pruneIdleModClients();
+    const hostSpec = getHostProfileSpec();
     res.json({
       ok: true,
       protocol_version: MOD_BRIDGE_PROTOCOL_VERSION,
       instance_id: getInstanceId(),
       instance_label: getInstanceLabel(),
+      host_profile: hostSpec.hostProfile,
+      cpu_count: hostSpec.cpuCount,
+      total_mem_mb: hostSpec.totalMemMb,
+      bot_heap_mb: hostSpec.botHeapMb,
+      view_distance_range: hostSpec.viewDistanceRange,
+      chunk_batch_max: hostSpec.chunkBatchMax,
+      path_max_nodes: hostSpec.pathMaxNodes,
+      map_grid_radius: hostSpec.mapGridRadius,
+      combat_tick_ms: hostSpec.combatTickMs,
+      max_logs: hostSpec.maxLogs,
+      max_map_trail: hostSpec.maxMapTrail,
       channel: getRequestChannel(req),
       locked_bot_name: getLockedBotName(),
       server_time: Date.now(),
       status: runtimeStatus,
-      host_mode: process.env.RENDER === 'true' ? 'render' : getInstanceId(),
+      host_mode: hostSpec.hostProfile,
       max_concurrent_bots: 1,
       active_bot_name: getActiveBotName(),
       bots: getActiveBotsList(),
@@ -1971,8 +2177,30 @@ async function createServer() {
         vitals = result.data as Record<string, unknown>;
       }
     }
+    const instanceId = getInstanceId();
+    const hostSpec = getHostProfileSpec();
     res.json({
       ok: true,
+      instance_id: instanceId,
+      instance_label: getInstanceLabel(),
+      host_mode: hostSpec.hostProfile,
+      host_profile: hostSpec.hostProfile,
+      cpu_count: hostSpec.cpuCount,
+      total_mem_mb: hostSpec.totalMemMb,
+      bot_heap_mb: hostSpec.botHeapMb,
+      view_distance_range: hostSpec.viewDistanceRange,
+      chunk_batch_max: hostSpec.chunkBatchMax,
+      path_max_nodes: hostSpec.pathMaxNodes,
+      map_grid_radius: hostSpec.mapGridRadius,
+      combat_tick_ms: hostSpec.combatTickMs,
+      max_logs: hostSpec.maxLogs,
+      max_map_trail: hostSpec.maxMapTrail,
+      engine_mode: activeConfig?.engine_mode || 'mineflayer_lean',
+      last_zerodecode: lastZeroDecodeSummary,
+      low_resource_mode: hostSpec.hostProfile === 'render',
+      sse_clients: modSseClients.size,
+      cpu_throttle_warning:
+        hostSpec.hostProfile === 'aistudio' && modSseClients.size === 0 && runtimeStatus !== 'stopped',
       status: runtimeStatus,
       bot_name: getActiveBotName(),
       bots: getActiveBotsList(),
@@ -1980,6 +2208,7 @@ async function createServer() {
       active_clients: connectedModClients.size,
       queued_commands: queuedCommandCount,
       last_error: lastError,
+      last_diag: lastDiagSummary,
       last_exit_code: lastExitCode,
       uptime_sec: Math.floor(process.uptime()),
       memory_mb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
@@ -2338,6 +2567,7 @@ async function createServer() {
       res.status(started.statusCode).json({
         ok: false,
         already_running: started.statusCode === 409,
+        ...(started.retry_after_ms ? { retry_after_ms: started.retry_after_ms } : {}),
         instance_id: instanceId,
         instance_label: instanceLabel,
         bot_name: getActiveBotName(),

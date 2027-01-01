@@ -36,10 +36,14 @@ const REALISTIC_LOCALES = [
   { value: 'en_gb', weight: 10 },
 ];
 
+// Server giới hạn tối đa 6 chunk -> không xin vượt mức để tránh gửi thông số thừa
 const REALISTIC_VIEW_DISTANCES = [
-  { value: 8, weight: 45 },
-  { value: 10, weight: 40 },
-  { value: 12, weight: 15 },
+  { value: 6, weight: 100 },
+];
+
+// Trên AI Studio / Cloud Run (tối đa 6 chunk theo server, ưu tiên nhận batch nhanh hơn Render)
+const AISTUDIO_VIEW_DISTANCES = [
+  { value: 6, weight: 100 },
 ];
 
 // Trên máy chủ giới hạn tài nguyên (như Render Free 0.1 vCPU / 512MB RAM):
@@ -49,6 +53,20 @@ const LOW_RESOURCE_VIEW_DISTANCES = [
   { value: 5, weight: 40 },
   { value: 6, weight: 20 },
 ];
+
+const HOST_PROFILE_DEFAULTS = {
+  render: { viewDistances: LOW_RESOURCE_VIEW_DISTANCES, chunkBatchMax: 4.0 },
+  aistudio: { viewDistances: AISTUDIO_VIEW_DISTANCES, chunkBatchMax: 16.0 },
+  standard: { viewDistances: REALISTIC_VIEW_DISTANCES, chunkBatchMax: 64.0 },
+};
+
+function normalizeStealthHostProfile(raw, lowResourceFallback) {
+  const lower = String(raw || '').trim().toLowerCase();
+  if (lower === 'render' || lower === 'render-web' || lower === 'render_web') return 'render';
+  if (lower === 'aistudio' || lower === 'ai-studio' || lower === 'ai_studio' || lower === 'studio') return 'aistudio';
+  if (lower === 'standard' || lower === 'vps' || lower === 'local' || lower === 'full') return 'standard';
+  return lowResourceFallback ? 'render' : 'standard';
+}
 
 const TEXTURE_PACK_RESULTS = {
   SUCCESSFULLY_LOADED: 0,
@@ -129,10 +147,16 @@ function createVanillaSessionProfile(overrides = {}) {
     ? overrides.locale.trim().toLowerCase()
     : pickWeighted(REALISTIC_LOCALES);
 
-  const lowResource = Boolean(overrides.lowResource);
+  const hostProfile = normalizeStealthHostProfile(overrides.hostProfile, Boolean(overrides.lowResource));
+  const profileDefaults = HOST_PROFILE_DEFAULTS[hostProfile] || HOST_PROFILE_DEFAULTS.standard;
+  const lowResource = hostProfile === 'render';
+  const chunkBatchMax =
+    typeof overrides.chunkBatchMax === 'number' && Number.isFinite(overrides.chunkBatchMax)
+      ? Math.max(0.5, Math.min(64.0, overrides.chunkBatchMax))
+      : profileDefaults.chunkBatchMax;
   const viewDistance = Number.isInteger(overrides.viewDistance) && overrides.viewDistance >= 2 && overrides.viewDistance <= 32
     ? overrides.viewDistance
-    : pickWeighted(lowResource ? LOW_RESOURCE_VIEW_DISTANCES : REALISTIC_VIEW_DISTANCES);
+    : pickWeighted(profileDefaults.viewDistances);
 
   // Người chơi thật chỉnh thanh chuột theo từng nấc 1% (0.38 -> 0.62 tương đương 76% -> 124%)
   const mouseSensitivity = typeof overrides.mouseSensitivity === 'number' && Number.isFinite(overrides.mouseSensitivity)
@@ -169,6 +193,8 @@ function createVanillaSessionProfile(overrides = {}) {
     brand,
     locale,
     viewDistance,
+    hostProfile,
+    chunkBatchMax,
     lowResource,
     chat: 'enabled',
     chatFlags: 0,
@@ -514,8 +540,11 @@ function attachProtocolStealth(bot, profile, deps = {}) {
         enableTextFiltering: profile.enableTextFiltering,
         enableServerListing: profile.enableServerListing,
       };
-      if (params && 'particleStatus' in params) {
-        normalized.particleStatus = params.particleStatus || profile.particleStatus;
+      const needsParticleStatus =
+        /^1\.21\.(?:[2-9]|\d{2,})/.test(String(bot.version || client.version || '')) ||
+        /^1\.(?:2[2-9]|[3-9]\d)/.test(String(bot.version || client.version || ''));
+      if ((params && 'particleStatus' in params) || needsParticleStatus) {
+        normalized.particleStatus = (params && params.particleStatus) || profile.particleStatus;
       }
 
       const sig = `${normalized.locale}|${normalized.viewDistance}|${normalized.chatFlags}|${normalized.chatColors}|${normalized.skinParts}|${normalized.mainHand}|${normalized.enableTextFiltering}|${normalized.enableServerListing}`;
@@ -689,10 +718,15 @@ function attachProtocolStealth(bot, profile, deps = {}) {
     }
 
     // 8. Kẹp an toàn `chunk_batch_received.chunksPerTick` trong biên chuẩn Vanilla `[0.01, 64.0]`
-    // Trên Render Free (lowResource): giới hạn tối đa 4 chunk/tick để server không dồn bão chunk làm nghẽn CPU 0.1 vCPU!
+    // Giới hạn theo hồ sơ máy chủ: Render 4.0, AI Studio 12.0, Standard/VPS 64.0 chunk/tick
     if (name === 'chunk_batch_received' && params) {
       const rawRate = Number(params.chunksPerTick);
-      const maxRate = profile.lowResource ? 4.0 : 64.0;
+      const maxRate =
+        typeof profile.chunkBatchMax === 'number' && Number.isFinite(profile.chunkBatchMax)
+          ? profile.chunkBatchMax
+          : profile.lowResource
+            ? 4.0
+            : 64.0;
       const safeRate = Number.isFinite(rawRate) ? Math.max(0.01, Math.min(maxRate, rawRate)) : 2.0;
       if (safeRate !== rawRate) {
         stats.chunkBatchClamped += 1;

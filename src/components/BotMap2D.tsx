@@ -14,6 +14,7 @@ const ZOOM_STEPS = [
 ];
 
 const TERRAIN_COLORS: Record<string, string> = {
+  ' ': '#070b09', // chunk chưa tải
   '.': '#122018', // mặt đất phẳng thoáng trời
   '+': '#1b3124', // địa hình cao hơn +1
   '^': '#274233', // tường / cây / vách cao

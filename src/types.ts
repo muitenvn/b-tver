@@ -5,6 +5,8 @@ export interface GitHubConfig {
   token: string;
 }
 
+export type EngineMode = 'mineflayer_lean' | 'corezero_world' | 'experimental_zerodecode' | 'mineflayer_full';
+
 export interface BotConfig {
   host: string;
   port: string;
@@ -21,6 +23,7 @@ export interface BotConfig {
   enable_chat_commands: boolean;
   command_owners: string;
   enable_spawn_chest: boolean;
+  engine_mode: EngineMode;
 }
 
 export interface BotLogEntry {
@@ -122,6 +125,19 @@ export interface ModBridgeSummary {
   protocol_version: number;
   instance_id?: string;
   instance_label?: string;
+  host_profile?: 'render' | 'aistudio' | 'standard';
+  cpu_count?: number;
+  total_mem_mb?: number;
+  bot_heap_mb?: number;
+  view_distance_range?: string;
+  chunk_batch_max?: number;
+  path_max_nodes?: number;
+  map_grid_radius?: number;
+  combat_tick_ms?: number;
+  max_logs?: number;
+  max_map_trail?: number;
+  engine_mode?: EngineMode;
+  last_zerodecode?: string | null;
   locked_bot_name?: string | null;
   auth_required: boolean;
   sse_clients: number;

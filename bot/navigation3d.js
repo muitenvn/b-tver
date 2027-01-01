@@ -143,11 +143,73 @@ function normalizeAngle(angle) {
   return a;
 }
 
+const _scratchBlockVec = new Vec3(0, 0, 0);
+const _scratchLocalVec = new Vec3(0, 0, 0);
+const _botStateTraitCaches = new WeakMap();
+
+function getBotStateTraitCache(bot) {
+  let cache = _botStateTraitCaches.get(bot);
+  if (!cache) {
+    cache = new Array(32768);
+    _botStateTraitCaches.set(bot, cache);
+  }
+  return cache;
+}
+
+/**
+ * Đọc block đầy đủ nhưng KHÔNG cấp phát new Vec3 mỗi lần và bỏ tra cứu tranh vẽ (extraInfos=false).
+ * An toàn cho mọi nơi cần đối tượng Block chuẩn (dig/place/activateBlock).
+ */
 function getBlockSafe(bot, x, y, z) {
   try {
-    return bot.blockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)));
+    _scratchBlockVec.set(Math.floor(x), Math.floor(y), Math.floor(z));
+    return bot.blockAt(_scratchBlockVec, false);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Đọc nhanh đặc tính block không cấp phát Vec3 hay đối tượng Block mới:
+ * đọc thẳng stateId từ chunk column và tra bộ đệm theo stateId.
+ * Chỉ quay về getBlockSafe khi gặp cửa/cổng rào (cần đọc thuộc tính open thật).
+ */
+function getBlockFast(bot, x, y, z) {
+  try {
+    if (!bot || !bot.world || !bot.registry || !bot.registry.blocksByStateId) {
+      return getBlockSafe(bot, x, y, z);
+    }
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const iz = Math.floor(z);
+    const minY = typeof bot.game?.minY === 'number' ? bot.game.minY : -64;
+    const height = typeof bot.game?.height === 'number' ? bot.game.height : 384;
+    if (iy < minY || iy >= minY + height) return null;
+    const col = bot.world.getColumn(ix >> 4, iz >> 4);
+    if (!col) return null;
+    _scratchLocalVec.set(ix & 15, iy, iz & 15);
+    const stateId = col.getBlockStateId(_scratchLocalVec);
+    const cache = getBotStateTraitCache(bot);
+    let trait = cache[stateId];
+    if (trait === undefined) {
+      const raw = bot.registry.blocksByStateId[stateId];
+      if (!raw) {
+        trait = null;
+      } else {
+        const name = raw.name || 'air';
+        const needsProps = name.includes('door') || name.includes('fence_gate');
+        trait = needsProps
+          ? 'PROPS'
+          : { name, type: raw.id, boundingBox: raw.boundingBox };
+      }
+      cache[stateId] = trait;
+    }
+    if (trait === 'PROPS') {
+      return getBlockSafe(bot, ix, iy, iz);
+    }
+    return trait;
+  } catch {
+    return getBlockSafe(bot, x, y, z);
   }
 }
 
@@ -376,7 +438,7 @@ function isOpenToSky(bot, x, baseY, z, maxCheck = DEFAULT_SKY_MAX_CHECK, blockFn
 
   let foundCeilingY = null;
   for (let y = scanFromY; y <= topY; y++) {
-    const b = blockFn ? blockFn(bx, y, bz) : getBlockSafe(bot, bx, y, bz);
+    const b = blockFn ? blockFn(bx, y, bz) : getBlockFast(bot, bx, y, bz);
     if (useGlobalCache) _skyCacheStats.blockReads++;
     if (!b) continue;
     if (isPassableBlock(b) || isFoliageBlock(b) || isWaterBlock(b)) continue;
@@ -535,12 +597,12 @@ function probeColumn3D(bot, x, baseY, z, blockFn = null) {
   const by = Math.floor(baseY);
   const bz = Math.floor(z);
 
-  const bBelow3 = blockFn ? blockFn(bx, by - 3, bz) : getBlockSafe(bot, bx, by - 3, bz);
-  const bBelow2 = blockFn ? blockFn(bx, by - 2, bz) : getBlockSafe(bot, bx, by - 2, bz);
-  const bBelow1 = blockFn ? blockFn(bx, by - 1, bz) : getBlockSafe(bot, bx, by - 1, bz);
-  const bFeet = blockFn ? blockFn(bx, by, bz) : getBlockSafe(bot, bx, by, bz);
-  const bHead = blockFn ? blockFn(bx, by + 1, bz) : getBlockSafe(bot, bx, by + 1, bz);
-  const bAbove = blockFn ? blockFn(bx, by + 2, bz) : getBlockSafe(bot, bx, by + 2, bz);
+  const bBelow3 = blockFn ? blockFn(bx, by - 3, bz) : getBlockFast(bot, bx, by - 3, bz);
+  const bBelow2 = blockFn ? blockFn(bx, by - 2, bz) : getBlockFast(bot, bx, by - 2, bz);
+  const bBelow1 = blockFn ? blockFn(bx, by - 1, bz) : getBlockFast(bot, bx, by - 1, bz);
+  const bFeet = blockFn ? blockFn(bx, by, bz) : getBlockFast(bot, bx, by, bz);
+  const bHead = blockFn ? blockFn(bx, by + 1, bz) : getBlockFast(bot, bx, by + 1, bz);
+  const bAbove = blockFn ? blockFn(bx, by + 2, bz) : getBlockFast(bot, bx, by + 2, bz);
 
   // Nguy hiểm ở bất kỳ tầng nào quanh thân/chân
   if (
@@ -2336,6 +2398,7 @@ function rankSmartCarveDirections(bot, pos, preferredYaw, homePos) {
 module.exports = {
   normalizeAngle,
   getBlockSafe,
+  getBlockFast,
   isHazardBlock,
   isWaterBlock,
   isFoliageBlock,

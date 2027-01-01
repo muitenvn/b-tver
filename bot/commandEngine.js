@@ -1584,6 +1584,8 @@ function createCommandEngine(bot, deps) {
     setRuntimeSetting,
     onOwnerListChanged,
     requestShutdown,
+    pathMaxNodes = 550,
+    pathMaxMs = 14,
   } = deps;
 
   const ownerSet = new Set(
@@ -5052,8 +5054,8 @@ function createCommandEngine(bot, deps) {
 
       const plan = findPath3D(bot, pos, subTarget, {
         avoidCaves: false,
-        maxNodes: 550,
-        maxMs: 14,
+        maxNodes: pathMaxNodes,
+        maxMs: pathMaxMs,
         maxRange: 30,
         goalRadius: Math.min(stopRadius, 1.5),
         allowActions: true,

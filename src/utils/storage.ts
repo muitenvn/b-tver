@@ -26,6 +26,7 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
   enable_chat_commands: true,
   command_owners: '',
   enable_spawn_chest: true,
+  engine_mode: 'mineflayer_lean',
 };
 
 export function loadGitHubConfig(): GitHubConfig {
@@ -119,6 +120,7 @@ export function loadBotConfig(): BotConfig {
         typeof parsed.enable_spawn_chest === 'boolean'
           ? parsed.enable_spawn_chest
           : DEFAULT_BOT_CONFIG.enable_spawn_chest,
+      engine_mode: 'mineflayer_lean',
     };
   } catch {
     return { ...DEFAULT_BOT_CONFIG };
