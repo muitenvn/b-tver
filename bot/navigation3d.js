@@ -1128,10 +1128,14 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
   if (dist < 0.8 || dist > 12.0) return false;
   if (Math.abs(p2.y - p1.y) > 0) return false;
 
-  const steps = Math.ceil(dist / 0.5);
+  const nx = -dz / dist;
+  const nz = dx / dist;
+  const SHOULDER_HALF_W = 0.32;
+  const steps = Math.ceil(dist / 0.35);
   const baseY = Math.floor(p1.y);
   let prevBx = Math.floor(p1.x);
   let prevBz = Math.floor(p1.z);
+  const readBlk = (x, y, z) => (blockFn ? blockFn(x, y, z) : getBlockSafe(bot, x, y, z));
 
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
@@ -1140,17 +1144,21 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
     const curBx = Math.floor(sx);
     const curBz = Math.floor(sz);
 
-    // Chặn cắt chéo qua góc tường (corner-clip) khi cả X và Z cùng đổi ô trong 1 bước
+    // Chặn cắt chéo qua góc tường hoặc sát mép dung nham khi cả X và Z cùng đổi ô trong 1 bước
     if (curBx !== prevBx && curBz !== prevBz) {
-      const side1Feet = blockFn ? blockFn(curBx, baseY, prevBz) : getBlockSafe(bot, curBx, baseY, prevBz);
-      const side1Head = blockFn ? blockFn(curBx, baseY + 1, prevBz) : getBlockSafe(bot, curBx, baseY + 1, prevBz);
-      const side2Feet = blockFn ? blockFn(prevBx, baseY, curBz) : getBlockSafe(bot, prevBx, baseY, curBz);
-      const side2Head = blockFn ? blockFn(prevBx, baseY + 1, curBz) : getBlockSafe(bot, prevBx, baseY + 1, curBz);
+      const side1Feet = readBlk(curBx, baseY, prevBz);
+      const side1Head = readBlk(curBx, baseY + 1, prevBz);
+      const side1Floor = readBlk(curBx, baseY - 1, prevBz);
+      const side2Feet = readBlk(prevBx, baseY, curBz);
+      const side2Head = readBlk(prevBx, baseY + 1, curBz);
+      const side2Floor = readBlk(prevBx, baseY - 1, curBz);
       if (
         !isPassableBlock(side1Feet) ||
         !isPassableBlock(side1Head) ||
         !isPassableBlock(side2Feet) ||
-        !isPassableBlock(side2Head)
+        !isPassableBlock(side2Head) ||
+        isHazardBlock(side1Floor) ||
+        isHazardBlock(side2Floor)
       ) {
         return false;
       }
@@ -1160,6 +1168,26 @@ function hasSafeStraightWalk(bot, p1, p2, requireOpenSky, probeFn = probeColumn3
     if (col.kind !== 'flat') {
       return false;
     }
+
+    // Kiểm tra bề ngang vai nhân vật (±0.32 ô) để tránh sượt thân cây, góc tường hoặc mép dung nham
+    for (const sign of [-1, 1]) {
+      const shBx = Math.floor(sx + nx * SHOULDER_HALF_W * sign);
+      const shBz = Math.floor(sz + nz * SHOULDER_HALF_W * sign);
+      if (shBx === curBx && shBz === curBz) continue;
+      const shFeet = readBlk(shBx, baseY, shBz);
+      const shHead = readBlk(shBx, baseY + 1, shBz);
+      const shFloor = readBlk(shBx, baseY - 1, shBz);
+      if (
+        !isPassableBlock(shFeet) ||
+        !isPassableBlock(shHead) ||
+        isHazardBlock(shFeet) ||
+        isHazardBlock(shHead) ||
+        isHazardBlock(shFloor)
+      ) {
+        return false;
+      }
+    }
+
     if (requireOpenSky && !skyFn(bot, curBx, col.nextY, curBz, DEFAULT_SKY_MAX_CHECK)) {
       return false;
     }
@@ -2155,7 +2183,7 @@ function inspectUnderwaterCeiling(bot, pos) {
  * Tìm đường bơi 3D (BFS siêu nhẹ, tối đa 160 ô, có thể lặn xuống 1-2 block để chui qua mái/cầu tàu thấp)
  * dẫn tới cột nước thông thẳng lên mặt thoáng hoặc túi khí gần nhất.
  */
-function findUnderwaterAirEscape(bot, pos, currentYaw) {
+function findUnderwaterAirEscape(bot, pos, currentYaw, options = {}) {
   if (!pos) {
     return { found: false, targetYaw: currentYaw, needDive: false, needRise: false, distance: Infinity, goalPos: null };
   }
@@ -2164,10 +2192,10 @@ function findUnderwaterAirEscape(bot, pos, currentYaw) {
   const sy = Math.floor(pos.y);
   const sz = Math.floor(pos.z);
 
-  const maxRadius = 10;
+  const maxRadius = Math.max(8, Math.min(20, Math.floor(options.maxRadius) || 10));
   const minY = sy - 2;
   const maxY = sy + 4;
-  const maxVisited = 160;
+  const maxVisited = Math.max(120, Math.min(520, Math.floor(options.maxVisited) || 160));
 
   const keyOf = (x, y, z) => `${x},${y},${z}`;
   const isSwimPassable = (b) => Boolean(b && (isWaterBlock(b) || (isPassableBlock(b) && !isHazardBlock(b))));
@@ -2275,10 +2303,12 @@ function findUnderwaterAirEscape(bot, pos, currentYaw) {
  * Quét 12 hướng tới 10 block khi ở dưới nước (kể cả nước sâu hoặc kẹt dưới mái vòm/hang ngầm)
  * để tìm hướng thoát mái che lên mặt nước hoặc bờ cạn thoáng trời gần nhất.
  */
-function findBestShoreDirection(bot, pos, currentYaw) {
+function findBestShoreDirection(bot, pos, currentYaw, options = {}) {
   let bestYaw = currentYaw;
   let bestScore = -9999;
   const by = Math.floor(pos.y);
+  const scanDist = Math.max(10, Math.min(28, Math.floor(options.scanDist) || 16));
+  const angleStepDeg = options.angleStepDeg ? Math.max(15, Math.min(45, Number(options.angleStepDeg))) : scanDist >= 24 ? 22.5 : 30;
 
   // Kiểm tra đầy đủ cả 4 góc hitbox & cột nước trên đầu
   const ceilInfo = inspectUnderwaterCeiling(bot, pos);
@@ -2287,7 +2317,10 @@ function findBestShoreDirection(bot, pos, currentYaw) {
 
   // Khi có mái che trên đầu: ưu tiên dùng tìm đường 3D BFS để lách góc hoặc lặn luồn qua mái thấp!
   if (ceilingBlocked) {
-    const bfsEscape = findUnderwaterAirEscape(bot, pos, currentYaw);
+    const bfsEscape = findUnderwaterAirEscape(bot, pos, currentYaw, {
+      maxRadius: options.maxEscapeRadius || 10,
+      maxVisited: options.maxEscapeVisited || 160,
+    });
     if (bfsEscape.found) {
       return bfsEscape.targetYaw;
     }
@@ -2296,17 +2329,17 @@ function findBestShoreDirection(bot, pos, currentYaw) {
   // Nếu đang chìm sâu trong hồ/biển: quét bờ ở độ cao mặt nước (surfaceAirY - 1), không quét đáy hồ!
   const scanY = surfaceAirY !== null ? surfaceAirY - 1 : by;
 
-  for (let deg = 0; deg < 360; deg += 30) {
+  for (let deg = 0; deg < 360; deg += angleStepDeg) {
     const yaw = normalizeAngle((deg * Math.PI) / 180);
     const fx = -Math.sin(yaw);
     const fz = -Math.cos(yaw);
     let score = -Math.abs(normalizeAngle(yaw - currentYaw)) * 2.5;
 
-    for (let d = 1; d <= 10; d++) {
+    for (let d = 1; d <= scanDist; d++) {
       const tx = pos.x + fx * d;
       const tz = pos.z + fz * d;
 
-      // Nếu đang bị mái che đè trên đầu dưới nước (dự phòng khi BFS > 10 ô): ưu tiên hướng có khoảng trống/cột nước mở
+      // Nếu đang bị mái che đè trên đầu dưới nước (dự phòng khi BFS vượt tầm): ưu tiên hướng có khoảng trống/cột nước mở
       if (ceilingBlocked) {
         const curFeet = getBlockSafe(bot, tx, by, tz);
         const curHead = getBlockSafe(bot, tx, by + 1, tz);
@@ -2336,7 +2369,7 @@ function findBestShoreDirection(bot, pos, currentYaw) {
           break;
         }
         if (colHasAirAbove) {
-          score += 140 - d * 10;
+          score += 140 - d * 6;
           break;
         }
         score += canStraight ? 10 : 5;
@@ -2346,19 +2379,26 @@ function findBestShoreDirection(bot, pos, currentYaw) {
       const feet = getBlockSafe(bot, tx, scanY, tz);
       const head = getBlockSafe(bot, tx, scanY + 1, tz);
       const above = getBlockSafe(bot, tx, scanY + 2, tz);
+      const above2 = getBlockSafe(bot, tx, scanY + 3, tz);
 
       if (isHazardBlock(feet) || isHazardBlock(head)) {
         score -= 220;
         break;
       }
-      // Bờ đất có thể trèo lên ngay tại mặt nước (ưu tiên mạnh bờ thoáng trời)
+      // Bờ đất bằng mặt nước (ưu tiên mạnh bờ thoáng trời)
       if (isSolidBlock(feet) && isPassableBlock(head) && isPassableBlock(above)) {
         const skyBonus = isOpenToSky(bot, tx, scanY + 1, tz, 18) ? 45 : -20;
-        score += 110 - d * 8 + skyBonus;
+        score += 145 - d * 4 + skyBonus;
         break;
       }
-      // Vách tường cao chắn bờ
-      if (isSolidBlock(head)) {
+      // Bờ đất cao hơn mặt nước 1 ô (nhảy từ mặt nước lên được ngay — dạng bờ sông/hồ phổ biến nhất!)
+      if (isSolidBlock(head) && isPassableBlock(above) && isPassableBlock(above2)) {
+        const skyBonus = isOpenToSky(bot, tx, scanY + 2, tz, 18) ? 45 : -20;
+        score += 130 - d * 4 + skyBonus;
+        break;
+      }
+      // Vách tường cao từ 2 ô trở lên chắn bờ
+      if (isSolidBlock(head) && isSolidBlock(above)) {
         score -= 45;
         break;
       }

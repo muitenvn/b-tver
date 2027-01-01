@@ -154,6 +154,9 @@ function buildProfileSpec(profile) {
       chaseMaxMs: 11,
       chaseMaxRange: 34,
       smoothLookAhead: 10,
+      shoreScanRadius: 16,
+      underwaterEscapeRadius: 10,
+      underwaterEscapeVisited: 160,
       checkTimeoutInterval: 60000,
       keepAliveDelayMs: 10000,
     };
@@ -193,6 +196,9 @@ function buildProfileSpec(profile) {
       chaseMaxMs: 22,
       chaseMaxRange: 40,
       smoothLookAhead: 20,
+      shoreScanRadius: 24,
+      underwaterEscapeRadius: 14,
+      underwaterEscapeVisited: 280,
       checkTimeoutInterval: 60000,
       keepAliveDelayMs: 10000,
     };
@@ -230,6 +236,9 @@ function buildProfileSpec(profile) {
     chaseMaxMs: 16,
     chaseMaxRange: 38,
     smoothLookAhead: 14,
+    shoreScanRadius: 20,
+    underwaterEscapeRadius: 12,
+    underwaterEscapeVisited: 220,
     checkTimeoutInterval: 45000,
     keepAliveDelayMs: 12000,
   };
@@ -2340,7 +2349,10 @@ function attachSmartBehaviors(bot) {
     if (inWater) {
       const ceilInfo = inspectUnderwaterCeiling(bot, pos);
       const escapePlan = ceilInfo.overheadCeiling
-        ? findUnderwaterAirEscape(bot, pos, bot.entity.yaw)
+        ? findUnderwaterAirEscape(bot, pos, bot.entity.yaw, {
+            maxRadius: CONFIG.hostSpec.underwaterEscapeRadius,
+            maxVisited: CONFIG.hostSpec.underwaterEscapeVisited,
+          })
         : null;
       const needDive = Boolean(escapePlan && escapePlan.found && escapePlan.needDive);
       const needRise = Boolean(escapePlan && escapePlan.found && escapePlan.needRise && !ceilInfo.immediateCeiling);
@@ -2357,7 +2369,11 @@ function attachSmartBehaviors(bot) {
       targetYaw =
         escapePlan && escapePlan.found
           ? escapePlan.targetYaw
-          : findBestShoreDirection(bot, pos, bot.entity.yaw);
+          : findBestShoreDirection(bot, pos, bot.entity.yaw, {
+              scanDist: CONFIG.hostSpec.shoreScanRadius,
+              maxEscapeRadius: CONFIG.hostSpec.underwaterEscapeRadius,
+              maxEscapeVisited: CONFIG.hostSpec.underwaterEscapeVisited,
+            });
       targetPitch = needDive
         ? -0.38
         : ceilInfo.overheadCeiling

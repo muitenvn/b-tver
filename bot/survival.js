@@ -4206,7 +4206,7 @@ function createSurvivalController(bot, deps) {
       } else if (
         !macePriorityStrike &&
         !axeBreakStrike &&
-        !steepElevationFight &&
+        !steepPitchFight &&
         dist >= (isRangedTarget ? 1.6 : 1.95)
       ) {
         const forwardSafeToLunge = isDirectionSafeStep(bot, pos, bot.entity.yaw, 0.9, false).safe;
