@@ -894,11 +894,11 @@ function getWeaponBaseCooldownMs(heldItemName) {
 }
 
 /**
- * Tính điểm gần nhất trên hộp va chạm (AABB) thực tế của mục tiêu kèm dự đoán vận tốc 1.5 tick.
+ * Tính điểm gần nhất trên hộp va chạm (AABB) thực tế của mục tiêu kèm dự đoán vận tốc theo ping thực tế.
  * Hoàn toàn hợp lệ theo luật Minecraft Vanilla (vẫn ngắm trực tiếp vào thân mục tiêu trong tầm 3.0 block),
- * giúp tận dụng tối đa tầm với hợp lệ và khóa mục tiêu di chuyển mượt như cao thủ PvP.
+ * giúp khóa mục tiêu di chuyển mượt hơn khi độ trễ mạng thay đổi.
  */
-function computeOptimalHitboxAim(pos, target, isBaby) {
+function computeOptimalHitboxAim(pos, target, isBaby, pingMs = 0) {
   const eyeX = pos.x;
   const eyeY = pos.y + (typeof pos.eyeHeight === 'number' ? pos.eyeHeight : 1.62);
   const eyeZ = pos.z;
@@ -907,10 +907,12 @@ function computeOptimalHitboxAim(pos, target, isBaby) {
   const rawVy = typeof target.velocity?.y === 'number' ? target.velocity.y : 0;
   const vy = target.onGround === true || Math.abs(rawVy) < 0.04 ? 0 : Math.max(-0.35, Math.min(0.35, rawVy));
   const vz = Math.max(-0.22, Math.min(0.22, target.velocity?.z || 0));
-  // Dự đoán nhẹ vị trí 3D sau ~1.5 tick (kể cả trục Y khi đối thủ nhảy/rơi!) để bù trễ mạng hợp lệ
-  const predX = target.position.x + vx * 1.5;
-  const predY = target.position.y + vy * 1.35;
-  const predZ = target.position.z + vz * 1.5;
+  const clampedPing = Number.isFinite(pingMs) && pingMs > 0 ? Math.min(250, pingMs) : 50;
+  const leadTicks = Math.max(1.0, Math.min(2.2, 1.0 + clampedPing / 120));
+  const leadTicksY = leadTicks * 0.85;
+  const predX = target.position.x + vx * leadTicks;
+  const predY = target.position.y + vy * leadTicksY;
+  const predZ = target.position.z + vz * leadTicks;
 
   const halfW = 0.27;
   const height = isBaby ? 0.92 : (typeof target.height === 'number' && target.height > 0.5 ? target.height : 1.9);
@@ -2513,11 +2515,18 @@ function createSurvivalController(bot, deps) {
           ? pathExecutor.getMovementCapabilities()
           : { hasBlocks: false, hasMlgWater: false, hasPickaxe: false };
 
+      const hostSpec = config?.hostSpec || {};
+      const chaseMaxNodes = hostSpec.chaseMaxNodes ?? 520;
+      const chaseMaxMs = hostSpec.chaseMaxMs ?? 11;
+      const chaseMaxRange = hostSpec.chaseMaxRange ?? 34;
+      const smoothLookAhead = hostSpec.smoothLookAhead ?? 10;
+
       const plan = findPath3D(bot, pos, targetPos, {
         avoidCaves: false,
-        maxNodes: isCloseMeleeLos ? 80 : isVerticalOrFarChase ? 520 : 280,
-        maxMs: isCloseMeleeLos ? 3 : isVerticalOrFarChase ? 11 : 7,
-        maxRange: isCloseMeleeLos ? 12 : isVerticalOrFarChase ? 34 : 24,
+        maxNodes: isCloseMeleeLos ? 80 : isVerticalOrFarChase ? chaseMaxNodes : Math.round(chaseMaxNodes * 0.6),
+        maxMs: isCloseMeleeLos ? 3 : isVerticalOrFarChase ? chaseMaxMs : Math.max(7, Math.round(chaseMaxMs * 0.7)),
+        maxRange: isCloseMeleeLos ? 12 : isVerticalOrFarChase ? chaseMaxRange : Math.min(chaseMaxRange, 28),
+        smoothLookAhead,
         goalRadius: 1.5,
         checkAdjacentHazards: false,
         allowActions: !isCloseMeleeLos,
@@ -3215,7 +3224,7 @@ function createSurvivalController(bot, deps) {
   function tryEmergencyPeelHit(pos, candidate, now) {
     if (!candidate || !candidate.entity?.position) return false;
     const mob = candidate.entity;
-    const aim = computeOptimalHitboxAim(pos, mob, Boolean(candidate.isBaby));
+    const aim = computeOptimalHitboxAim(pos, mob, Boolean(candidate.isBaby), bot.player?.ping);
     if (aim.surfaceDist3D > 3.05 || !hasLineOfSightToEntity(pos, mob)) return false;
 
     const cooldownReady = now - lastAttackAt >= nextAttackCooldownMs;
@@ -3841,7 +3850,7 @@ function createSurvivalController(bot, deps) {
     }
 
     // 6. Ngắm chính xác vào bề mặt AABB mục tiêu kèm dự đoán vận tốc 3D (X, Y, Z) & tầm nhìn đa điểm (ngực/đầu/chân)
-    const aim = computeOptimalHitboxAim(pos, target, isBaby);
+    const aim = computeOptimalHitboxAim(pos, target, isBaby, bot.player?.ping);
     const targetHeightForLos = isBaby ? 0.92 : (typeof target.height === 'number' && target.height > 0.3 ? target.height : 1.8);
     const targetDyAbsPre = Math.abs(target.position.y - pos.y);
     const visibleAimRatio =
@@ -4126,7 +4135,7 @@ function createSurvivalController(bot, deps) {
     const steepPitchFight = Math.abs(targetAboveDy) >= 1.25;
     const maxYawAllowed = macePriorityStrike ? 0.82 : isPlayerTarget ? (steepPitchFight ? 1.1 : 0.75) : 0.62;
     const maxPitchAllowed = macePriorityStrike ? 0.95 : isPlayerTarget ? (steepPitchFight ? 1.05 : 0.85) : 0.68;
-    const legalReach = macePriorityStrike ? 3.15 : isPlayerTarget ? 3.02 : maxLegalSurfaceReach;
+    const legalReach = maxLegalSurfaceReach;
 
     // Đang nhảy Crit Jump mà vẫn đang bay LÊN (vy >= -0.05) -> nén lại ~2-4 tick đợi rơi xuống để kích hoạt Crit 1.5x thật!
     const isDescendingForCrit = Boolean(
@@ -4194,23 +4203,39 @@ function createSurvivalController(bot, deps) {
         } catch {
           // ignore
         }
-      } else if (!macePriorityStrike && !axeBreakStrike && dist >= (isRangedTarget ? 1.6 : 1.95)) {
-        wTapUntil = now + 185;
-        triggerGroundSprintReset = isPlayerTarget && Boolean(bot.entity.onGround);
-        try {
-          bot.setControlState('back', false);
-          bot.setControlState('forward', true);
-          bot.setControlState('sprint', true);
-        } catch {
-          // ignore
+      } else if (
+        !macePriorityStrike &&
+        !axeBreakStrike &&
+        !steepElevationFight &&
+        dist >= (isRangedTarget ? 1.6 : 1.95)
+      ) {
+        const forwardSafeToLunge = isDirectionSafeStep(bot, pos, bot.entity.yaw, 0.9, false).safe;
+        if (forwardSafeToLunge) {
+          wTapUntil = now + 185;
+          triggerGroundSprintReset = isPlayerTarget && Boolean(bot.entity.onGround);
+          try {
+            bot.setControlState('back', false);
+            bot.setControlState('forward', true);
+            bot.setControlState('sprint', true);
+          } catch {
+            // ignore
+          }
         }
       }
 
       try {
         bot.attack(target);
         if (triggerGroundSprintReset) {
-          sprintResetUntil = now + 75;
-          bot.setControlState('sprint', false);
+          // Chờ qua 1 nhịp vật lý (~50ms) để đòn chạm đăng ký đầy đủ Sprint-Knockback rồi mới nhả sprint reset (W-tap thật).
+          sprintResetUntil = now + 125;
+          setTimeout(() => {
+            if (!isAlive() || isShuttingDown()) return;
+            try {
+              bot.setControlState('sprint', false);
+            } catch {
+              // ignore
+            }
+          }, 50);
         }
         pvpSkills.onMeleeHitTarget(target, now);
         if (macePriorityStrike) {

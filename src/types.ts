@@ -167,6 +167,18 @@ export interface BotCommandResult {
   duration_ms?: number;
 }
 
+export interface BotSystemMetrics {
+  server_cpu_pct: number;
+  server_rss_mb: number;
+  host_used_mb: number;
+  host_total_mb: number;
+  host_cpu_count: number;
+  bot_cpu_pct: number | null;
+  bot_rss_mb: number | null;
+  bot_heap_mb: number | null;
+  bot_metrics_at: number | null;
+}
+
 export interface BotStatusResponse {
   status: BotStatusKind;
   started_at: string | null;
@@ -176,6 +188,7 @@ export interface BotStatusResponse {
   history: BotSessionRecord[];
   map: BotMapSnapshot | null;
   mod_bridge?: ModBridgeSummary | null;
+  system_metrics?: BotSystemMetrics | null;
 }
 
 export interface WorkflowRun {

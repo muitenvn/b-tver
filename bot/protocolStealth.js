@@ -56,7 +56,7 @@ const LOW_RESOURCE_VIEW_DISTANCES = [
 
 const HOST_PROFILE_DEFAULTS = {
   render: { viewDistances: LOW_RESOURCE_VIEW_DISTANCES, chunkBatchMax: 4.0 },
-  aistudio: { viewDistances: AISTUDIO_VIEW_DISTANCES, chunkBatchMax: 16.0 },
+  aistudio: { viewDistances: AISTUDIO_VIEW_DISTANCES, chunkBatchMax: 32.0 },
   standard: { viewDistances: REALISTIC_VIEW_DISTANCES, chunkBatchMax: 64.0 },
 };
 

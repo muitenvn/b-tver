@@ -30,6 +30,7 @@ import type {
   BotMapSnapshot,
   BotSessionRecord,
   BotStatusKind,
+  BotSystemMetrics,
   ModBridgeSummary,
 } from './types';
 import {
@@ -51,6 +52,7 @@ import { BotCommandPanel } from './components/BotCommandPanel';
 import { BotLogPanel } from './components/BotLogPanel';
 import { BotMap2D } from './components/BotMap2D';
 import { SlidingTabs } from './components/SlidingTabs';
+import { SystemMetricsBar } from './components/SystemMetricsBar';
 
 type AppView = 'home' | 'setup' | 'history';
 type ToastType = 'info' | 'success' | 'error';
@@ -296,6 +298,7 @@ export default function App() {
   const [history, setHistory] = useState<BotSessionRecord[]>([]);
   const [mapData, setMapData] = useState<BotMapSnapshot | null>(null);
   const [modBridge, setModBridge] = useState<ModBridgeSummary | null>(null);
+  const [systemMetrics, setSystemMetrics] = useState<BotSystemMetrics | null>(null);
 
   const [startBusy, setStartBusy] = useState<boolean>(false);
   const [stopBusy, setStopBusy] = useState<boolean>(false);
@@ -368,6 +371,7 @@ export default function App() {
       setHistory(data.history);
       setMapData(data.map ?? null);
       setModBridge(data.mod_bridge ?? null);
+      setSystemMetrics(data.system_metrics ?? null);
       setStatusError(null);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -706,6 +710,8 @@ export default function App() {
             bgClassName="bg-[#15201b]"
           />
         </nav>
+
+        <SystemMetricsBar metrics={systemMetrics} statusKind={statusKind} />
 
         {statusError ? (
           <div

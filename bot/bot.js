@@ -140,38 +140,59 @@ function buildProfileSpec(profile) {
       mapInitDelayMs: 2500,
       escapeMaxNodes: 200,
       escapeMaxMs: 8,
+      escapeMaxRange: 22,
       goalMaxNodes: 200,
+      goalMaxMs: 12,
+      goalMaxRange: 26,
       wanderMaxNodes: 190,
+      wanderMaxMs: 12,
+      wanderMaxRange: 24,
       cmdMaxNodes: 380,
       cmdMaxMs: 12,
+      cmdMaxRange: 30,
+      chaseMaxNodes: 520,
+      chaseMaxMs: 11,
+      chaseMaxRange: 34,
+      smoothLookAhead: 10,
       checkTimeoutInterval: 60000,
       keepAliveDelayMs: 10000,
     };
   }
   if (profile === 'aistudio') {
+    const aiStudioHeapMb = totalMemMb >= 2048 ? 768 : scaledHeapMb;
     return {
       hostProfile: 'aistudio',
-      label: 'AI Studio (tối ưu sâu ≤6 chunk)',
+      label: 'AI Studio (nâng cao ≤6 chunk)',
       cpuCount,
       totalMemMb,
-      botHeapMb: scaledHeapMb,
+      botHeapMb: aiStudioHeapMb,
       viewDistanceRange: '6',
-      chunkBatchMax: 16.0,
-      wanderMs: 85,
-      lookMs: 40,
-      combatMs: 40,
-      mapMs: 2500,
-      mapCacheMs: 2500,
-      mapGridRadius: 18,
-      mapEntitiesMax: 40,
-      modTelemetryMs: 600,
-      mapInitDelayMs: 1200,
-      escapeMaxNodes: 420,
-      escapeMaxMs: 18,
-      goalMaxNodes: 420,
-      wanderMaxNodes: 360,
-      cmdMaxNodes: 900,
-      cmdMaxMs: 26,
+      chunkBatchMax: 32.0,
+      wanderMs: 60,
+      lookMs: 25,
+      combatMs: 25,
+      mapMs: 1500,
+      mapCacheMs: 1200,
+      mapGridRadius: 25,
+      mapEntitiesMax: 64,
+      modTelemetryMs: 350,
+      mapInitDelayMs: 900,
+      escapeMaxNodes: 900,
+      escapeMaxMs: 32,
+      escapeMaxRange: 34,
+      goalMaxNodes: 900,
+      goalMaxMs: 28,
+      goalMaxRange: 36,
+      wanderMaxNodes: 700,
+      wanderMaxMs: 24,
+      wanderMaxRange: 34,
+      cmdMaxNodes: 2400,
+      cmdMaxMs: 48,
+      cmdMaxRange: 40,
+      chaseMaxNodes: 1100,
+      chaseMaxMs: 22,
+      chaseMaxRange: 40,
+      smoothLookAhead: 20,
       checkTimeoutInterval: 60000,
       keepAliveDelayMs: 10000,
     };
@@ -195,10 +216,20 @@ function buildProfileSpec(profile) {
     mapInitDelayMs: 0,
     escapeMaxNodes: 520,
     escapeMaxMs: 22,
+    escapeMaxRange: 28,
     goalMaxNodes: 520,
+    goalMaxMs: 18,
+    goalMaxRange: 32,
     wanderMaxNodes: 440,
+    wanderMaxMs: 16,
+    wanderMaxRange: 28,
     cmdMaxNodes: 1100,
     cmdMaxMs: 32,
+    cmdMaxRange: 36,
+    chaseMaxNodes: 760,
+    chaseMaxMs: 16,
+    chaseMaxRange: 38,
+    smoothLookAhead: 14,
     checkTimeoutInterval: 45000,
     keepAliveDelayMs: 12000,
   };
@@ -1295,6 +1326,8 @@ function attachSmartBehaviors(bot) {
     allowedChatOwners: CONFIG.commandOwners,
     pathMaxNodes: CONFIG.hostSpec.cmdMaxNodes,
     pathMaxMs: CONFIG.hostSpec.cmdMaxMs,
+    pathMaxRange: CONFIG.hostSpec.cmdMaxRange,
+    smoothLookAhead: CONFIG.hostSpec.smoothLookAhead,
     getSurvivalController: () => survivalController,
     getRuntimeConfig: () => ({
       enableWander: CONFIG.enableWander,
@@ -2401,7 +2434,8 @@ function attachSmartBehaviors(bot) {
             avoidCaves: false,
             maxNodes: CONFIG.hostSpec.escapeMaxNodes,
             maxMs: CONFIG.hostSpec.escapeMaxMs,
-            maxRange: 22,
+            maxRange: CONFIG.hostSpec.escapeMaxRange,
+            smoothLookAhead: CONFIG.hostSpec.smoothLookAhead,
             allowActions: true,
             allowMlgDrop: false,
             hasBlocks: caps.hasBlocks,
@@ -2659,7 +2693,9 @@ function attachSmartBehaviors(bot) {
         const plan = findPath3D(bot, pos, goal.targetPos, {
           avoidCaves: false,
           maxNodes: CONFIG.hostSpec.goalMaxNodes,
-          maxRange: 26,
+          maxMs: CONFIG.hostSpec.goalMaxMs,
+          maxRange: CONFIG.hostSpec.goalMaxRange,
+          smoothLookAhead: CONFIG.hostSpec.smoothLookAhead,
           goalRadius: 1.5,
           humanJitter: true,
           visitedPenaltyFn: (x, z) =>
@@ -2702,7 +2738,9 @@ function attachSmartBehaviors(bot) {
         const plan = findPath3D(bot, pos, wpTarget, {
           avoidCaves: false,
           maxNodes: CONFIG.hostSpec.wanderMaxNodes,
-          maxRange: 24,
+          maxMs: CONFIG.hostSpec.wanderMaxMs,
+          maxRange: CONFIG.hostSpec.wanderMaxRange,
+          smoothLookAhead: CONFIG.hostSpec.smoothLookAhead,
           goalRadius: 1.5,
           humanJitter: true,
           visitedPenaltyFn: (x, z) =>
@@ -3280,6 +3318,67 @@ async function runBotSession(username, connectVersion = CONFIG.version) {
       const protocolStealth = attachProtocolStealth(bot, sessionProfile, { log });
       bot._protocolStealth = protocolStealth;
 
+      // Chặn lỗi vật lý nghiêm trọng của prismarine-physics (mọi bản 1.19–1.21):
+      // depth_strider bị gán cứng gia tốc 0.7 thay vì playerSpeed 0.1 -> vọt 8–14.5 block/s (tới 98 block/s nếu kèm Dolphin's Grace).
+      let loggedDepthStriderFix = false;
+      let waterDiagCount = 0;
+      let lastWaterDiagAt = 0;
+      const attachVanillaWaterPhysicsPatch = () => {
+        if (!bot?.physics || typeof bot.physics.simulatePlayer !== 'function') return false;
+        if (bot._vanillaWaterPhysicsPatched) return true;
+        bot._vanillaWaterPhysicsPatched = true;
+        const origSimulatePlayer = bot.physics.simulatePlayer.bind(bot.physics);
+        bot.physics.simulatePlayer = (entity, world) => {
+          const rawDepthStrider = Number(entity?.depthStrider) || 0;
+          const prevX = entity?.pos?.x;
+          const prevZ = entity?.pos?.z;
+          const prevVx = Number(entity?.vel?.x) || 0;
+          const prevVz = Number(entity?.vel?.z) || 0;
+          let result;
+          if (rawDepthStrider > 0) {
+            entity.depthStrider = 0;
+            try {
+              result = origSimulatePlayer(entity, world);
+              if (!loggedDepthStriderFix && result?.isInWater && !result?.isInLava) {
+                loggedDepthStriderFix = true;
+                log(
+                  'PHYSICS',
+                  `Đã chặn lỗi tăng tốc nước của thư viện vật lý (Depth Strider ${Math.min(3, rawDepthStrider)}) — giữ tốc độ bơi chuẩn.`
+                );
+              }
+            } finally {
+              entity.depthStrider = rawDepthStrider;
+            }
+          } else {
+            result = origSimulatePlayer(entity, world);
+          }
+          if (
+            waterDiagCount < 3 &&
+            result?.isInWater &&
+            !result?.isInLava &&
+            Number.isFinite(prevX) &&
+            Number.isFinite(prevZ) &&
+            Math.hypot(prevVx, prevVz) < 0.25
+          ) {
+            const hz = Math.hypot(Number(result.vel?.x) || 0, Number(result.vel?.z) || 0);
+            const now = Date.now();
+            if (hz > 0.24 && now - lastWaterDiagAt >= 10000) {
+              waterDiagCount += 1;
+              lastWaterDiagAt = now;
+              log(
+                'PHYSICS',
+                `Cảnh báo tốc độ nước cao: ${(hz * 20).toFixed(2)} b/s | DS=${rawDepthStrider} | DG=${Number(entity?.dolphinsGrace) || 0} | onGround=${Boolean(result.onGround)} | vy=${(Number(result.vel?.y) || 0).toFixed(3)}`
+              );
+            }
+          }
+          return result;
+        };
+        return true;
+      };
+      attachVanillaWaterPhysicsPatch();
+      bot.once('inject_allowed', attachVanillaWaterPhysicsPatch);
+      bot.once('spawn', attachVanillaWaterPhysicsPatch);
+
       // Chế độ an toàn (mineflayer_lean): gắn bộ lọc Zero-Decode tầng byte thô + bỏ nạp ánh sáng nhúng trong map_chunk
       const zeroDecodeFilter =
         CONFIG.engineMode === 'mineflayer_lean' && bot._client
@@ -3488,7 +3587,7 @@ async function main() {
   );
   log(
     'CONFIG',
-    `Hồ sơ máy chủ: ${CONFIG.hostProfile} (${CONFIG.hostSpec.label}) | CPU: ${CONFIG.hostSpec.cpuCount} | RAM: ${CONFIG.hostSpec.totalMemMb} MB | view: ${CONFIG.hostSpec.viewDistanceRange} | chunk/tick: ≤${CONFIG.hostSpec.chunkBatchMax} | A* lệnh: ${CONFIG.hostSpec.cmdMaxNodes} node/${CONFIG.hostSpec.cmdMaxMs}ms | bản đồ: r=${CONFIG.hostSpec.mapGridRadius} (${CONFIG.hostSpec.mapMs}ms) | combat/look: ${CONFIG.hostSpec.combatMs}/${CONFIG.hostSpec.lookMs}ms`
+    `Hồ sơ máy chủ: ${CONFIG.hostProfile} (${CONFIG.hostSpec.label}) | CPU: ${CONFIG.hostSpec.cpuCount} | RAM: ${CONFIG.hostSpec.totalMemMb} MB | view: ${CONFIG.hostSpec.viewDistanceRange} | chunk/tick: ≤${CONFIG.hostSpec.chunkBatchMax} | A* lệnh: ${CONFIG.hostSpec.cmdMaxNodes} node/${CONFIG.hostSpec.cmdMaxMs}ms/r=${CONFIG.hostSpec.cmdMaxRange} (smooth ${CONFIG.hostSpec.smoothLookAhead}) | bản đồ: r=${CONFIG.hostSpec.mapGridRadius} (${CONFIG.hostSpec.mapMs}ms) | combat/look: ${CONFIG.hostSpec.combatMs}/${CONFIG.hostSpec.lookMs}ms`
   );
   log(
     'CONFIG',

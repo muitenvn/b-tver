@@ -47,7 +47,7 @@ function compactLogLine(raw: string): string | null {
     .replace(/\[PING\]\s*Máy chủ đã trực tuyến\s*\(([^)]+)\).*$/, '[PING] ok($1)')
     .replace(/\[BOT\]\s*Đã vào game với tên "([^"]+)"\s*tại\s*\(([^)]+)\)\.?/, '[IN] "$1" ($2)')
     .replace(
-      /\[AREA\]\s*Nhận diện khu vực:\s*([^,(]+)\s*\(vật liệu chính:\s*([^,]+),\s*thoáng trời:\s*([^)]+)\)\.?/,
+      /\[AREA\]\s*Nhận diện khu vực:\s*(.+?)\s*\(vật liệu chính:\s*([^,]+),\s*thoáng trời:\s*([^)]+)\)\.?/,
       '[AREA] $1|$2 sky=$3'
     )
     .replace(/\[GOAL\]\s*Mục tiêu mới:\s*di chuyển tới\s*/, '[GOAL] ')

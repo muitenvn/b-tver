@@ -1586,6 +1586,8 @@ function createCommandEngine(bot, deps) {
     requestShutdown,
     pathMaxNodes = 550,
     pathMaxMs = 14,
+    pathMaxRange = 30,
+    smoothLookAhead = 10,
   } = deps;
 
   const ownerSet = new Set(
@@ -5037,10 +5039,11 @@ function createCommandEngine(bot, deps) {
       consecutiveNavFallback = 0;
     }
 
-    // Lập kế hoạch chặng mới bằng Action-Weighted A* 3D (Full Command Budget: 550 nút / 14ms / tầm 30 block)
+    // Lập kế hoạch chặng mới bằng Action-Weighted A* 3D (theo ngân sách hồ sơ máy chủ)
     if (now - lastPathPlanAt >= 260) {
       lastPathPlanAt = now;
-      const hopDist = Math.min(distXZ, 26);
+      const safeMaxRange = Math.max(22, Math.min(44, Math.floor(pathMaxRange) || 30));
+      const hopDist = Math.min(distXZ, Math.max(20, safeMaxRange - 4));
       const ratio = distXZ > 0.001 ? hopDist / distXZ : 1;
       const subTarget = {
         x: pos.x + dx * ratio,
@@ -5056,7 +5059,8 @@ function createCommandEngine(bot, deps) {
         avoidCaves: false,
         maxNodes: pathMaxNodes,
         maxMs: pathMaxMs,
-        maxRange: 30,
+        maxRange: safeMaxRange,
+        smoothLookAhead,
         goalRadius: Math.min(stopRadius, 1.5),
         allowActions: true,
         hasBlocks: caps.hasBlocks,

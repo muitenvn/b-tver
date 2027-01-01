@@ -1247,15 +1247,16 @@ function checkDirectGroundPath(bot, fromPos, toPos, options = {}) {
  * Làm mượt quỹ đạo dạng lưới thành đường thẳng/chéo tối ưu (String Pulling mở rộng tới 10 đốt).
  * TUYỆT ĐỐI KHÔNG cắt bỏ các đốt hành động đặc biệt (step_up, pillar_up, bridge, dig_move, dig_step_up, parkour, mlg_drop)!
  */
-function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky, blockFn = null) {
+function smoothPath3D(bot, rawWaypoints, requireOpenSky, probeFn = probeColumn3D, skyFn = isOpenToSky, blockFn = null, smoothLookAhead = 10) {
   if (!rawWaypoints || rawWaypoints.length <= 2) return rawWaypoints || [];
   const smoothed = [rawWaypoints[0]];
+  const lookAheadLimit = Math.max(4, Math.min(28, Math.floor(smoothLookAhead) || 10));
   let anchor = 0;
 
   while (anchor < rawWaypoints.length - 1) {
     let furthest = anchor + 1;
     if (isPlainWalkWaypoint(rawWaypoints[anchor])) {
-      const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + 10);
+      const maxLookAhead = Math.min(rawWaypoints.length - 1, anchor + lookAheadLimit);
       // Không được nhảy qua bất kỳ đốt hành động đặc biệt nào (kể cả step_up) nằm giữa anchor và test
       let safeUpper = anchor + 1;
       for (let k = anchor + 1; k <= maxLookAhead; k++) {
@@ -1288,6 +1289,7 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   const maxNodes = options.maxNodes ?? 200;
   const maxRange = options.maxRange ?? 22;
   const maxMs = options.maxMs ?? 12;
+  const smoothLookAhead = options.smoothLookAhead ?? 10;
   const goalRadius = options.goalRadius ?? 1.25;
   const escapeMode = Boolean(options.escapeMode);
   const avoidCaves = options.avoidCaves !== false;
@@ -1341,12 +1343,12 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
       Math.abs(y - sy) >= KEY_OFFSET ||
       Math.abs(z - sz) >= KEY_OFFSET
     ) {
-      return getBlockSafe(bot, x, y, z);
+      return getBlockFast(bot, x, y, z);
     }
     const k = packRelKey(x, y, z);
     let b = blockCache.get(k);
     if (b === undefined) {
-      b = getBlockSafe(bot, x, y, z);
+      b = getBlockFast(bot, x, y, z);
       blockCache.set(k, b);
     }
     return b;
@@ -1476,7 +1478,24 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
     const nKey = packRelKey(nx, ny, nz);
     if (closed.has(nKey)) return;
 
-    const tentativeG = cur.g + stepCost;
+    let turnPenalty = 0;
+    if (
+      action === 'walk' &&
+      cur.parent &&
+      cur.action === 'walk' &&
+      cur.y === ny &&
+      cur.parent.y === cur.y
+    ) {
+      const pdx = cur.x - cur.parent.x;
+      const pdz = cur.z - cur.parent.z;
+      const ndx = nx - cur.x;
+      const ndz = nz - cur.z;
+      if (pdx !== ndx || pdz !== ndz) {
+        turnPenalty = 0.045;
+      }
+    }
+
+    const tentativeG = cur.g + stepCost + turnPenalty;
     const prevG = gScore.get(nKey);
     if (prevG !== undefined && tentativeG >= prevG) return;
 
@@ -1933,7 +1952,15 @@ function findPath3D(bot, startPos, goalPos, options = {}) {
   }
   raw.reverse();
 
-  const smoothed = smoothPath3D(bot, raw, startUnderSky && avoidCaves, probeCached, skyCached, blockCached);
+  const smoothed = smoothPath3D(
+    bot,
+    raw,
+    startUnderSky && avoidCaves,
+    probeCached,
+    skyCached,
+    blockCached,
+    smoothLookAhead
+  );
 
   // Chỉ thêm độ lệch nhỏ cho đốt đi bộ thường ở chế độ đi dạo tự nhiên
   const waypoints = humanJitter

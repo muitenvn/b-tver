@@ -268,7 +268,10 @@ function analyzeCurrentArea(bot, pos) {
   let kind = 'open_surface';
   let label = 'Mặt đất thoáng';
 
-  if (space.isPitTrap) {
+  if (bestFreq === 0) {
+    kind = 'unknown';
+    label = 'Đang nạp địa hình';
+  } else if (space.isPitTrap && !dominantMaterial.includes('leaves')) {
     kind = 'pit_trap';
     label = overhead.skyOpenRatio >= 0.45 ? 'Hố kín (thấy trời)' : 'Hố sâu bị vây kín';
   } else if (overhead.skyOpenRatio <= 0.25) {

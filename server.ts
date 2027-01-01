@@ -231,6 +231,165 @@ let lastExitCode: number | null = null;
 let stopRequested = false;
 let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
 
+interface SystemMetricsSnapshot {
+  server_cpu_pct: number;
+  server_rss_mb: number;
+  host_used_mb: number;
+  host_total_mb: number;
+  host_cpu_count: number;
+  bot_cpu_pct: number | null;
+  bot_rss_mb: number | null;
+  bot_heap_mb: number | null;
+  bot_metrics_at: number | null;
+}
+
+interface BotLogMetricSample {
+  cpuPct: number;
+  rssMb: number;
+  heapMb: number;
+  updatedAt: number;
+}
+
+let lastBotLogMetrics: BotLogMetricSample | null = null;
+let lastServerCpuSample: { usage: NodeJS.CpuUsage; hr: bigint; pct: number } | null = null;
+let lastBotProcSample: {
+  pid: number;
+  cpuTicks: number;
+  hr: bigint;
+  cpuPct: number | null;
+  rssMb: number | null;
+  updatedAt: number;
+} | null = null;
+
+const LINUX_CLK_TCK = 100;
+const LINUX_PAGE_BYTES = 4096;
+
+function parseBotMetricsLine(line: string): void {
+  const m = line.match(/cpu=([\d.]+)%\s+rss=([\d.]+)M\s+heap=([\d.]+)M/);
+  if (!m) return;
+  const cpuPct = Number(m[1]);
+  const rssMb = Number(m[2]);
+  const heapMb = Number(m[3]);
+  if (!Number.isFinite(cpuPct) || !Number.isFinite(rssMb) || !Number.isFinite(heapMb)) return;
+  lastBotLogMetrics = {
+    cpuPct,
+    rssMb,
+    heapMb,
+    updatedAt: Date.now(),
+  };
+}
+
+function readLinuxProcSample(pid: number): { cpuTicks: number; rssMb: number } | null {
+  try {
+    const statRaw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = statRaw.lastIndexOf(')');
+    if (closeParen < 0) return null;
+    const fields = statRaw.slice(closeParen + 2).trim().split(/\s+/);
+    // utime = field[11], stime = field[12] after ') <state>'
+    const utime = Number(fields[11]);
+    const stime = Number(fields[12]);
+    if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+
+    const statmRaw = fs.readFileSync(`/proc/${pid}/statm`, 'utf8');
+    const rssPages = Number(statmRaw.trim().split(/\s+/)[1]);
+    if (!Number.isFinite(rssPages) || rssPages < 0) return null;
+
+    return {
+      cpuTicks: utime + stime,
+      rssMb: Math.round(((rssPages * LINUX_PAGE_BYTES) / 1048576) * 10) / 10,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function collectSystemMetrics(): SystemMetricsSnapshot {
+  const nowHr = process.hrtime.bigint();
+  const cpuCount = Math.max(1, os.cpus().length || 1);
+  const totalMemMb = Math.max(0, Math.round(os.totalmem() / 1048576));
+  const freeMemMb = Math.max(0, Math.round(os.freemem() / 1048576));
+  const hostUsedMb = Math.max(0, totalMemMb - freeMemMb);
+  const serverRssMb = Math.round((process.memoryUsage().rss / 1048576) * 10) / 10;
+
+  // CPU% thực của tiến trình server (làm mới tối đa 1 lần / giây để tránh nhiễu)
+  let serverCpuPct = lastServerCpuSample?.pct ?? 0;
+  if (!lastServerCpuSample) {
+    lastServerCpuSample = { usage: process.cpuUsage(), hr: nowHr, pct: 0 };
+  } else {
+    const elapsedSec = Number(nowHr - lastServerCpuSample.hr) / 1e9;
+    if (elapsedSec >= 0.8) {
+      const delta = process.cpuUsage(lastServerCpuSample.usage);
+      const usedSec = (delta.user + delta.system) / 1e6;
+      const pct = Math.min(100 * cpuCount, Math.max(0, (usedSec / elapsedSec) * 100));
+      serverCpuPct = Math.round(pct * 10) / 10;
+      lastServerCpuSample = { usage: process.cpuUsage(), hr: nowHr, pct: serverCpuPct };
+    }
+  }
+
+  let botCpuPct: number | null = null;
+  let botRssMb: number | null = null;
+  let botHeapMb: number | null = null;
+  let botMetricsAt: number | null = null;
+
+  const botPid = activeChild?.pid;
+  if (botPid && runtimeStatus !== 'stopped') {
+    const procNow = readLinuxProcSample(botPid);
+    if (procNow) {
+      if (!lastBotProcSample || lastBotProcSample.pid !== botPid) {
+        lastBotProcSample = {
+          pid: botPid,
+          cpuTicks: procNow.cpuTicks,
+          hr: nowHr,
+          cpuPct: lastBotLogMetrics?.cpuPct ?? null,
+          rssMb: procNow.rssMb,
+          updatedAt: Date.now(),
+        };
+      } else {
+        const elapsedSec = Number(nowHr - lastBotProcSample.hr) / 1e9;
+        let nextCpuPct = lastBotProcSample.cpuPct;
+        if (elapsedSec >= 0.8) {
+          const deltaTicks = Math.max(0, procNow.cpuTicks - lastBotProcSample.cpuTicks);
+          const cpuSec = deltaTicks / LINUX_CLK_TCK;
+          nextCpuPct = Math.round(Math.min(100 * cpuCount, (cpuSec / elapsedSec) * 100) * 10) / 10;
+          lastBotProcSample = {
+            pid: botPid,
+            cpuTicks: procNow.cpuTicks,
+            hr: nowHr,
+            cpuPct: nextCpuPct,
+            rssMb: procNow.rssMb,
+            updatedAt: Date.now(),
+          };
+        } else {
+          lastBotProcSample.rssMb = procNow.rssMb;
+          lastBotProcSample.updatedAt = Date.now();
+        }
+      }
+      botCpuPct = lastBotProcSample.cpuPct;
+      botRssMb = lastBotProcSample.rssMb;
+      botMetricsAt = lastBotProcSample.updatedAt;
+    }
+
+    if (lastBotLogMetrics) {
+      botHeapMb = lastBotLogMetrics.heapMb;
+      if (botCpuPct === null) botCpuPct = lastBotLogMetrics.cpuPct;
+      if (botRssMb === null) botRssMb = lastBotLogMetrics.rssMb;
+      if (botMetricsAt === null) botMetricsAt = lastBotLogMetrics.updatedAt;
+    }
+  }
+
+  return {
+    server_cpu_pct: serverCpuPct,
+    server_rss_mb: serverRssMb,
+    host_used_mb: hostUsedMb,
+    host_total_mb: totalMemMb,
+    host_cpu_count: cpuCount,
+    bot_cpu_pct: botCpuPct,
+    bot_rss_mb: botRssMb,
+    bot_heap_mb: botHeapMb,
+    bot_metrics_at: botMetricsAt,
+  };
+}
+
 let nextLogId = 1;
 let nextSessionId = 1;
 const logBuffer: BotLogEntry[] = [];
@@ -359,20 +518,21 @@ function getHostProfileSpec(): HostProfileSpec {
     };
   }
   if (hostProfile === 'aistudio') {
+    const aiStudioHeapMb = totalMemMb >= 2048 ? 768 : scaledHeapMb;
     return {
       hostProfile,
-      label: 'AI Studio (tối ưu sâu ≤6 chunk)',
+      label: 'AI Studio (nâng cao ≤6 chunk)',
       cpuCount,
       totalMemMb,
-      botHeapMb: scaledHeapMb,
+      botHeapMb: aiStudioHeapMb,
       viewDistanceRange: '6',
-      chunkBatchMax: 16.0,
-      pathMaxNodes: 900,
-      mapGridRadius: 18,
-      combatTickMs: 40,
-      maxLogs: 600,
-      maxMapTrail: 180,
-      modBroadcastMinMs: 200,
+      chunkBatchMax: 32.0,
+      pathMaxNodes: 2400,
+      mapGridRadius: 25,
+      combatTickMs: 25,
+      maxLogs: 800,
+      maxMapTrail: 260,
+      modBroadcastMinMs: 150,
     };
   }
   return {
@@ -1373,6 +1533,8 @@ async function createServer() {
     lastError = null;
     lastExitCode = null;
     lastZeroDecodeSummary = null;
+    lastBotLogMetrics = null;
+    lastBotProcSample = null;
     resetMapTelemetry();
     runtimeStatus = 'initializing';
     currentStartedAt = startedAt;
@@ -1495,6 +1657,7 @@ async function createServer() {
         }
         if (cleanedLine.includes('[ZERODECODE]')) {
           lastZeroDecodeSummary = cleanedLine.replace(/^\[[^\]]+\]\s*/, '').slice(0, 320);
+          parseBotMetricsLine(cleanedLine);
         }
         if (runtimeStatus === 'initializing' && cleanedLine.includes('[BOT] Đã vào game')) {
           runtimeStatus = 'running';
@@ -1577,6 +1740,8 @@ async function createServer() {
         activeSessionId = null;
         stopRequested = false;
         rejectAllPendingCommands('Tiến trình bot đã kết thúc.');
+        lastBotLogMetrics = null;
+        lastBotProcSample = null;
         resetMapTelemetry();
         broadcastModEvent('status', {
           status: runtimeStatus,
@@ -1645,6 +1810,7 @@ async function createServer() {
       history: sessionHistory,
       map: latestMapSnapshot,
       mod_bridge: buildModBridgePublicSummary(),
+      system_metrics: collectSystemMetrics(),
     });
   });
 
