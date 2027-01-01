@@ -1,44 +1,136 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Be Vietnam Pro", system-ui, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  --tc-bg: #0d1411;
+  --tc-panel: #15201b;
+  --tc-raise: #1f2e27;
+  --tc-well: #0a100d;
+  --tc-line: #263a30;
+  --tc-ink: #edf6f0;
+  --tc-mute: #93ac9f;
+  --tc-accent: #8fe388;
+  --tc-accent-soft: #1f3a29;
+  --tc-on-accent: #08200f;
+  --tc-gold: #f4c66a;
+  --tc-gold-soft: #2c2616;
+  --tc-red: #ff8f88;
 }
 
 @layer base {
   html {
-    background-color: #070b09;
-    color: #e8f1ec;
+    background-color: var(--tc-bg);
+    color: var(--tc-ink);
     font-family: var(--font-sans);
     color-scheme: dark;
-    scroll-behavior: smooth;
   }
 
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: #070b09;
-    color: #e8f1ec;
+    background-color: var(--tc-bg);
+    color: var(--tc-ink);
+    overflow-x: hidden;
   }
 
-  /* Optical compensation & clean focus outlines */
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,
   select:focus-visible {
-    outline: 2px solid #27d884;
+    outline: 2px solid var(--tc-accent);
     outline-offset: 2px;
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
+/* Hiệu ứng "kính lỏng nhẹ" (chỉ dùng transform + opacity + viền sáng mỏng, không blur nặng để mượt trên mobile) */
+.tc-lens {
+  background: linear-gradient(
+    180deg,
+    rgba(143, 227, 136, 0.22) 0%,
+    rgba(31, 58, 41, 0.9) 100%
+  );
+  border: 1px solid #477a54;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  transition:
+    transform 260ms cubic-bezier(0.28, 1.18, 0.45, 1),
+    width 260ms cubic-bezier(0.28, 1.18, 0.45, 1);
+  will-change: transform, width;
+}
+
+/* Chuyển tab / trang: lướt ngang nhẹ một lần, không lặp vô hạn */
+@keyframes tc-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0);
   }
-  *,
-  *::before,
-  *::after {
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes tc-slide-in-left {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.tc-slide-right {
+  animation: tc-slide-in-right 220ms cubic-bezier(0.22, 0.85, 0.32, 1) both;
+}
+
+.tc-slide-left {
+  animation: tc-slide-in-left 220ms cubic-bezier(0.22, 0.85, 0.32, 1) both;
+}
+
+/* Giữ 1,2s để tắt bot: thanh tiến độ đỏ chạy mượt bằng transform */
+.tc-hold-fill {
+  transform: scaleX(0);
+  transform-origin: left center;
+}
+
+.tc-hold-btn.holding .tc-hold-fill {
+  transform: scaleX(1);
+  transition: transform 1.2s linear;
+}
+
+/* Ẩn thanh chuyển mục đáy trên điện thoại khi đang mở bàn phím gõ ô nhập */
+@media (max-width: 900px) {
+  body:has(input:focus) .tc-bottom-nav {
+    display: none;
+  }
+}
+
+/* Thanh cuộn tối gọn gàng */
+.tc-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.tc-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.tc-scroll::-webkit-scrollbar-thumb {
+  background: #263a30;
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tc-lens,
+  .tc-slide-right,
+  .tc-slide-left {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+  }
+  .tc-hold-btn.holding .tc-hold-fill {
+    transition: transform 1.2s linear !important;
   }
 }

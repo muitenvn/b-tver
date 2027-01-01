@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Compass, Minus, Plus } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
+import { Minus, Plus } from 'lucide-react';
 import type { BotMapSnapshot, BotStatusKind } from '../types';
 
 interface BotMap2DProps {
@@ -7,563 +7,405 @@ interface BotMap2DProps {
   statusKind: BotStatusKind;
 }
 
-const ZOOM_STEPS = [
-  { label: '0.8×', pxPerBlock: 10 },
-  { label: '1.0×', pxPerBlock: 14 },
-  { label: '1.4×', pxPerBlock: 20 },
-];
+const ZOOM_RADII = [8, 12, 18, 25];
 
 const TERRAIN_COLORS: Record<string, string> = {
-  ' ': '#070b09', // chunk chưa tải
-  '.': '#122018', // mặt đất phẳng thoáng trời
-  '+': '#1b3124', // địa hình cao hơn +1
-  '^': '#274233', // tường / cây / vách cao
-  '-': '#0d1711', // bậc thấp hơn
-  v: '#070b09', // hố sâu / vực
-  '~': '#133444', // nước
-  '!': '#4c1d1b', // dung nham / lửa / nguy hiểm
-  c: '#1a1824', // khu vực có mái hang che kín
-  p: '#3b3116', // điểm mốc (đuốc, rương, bàn chế tạo...)
+  ' ': '#0a100d',
+  '.': '#1d3124',
+  '+': '#2b4734',
+  '^': '#385741',
+  '-': '#15241b',
+  v: '#0a100d',
+  '~': '#214d63',
+  '!': '#642420',
+  c: '#262133',
+  p: '#4d3e1c',
 };
 
 function getCardinalLabel(yaw: number): string {
   const fx = -Math.sin(yaw);
   const fz = -Math.cos(yaw);
   const deg = ((Math.atan2(fx, -fz) * 180) / Math.PI + 360) % 360;
-  if (deg >= 337.5 || deg < 22.5) return 'Bắc (-Z)';
+  if (deg >= 337.5 || deg < 22.5) return 'Bắc (−Z)';
   if (deg < 67.5) return 'Đông Bắc';
   if (deg < 112.5) return 'Đông (+X)';
   if (deg < 157.5) return 'Đông Nam';
   if (deg < 202.5) return 'Nam (+Z)';
   if (deg < 247.5) return 'Tây Nam';
-  if (deg < 292.5) return 'Tây (-X)';
+  if (deg < 292.5) return 'Tây (−X)';
   return 'Tây Bắc';
+}
+
+function PipBar({
+  value,
+  color,
+  label,
+}: {
+  value: number | null;
+  color: 'hp' | 'food';
+  label: string;
+}) {
+  const v = value ?? 0;
+  const fullHex = color === 'hp' ? '#ff6f66' : '#f4c66a';
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between text-[12.5px]">
+        <span className="text-[#93ac9f]">{label}</span>
+        <span className="font-mono tabular-nums text-[#edf6f0]">
+          {value !== null ? `${Math.round(v)}/20` : '–'}
+        </span>
+      </div>
+      <div
+        className="grid grid-cols-10 gap-[2px]"
+        role="img"
+        aria-label={value !== null ? `${Math.round(v)} trên 20` : 'Chưa có dữ liệu'}
+      >
+        {Array.from({ length: 10 }, (_, i) => {
+          const isFull = v >= i * 2 + 2;
+          const isHalf = !isFull && v >= i * 2 + 1;
+          return (
+            <span
+              key={i}
+              className="h-[9px] rounded-[2px]"
+              style={{
+                background: isFull
+                  ? fullHex
+                  : isHalf
+                    ? `linear-gradient(90deg, ${fullHex} 50%, #0a100d 50%)`
+                    : '#0a100d',
+              }}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export const BotMap2D = memo(function BotMap2D({ map, statusKind }: BotMap2DProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [zoomIdx, setZoomIdx] = useState<number>(1);
-  const [showHuntBox, setShowHuntBox] = useState<boolean>(true);
-  const [showTrail, setShowTrail] = useState<boolean>(true);
   const [hoverCoord, setHoverCoord] = useState<{ x: number; z: number } | null>(null);
 
-  const pxPerBlock = ZOOM_STEPS[zoomIdx].pxPerBlock;
+  const radiusBlocks = ZOOM_RADII[zoomIdx];
 
   const entitySummary = useMemo(() => {
-    if (!map) return { zombies: 0, players: 0, creepers: 0 };
+    if (!map) return { zombies: 0, creepers: 0, players: 0 };
     let zombies = 0;
-    let players = 0;
     let creepers = 0;
+    let players = 0;
     for (const e of map.entities) {
       if (e.kind === 'zombie') zombies++;
-      else if (e.kind === 'player') players++;
       else if (e.kind === 'creeper') creepers++;
+      else if (e.kind === 'player') players++;
     }
-    return { zombies, players, creepers };
+    return { zombies, creepers, players };
   }, [map]);
 
   useEffect(() => {
     if (!map) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    // Dùng backing store phần mềm ổn định (willReadFrequently + alpha:false) để tránh lỗi vỡ VRAM/tile GPU trên trình duyệt mobile (Opera/Android)
     const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
     if (!ctx) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    const width = canvas.clientWidth || 340;
-    const height = canvas.clientHeight || 300;
-    const targetW = Math.round(width * dpr);
-    const targetH = Math.round(height * dpr);
+    const drawMap = () => {
+      const sizeCss = canvas.clientWidth;
+      if (!sizeCss) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const targetPx = Math.round(sizeCss * dpr);
+      if (canvas.width !== targetPx || canvas.height !== targetPx) {
+        canvas.width = targetPx;
+        canvas.height = targetPx;
+      }
 
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = '#0a100d';
+      ctx.fillRect(0, 0, sizeCss, sizeCss);
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
+      const cell = sizeCss / (radiusBlocks * 2 + 1);
+      const centerX = map.x;
+      const centerZ = map.z;
+      const toSX = (wx: number) => (wx - centerX + radiusBlocks + 0.5) * cell;
+      const toSY = (wz: number) => (wz - centerZ + radiusBlocks + 0.5) * cell;
 
-    // 1. Nền bản đồ phẳng tonal dark
-    ctx.fillStyle = '#070b09';
-    ctx.fillRect(0, 0, width, height);
+      // 1. Lớp địa hình
+      if (map.terrain?.cells) {
+        const { cx: gridCx, cz: gridCz, radius, cells } = map.terrain;
+        const side = radius * 2 + 1;
+        for (let dz = -radius; dz <= radius; dz++) {
+          for (let dx = -radius; dx <= radius; dx++) {
+            const idx = (dz + radius) * side + (dx + radius);
+            const ch = cells[idx];
+            if (!ch) continue;
+            const sx = toSX(gridCx + dx - 0.5);
+            const sy = toSY(gridCz + dz - 0.5);
+            if (sx + cell < 0 || sx > sizeCss || sy + cell < 0 || sy > sizeCss) continue;
 
-    const cx = width / 2;
-    const cy = height / 2;
-    const centerWorldX = map ? map.x : 0;
-    const centerWorldZ = map ? map.z : 0;
+            ctx.fillStyle = TERRAIN_COLORS[ch] || '#1d3124';
+            ctx.fillRect(sx, sy, cell + 0.6, cell + 0.6);
 
-    const toScreenX = (wx: number) => cx + (wx - centerWorldX) * pxPerBlock;
-    const toScreenY = (wz: number) => cy + (wz - centerWorldZ) * pxPerBlock;
-
-    // 2. Lớp địa hình 2D từ trên xuống (25x25 ô quanh bot)
-    if (map && map.terrain && map.terrain.cells) {
-      const { cx: gridCx, cz: gridCz, radius, cells } = map.terrain;
-      const side = radius * 2 + 1;
-      for (let dz = -radius; dz <= radius; dz++) {
-        for (let dx = -radius; dx <= radius; dx++) {
-          const idx = (dz + radius) * side + (dx + radius);
-          const ch = cells[idx];
-          if (!ch) continue;
-          const sx = toScreenX(gridCx + dx);
-          const sy = toScreenY(gridCz + dz);
-          if (sx + pxPerBlock < 0 || sx > width || sy + pxPerBlock < 0 || sy > height) continue;
-
-          ctx.fillStyle = TERRAIN_COLORS[ch] || '#122018';
-          ctx.fillRect(Math.floor(sx), Math.floor(sy), Math.ceil(pxPerBlock), Math.ceil(pxPerBlock));
-
-          // Đánh dấu nhẹ ô điểm mốc (đuốc/rương/bàn chế tạo) bằng chấm vuông amber
-          if (ch === 'p') {
-            ctx.fillStyle = '#e3b341';
-            const dotSize = Math.max(3, Math.floor(pxPerBlock * 0.28));
-            ctx.fillRect(
-              Math.round(sx + (pxPerBlock - dotSize) / 2),
-              Math.round(sy + (pxPerBlock - dotSize) / 2),
-              dotSize,
-              dotSize
-            );
+            if (ch === 'p') {
+              ctx.fillStyle = '#ffc63d';
+              const dot = Math.max(3, cell * 0.36);
+              ctx.fillRect(sx + (cell - dot) / 2, sy + (cell - dot) / 2, dot, dot);
+            }
           }
         }
       }
-    }
 
-    // 3. Lưới tọa độ thế giới (mỗi 4 block một đường mảnh)
-    const minBlockX = Math.floor(centerWorldX - width / (2 * pxPerBlock)) - 1;
-    const maxBlockX = Math.ceil(centerWorldX + width / (2 * pxPerBlock)) + 1;
-    const minBlockZ = Math.floor(centerWorldZ - height / (2 * pxPerBlock)) - 1;
-    const maxBlockZ = Math.ceil(centerWorldZ + height / (2 * pxPerBlock)) + 1;
-
-    ctx.lineWidth = 1;
-    for (let bx = minBlockX; bx <= maxBlockX; bx++) {
-      if (bx % 4 !== 0) continue;
-      const sx = Math.round(toScreenX(bx)) + 0.5;
-      ctx.strokeStyle = bx % 16 === 0 ? 'rgba(63, 216, 238, 0.16)' : 'rgba(156, 176, 165, 0.08)';
-      ctx.beginPath();
-      ctx.moveTo(sx, 0);
-      ctx.lineTo(sx, height);
-      ctx.stroke();
-    }
-    for (let bz = minBlockZ; bz <= maxBlockZ; bz++) {
-      if (bz % 4 !== 0) continue;
-      const sy = Math.round(toScreenY(bz)) + 0.5;
-      ctx.strokeStyle = bz % 16 === 0 ? 'rgba(63, 216, 238, 0.16)' : 'rgba(156, 176, 165, 0.08)';
-      ctx.beginPath();
-      ctx.moveTo(0, sy);
-      ctx.lineTo(width, sy);
-      ctx.stroke();
-    }
-
-    if (map) {
-      // 4. Khung vùng săn Zombie 20x20 quanh bot
-      if (showHuntBox) {
-        const halfPx = 10 * pxPerBlock;
-        ctx.save();
-        ctx.strokeStyle = 'rgba(39, 216, 132, 0.45)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([5, 4]);
-        ctx.strokeRect(
-          Math.round(cx - halfPx) + 0.5,
-          Math.round(cy - halfPx) + 0.5,
-          Math.round(halfPx * 2),
-          Math.round(halfPx * 2)
-        );
-        ctx.restore();
-      }
-
-      // 5. Vệt di chuyển đã đi qua (trail)
-      if (showTrail && map.trail && map.trail.length > 1) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(39, 216, 132, 0.48)';
+      // 2. Đường đi dự kiến
+      if (map.path && map.path.length > 0) {
+        ctx.beginPath();
+        ctx.moveTo(toSX(map.x), toSY(map.z));
+        for (const [px, pz] of map.path) {
+          ctx.lineTo(toSX(px), toSY(pz));
+        }
+        ctx.setLineDash([3, 4]);
         ctx.lineWidth = 2;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        for (let i = 0; i < map.trail.length; i++) {
-          const sx = toScreenX(map.trail[i][0]);
-          const sy = toScreenY(map.trail[i][1]);
-          if (i === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
-        }
-        ctx.lineTo(cx, cy);
+        ctx.strokeStyle = '#ffd3f8';
         ctx.stroke();
-        ctx.restore();
+        ctx.setLineDash([]);
       }
 
-      // 6. Tuyến đường Micro-A* dự kiến & đích mục tiêu
-      if (showTrail && map.path && map.path.length > 0) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(63, 216, 238, 0.78)';
-        ctx.lineWidth = 1.6;
-        ctx.setLineDash([4, 3]);
+      // 3. Điểm mốc nhà / spawn
+      const k = Math.max(2.6, Math.min(6, cell * 0.42));
+      const drawDot = (
+        wx: number,
+        wz: number,
+        color: string,
+        shape: 'sq' | 'tri' | 'circle'
+      ) => {
+        const clampedX = Math.max(centerX - radiusBlocks + 0.6, Math.min(centerX + radiusBlocks - 0.6, wx));
+        const clampedZ = Math.max(centerZ - radiusBlocks + 0.6, Math.min(centerZ + radiusBlocks - 0.6, wz));
+        const a = toSX(clampedX);
+        const b = toSY(clampedZ);
         ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        for (let i = 0; i < map.path.length; i++) {
-          ctx.lineTo(toScreenX(map.path[i][0]), toScreenY(map.path[i][1]));
-        }
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // 7. Điểm xuất phát / neo tuần tra (Home)
-      if (map.home) {
-        const hx = toScreenX(map.home.x);
-        const hy = toScreenY(map.home.z);
-        if (hx >= -10 && hx <= width + 10 && hy >= -10 && hy <= height + 10) {
-          ctx.save();
-          ctx.strokeStyle = '#3fd8ee';
-          ctx.fillStyle = '#0d1511';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(hx, hy - 5);
-          ctx.lineTo(hx + 5, hy);
-          ctx.lineTo(hx, hy + 5);
-          ctx.lineTo(hx - 5, hy);
+        if (shape === 'sq') {
+          ctx.rect(a - k, b - k, k * 2, k * 2);
+        } else if (shape === 'tri') {
+          ctx.moveTo(a, b - k * 1.3);
+          ctx.lineTo(a + k * 1.2, b + k);
+          ctx.lineTo(a - k * 1.2, b + k);
           ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-
-      // 8. Đích mục tiêu có mục đích hiện tại (điểm cao / điểm mốc / quan sát)
-      if (map.goal) {
-        const gx = toScreenX(map.goal.x);
-        const gy = toScreenY(map.goal.z);
-        if (gx >= -12 && gx <= width + 12 && gy >= -12 && gy <= height + 12) {
-          ctx.save();
-          ctx.strokeStyle = '#3fd8ee';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.arc(gx, gy, 5.5, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.moveTo(gx - 8, gy);
-          ctx.lineTo(gx + 8, gy);
-          ctx.moveTo(gx, gy - 8);
-          ctx.lineTo(gx, gy + 8);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-
-      // 9. Các thực thể xung quanh (hình khối + màu phân biệt rõ ràng)
-      for (const e of map.entities) {
-        const ex = toScreenX(e.x);
-        const ey = toScreenY(e.z);
-        if (ex < -16 || ex > width + 16 || ey < -16 || ey > height + 16) continue;
-
-        ctx.save();
-        if (e.kind === 'zombie') {
-          // Hình vuông đỏ nguy hiểm cho Zombie
-          ctx.fillStyle = '#f0706b';
-          ctx.strokeStyle = '#070b09';
-          ctx.lineWidth = 1;
-          ctx.fillRect(ex - 4, ey - 4, 8, 8);
-          ctx.strokeRect(ex - 4, ey - 4, 8, 8);
-        } else if (e.kind === 'creeper') {
-          // Hình tam giác vàng cảnh báo cho Creeper
-          ctx.fillStyle = '#e3b341';
-          ctx.strokeStyle = '#070b09';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(ex, ey - 5.5);
-          ctx.lineTo(ex + 5, ey + 4);
-          ctx.lineTo(ex - 5, ey + 4);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        } else if (e.kind === 'player') {
-          // Vòng tròn cyan kèm tên cho Người chơi
-          ctx.fillStyle = '#3fd8ee';
-          ctx.strokeStyle = '#070b09';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.arc(ex, ey, 4.8, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-
-          ctx.font = '600 10px "JetBrains Mono", monospace';
-          ctx.fillStyle = '#e8f1ec';
-          ctx.textAlign = 'center';
-          ctx.fillText(e.name.slice(0, 12), ex, ey - 8);
-        } else if (e.kind === 'animal') {
-          ctx.fillStyle = '#8ad8b4';
-          ctx.beginPath();
-          ctx.arc(ex, ey, 3.2, 0, Math.PI * 2);
-          ctx.fill();
         } else {
-          ctx.fillStyle = '#d98c88';
-          ctx.beginPath();
-          ctx.arc(ex, ey, 3.2, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.arc(a, b, k, 0, Math.PI * 2);
         }
-        ctx.restore();
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#0a100d';
+        ctx.stroke();
+      };
+
+      if (map.home) {
+        const inView =
+          Math.abs(map.home.x - centerX) <= radiusBlocks &&
+          Math.abs(map.home.z - centerZ) <= radiusBlocks;
+        if (inView) {
+          drawDot(map.home.x, map.home.z, '#ffc63d', 'sq');
+        }
       }
 
-      // 10. Vị trí Bot ở trung tâm + nón tầm nhìn + mũi tên hướng mặt chính xác
-      const dirX = -Math.sin(map.yaw);
-      const dirY = -Math.cos(map.yaw);
-      const headingAngle = Math.atan2(dirY, dirX);
+      // 4. Đích di chuyển
+      if (map.goal) {
+        drawDot(map.goal.x, map.goal.z, '#f06be0', 'circle');
+      }
 
+      // 5. Thực thể quanh bot
+      for (const e of map.entities) {
+        if (
+          Math.abs(e.x - centerX) > radiusBlocks ||
+          Math.abs(e.z - centerZ) > radiusBlocks
+        ) {
+          continue;
+        }
+        if (e.kind === 'zombie') drawDot(e.x, e.z, '#ff5a50', 'sq');
+        else if (e.kind === 'creeper') drawDot(e.x, e.z, '#c4f45c', 'tri');
+        else if (e.kind === 'player') drawDot(e.x, e.z, '#4fe0ff', 'circle');
+      }
+
+      // 6. Mũi tên vị trí & hướng nhìn của bot
       ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(headingAngle);
-
-      // Nón hướng nhìn nhẹ (phẳng, không glow)
-      ctx.fillStyle = 'rgba(39, 216, 132, 0.14)';
+      ctx.translate(toSX(map.x), toSY(map.z));
+      const fx = -Math.sin(map.yaw);
+      const fz = -Math.cos(map.yaw);
+      const angle = Math.atan2(fx, -fz);
+      ctx.rotate(angle);
+      const a = Math.max(7, Math.min(12, cell));
       ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.arc(0, 0, Math.max(24, pxPerBlock * 2.4), -0.45, 0.45);
+      ctx.moveTo(0, -a * 1.2);
+      ctx.lineTo(a * 0.8, a * 0.8);
+      ctx.lineTo(0, a * 0.35);
+      ctx.lineTo(-a * 0.8, a * 0.8);
       ctx.closePath();
+      ctx.fillStyle = '#ffffff';
       ctx.fill();
-
-      // Mũi tên định vị Bot sắc nét
-      ctx.fillStyle = '#27d884';
-      ctx.strokeStyle = '#05140d';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(9.5, 0);
-      ctx.lineTo(-6.5, -5.8);
-      ctx.lineTo(-3.5, 0);
-      ctx.lineTo(-6.5, 5.8);
-      ctx.closePath();
-      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#0a100d';
       ctx.stroke();
       ctx.restore();
-    } else {
-      // Tâm chữ thập chờ kết nối
-      ctx.strokeStyle = 'rgba(156, 176, 165, 0.28)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(cx - 10, cy);
-      ctx.lineTo(cx + 10, cy);
-      ctx.moveTo(cx, cy - 10);
-      ctx.lineTo(cx, cy + 10);
-      ctx.stroke();
+    };
+
+    drawMap();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(drawMap);
+      ro.observe(canvas);
+      return () => ro.disconnect();
     }
+  }, [map, radiusBlocks]);
 
-    // 11. Nhãn 4 hướng la bàn trên viền bản đồ (B = Bắc -Z, N = Nam +Z, Đ = Đông +X, T = Tây -X)
-    ctx.font = '600 11px "JetBrains Mono", monospace';
-    ctx.fillStyle = '#9cb0a5';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText('B (-Z)', cx, 7);
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('N (+Z)', cx, height - 6);
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('T', 8, cy);
-    ctx.textAlign = 'right';
-    ctx.fillText('Đ', width - 8, cy);
-
-    ctx.restore();
-  }, [map, pxPerBlock, showHuntBox, showTrail]);
-
-  const handlePointerMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!map) {
-      setHoverCoord(null);
-      return;
-    }
+  const handlePointer = (e: PointerEvent<HTMLCanvasElement>) => {
+    if (!map) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const dxPx = e.clientX - rect.left - rect.width / 2;
-    const dzPx = e.clientY - rect.top - rect.height / 2;
-    setHoverCoord({
-      x: Math.floor(map.x + dxPx / pxPerBlock),
-      z: Math.floor(map.z + dzPx / pxPerBlock),
-    });
+    const cell = rect.width / (radiusBlocks * 2 + 1);
+    const wx = Math.round(map.x) + Math.floor((e.clientX - rect.left) / cell) - radiusBlocks;
+    const wz = Math.round(map.z) + Math.floor((e.clientY - rect.top) / cell) - radiusBlocks;
+    setHoverCoord({ x: wx, z: wz });
   };
+
+  const areaText = map
+    ? map.area?.label || (map.inWater ? 'Dưới nước' : map.openSky ? 'Ngoài trời' : 'Trong hang')
+    : '';
+
+  const goalSummary = !map
+    ? '–'
+    : map.task?.requester
+      ? map.task.requester
+      : map.goal
+        ? `X ${Math.round(map.goal.x)}, Z ${Math.round(map.goal.z)}`
+        : 'Chưa có';
 
   return (
     <section
       id="map2d"
-      className="rounded-xl border border-[#1e2e26] bg-[#0d1511] p-5"
+      className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-2.5 sm:p-3"
       aria-labelledby="map2d-heading"
     >
-      {/* Tiêu đề & nút điều khiển bản đồ */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1e2e26] pb-3.5">
-        <div className="flex items-center gap-2">
-          <Compass className="h-4 w-4 shrink-0 text-[#27d884]" aria-hidden="true" />
-          <h2 id="map2d-heading" className="text-[15px] font-semibold text-[#e8f1ec]">
-            Bản đồ 2D vị trí Bot
-          </h2>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setShowHuntBox((v) => !v)}
-            className={`min-h-[36px] cursor-pointer whitespace-nowrap rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
-              showHuntBox
-                ? 'border-[#27d884] bg-[#16352a] text-[#27d884]'
-                : 'border-[#24372d] bg-[#142019] text-[#9cb0a5] hover:text-[#e8f1ec]'
-            }`}
-          >
-            Vùng 20×20
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowTrail((v) => !v)}
-            className={`min-h-[36px] cursor-pointer whitespace-nowrap rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
-              showTrail
-                ? 'border-[#3fd8ee] bg-[#11272e] text-[#3fd8ee]'
-                : 'border-[#24372d] bg-[#142019] text-[#9cb0a5] hover:text-[#e8f1ec]'
-            }`}
-          >
-            Đường đi
-          </button>
-
-          <div className="flex items-center rounded-md border border-[#24372d] bg-[#142019]">
-            <button
-              type="button"
-              onClick={() => setZoomIdx((z) => Math.max(0, z - 1))}
-              disabled={zoomIdx === 0}
-              aria-label="Thu nhỏ bản đồ"
-              className="inline-flex min-h-[36px] min-w-[34px] cursor-pointer items-center justify-center text-[#b9cbc1] transition-colors hover:text-[#e8f1ec] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Minus className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-            <span className="px-1.5 font-mono text-[11px] tabular-nums text-[#9cb0a5]">
-              {ZOOM_STEPS[zoomIdx].label}
-            </span>
-            <button
-              type="button"
-              onClick={() => setZoomIdx((z) => Math.min(ZOOM_STEPS.length - 1, z + 1))}
-              disabled={zoomIdx === ZOOM_STEPS.length - 1}
-              aria-label="Phóng to bản đồ"
-              className="inline-flex min-h-[36px] min-w-[34px] cursor-pointer items-center justify-center text-[#b9cbc1] transition-colors hover:text-[#e8f1ec] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
+      <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5 pb-2.5">
+        <h2 id="map2d-heading" className="truncate text-[16px] font-semibold text-[#edf6f0]">
+          {map ? map.username : 'Bản đồ quanh bot'}
+        </h2>
+        <span
+          className={`shrink-0 text-[12.5px] font-medium ${
+            map?.area?.kind === 'pit_trap'
+              ? 'text-[#ff8f88]'
+              : map?.inWater
+                ? 'text-[#4fe0ff]'
+                : map?.openSky === false
+                  ? 'text-[#f4c66a]'
+                  : 'text-[#8fe388]'
+          }`}
+        >
+          {areaText}
+        </span>
       </div>
 
-      {/* Tọa độ trực tiếp dạng văn bản sạch không pill */}
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-y-1 text-[12px]">
-        {map ? (
-          <>
-            <div className="flex flex-wrap items-center gap-x-2 font-mono tabular-nums text-[#e8f1ec]">
-              <span>X {map.x.toFixed(1)}</span>
-              <span className="text-[#5b7166]" aria-hidden="true">
-                ·
-              </span>
-              <span>Y {map.y.toFixed(1)}</span>
-              <span className="text-[#5b7166]" aria-hidden="true">
-                ·
-              </span>
-              <span>Z {map.z.toFixed(1)}</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-2 text-[#9cb0a5]">
-              <span>Hướng {getCardinalLabel(map.yaw)}</span>
-              <span className="text-[#5b7166]" aria-hidden="true">
-                ·
-              </span>
-              <span
-                className={
-                  map.area?.kind === 'pit_trap'
-                    ? 'text-[#f0706b]'
-                    : map.inWater
-                      ? 'text-[#3fd8ee]'
-                      : map.openSky
-                        ? 'text-[#27d884]'
-                        : 'text-[#e3b341]'
-                }
-              >
-                {map.area?.label || (map.inWater ? 'Dưới nước' : map.openSky ? 'Ngoài trời' : 'Trong hang')}
-              </span>
-            </div>
-          </>
-        ) : (
-          <p className="text-[#9cb0a5]">
-            {statusKind === 'initializing'
-              ? 'Đang chờ bot vào máy chủ để nhận tọa độ trực tiếp...'
-              : 'Chưa có tọa độ — bấm BẬT BOT để theo dõi vị trí bot theo thời gian thực.'}
-          </p>
-        )}
-      </div>
-
-      {/* Khung Canvas 2D — chỉ gắn canvas khi đã có tọa độ thật để tránh tạo lớp đồ họa trống trên trình duyệt di động */}
-      <div className="relative mt-3 overflow-hidden rounded-lg border border-[#1e2e26] bg-[#070b09]">
+      <div className="relative mx-auto aspect-square w-full max-w-[460px] overflow-hidden rounded-[14px] bg-[#0a100d]">
         {map ? (
           <>
             <canvas
               ref={canvasRef}
-              onMouseMove={handlePointerMove}
-              onMouseLeave={() => setHoverCoord(null)}
-              className="block h-[300px] w-full cursor-crosshair select-none"
-              aria-label="Bản đồ 2D hiển thị vị trí và hướng di chuyển của bot"
+              onPointerMove={handlePointer}
+              onPointerDown={handlePointer}
+              onPointerLeave={(e) => {
+                if (e.pointerType === 'mouse') setHoverCoord(null);
+              }}
+              className="block h-full w-full cursor-crosshair select-none"
+              role="img"
+              aria-label="Bản đồ 2D trực tiếp quanh bot"
             />
-
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 rounded-full bg-[#0a100d]/85 px-2.5 py-0.5 text-[11.5px] font-medium text-[#edf6f0]"
+            >
+              Bắc
+            </span>
+            <div className="absolute right-2 bottom-2 z-10 flex flex-col gap-1">
+              <button
+                type="button"
+                onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
+                disabled={zoomIdx === 0}
+                aria-label="Phóng to bản đồ"
+                className="flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-[11px] border border-[#263a30] bg-[#0a100d]/90 text-[#edf6f0] transition-colors hover:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomIdx((i) => Math.min(ZOOM_RADII.length - 1, i + 1))}
+                disabled={zoomIdx === ZOOM_RADII.length - 1}
+                aria-label="Thu nhỏ bản đồ"
+                className="flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-[11px] border border-[#263a30] bg-[#0a100d]/90 text-[#edf6f0] transition-colors hover:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Minus className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
             {hoverCoord ? (
-              <div className="pointer-events-none absolute bottom-2 left-2 rounded border border-[#24372d] bg-[#0d1511] px-2 py-1 font-mono text-[11px] tabular-nums text-[#b9cbc1]">
-                Con trỏ: X {hoverCoord.x}, Z {hoverCoord.z}
+              <div className="pointer-events-none absolute bottom-2 left-2 rounded-[7px] bg-[#0a100d]/90 px-2 py-0.5 font-mono text-[11.5px] tabular-nums text-[#edf6f0]">
+                X {hoverCoord.x}, Z {hoverCoord.z}
               </div>
             ) : null}
-
-            <div className="pointer-events-none absolute bottom-2 right-2 rounded border border-[#24372d] bg-[#0d1511] px-2 py-1 font-mono text-[11px] tabular-nums text-[#9cb0a5]">
-              HP {map.health.toFixed(0)}/20 · No {map.food.toFixed(0)}/20
-            </div>
           </>
         ) : (
-          <div className="flex h-[220px] flex-col items-center justify-center gap-2 px-4 text-center">
-            <Compass className="h-6 w-6 text-[#3a5447]" aria-hidden="true" />
-            <p className="max-w-[260px] text-[12px] leading-relaxed text-[#7c9487]">
-              {statusKind === 'initializing'
-                ? 'Bản đồ 2D sẽ tự hiện ngay khi bot vào được thế giới Minecraft.'
-                : 'Bấm BẬT BOT để kích hoạt bản đồ 2D trực tiếp.'}
-            </p>
+          <div className="flex h-full w-full items-center justify-center px-5 text-center text-[12.5px] text-[#93ac9f]">
+            {statusKind === 'initializing'
+              ? 'Đang chờ bot vào thế giới…'
+              : 'Bot đang tắt. Bấm “Bật bot” để xem bản đồ.'}
           </div>
         )}
       </div>
 
-      {/* Mục tiêu hiện tại & đếm thực thể quanh bot */}
-      {map ? (
-        <div className="mt-3 space-y-1.5 text-[12px] text-[#9cb0a5]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="truncate">
-              Mục tiêu:{' '}
-              <span className="font-medium text-[#e8f1ec]">
-                {map.goal
-                  ? `${map.goal.state === 'inspecting' ? 'Đang quan sát' : 'Đang tới'} ${map.goal.label}`
-                  : 'Đang quét khu vực xung quanh'}
-              </span>
-            </span>
-            <span className="shrink-0 font-mono tabular-nums text-[#b9cbc1]">
-              Zombie {entitySummary.zombies} · Creeper {entitySummary.creepers} · Người chơi{' '}
-              {entitySummary.players}
-            </span>
-          </div>
-        </div>
-      ) : null}
+      <ul
+        aria-label="Quanh bot và ký hiệu"
+        className="mt-2.5 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[12px] text-[#93ac9f]"
+      >
+        <li className="inline-flex items-center gap-1.5">
+          <span className="h-[9px] w-[9px] rounded-[2px] bg-[#ff5a50]" aria-hidden="true" />
+          Zombie {map ? <strong className="font-mono text-[#edf6f0]">{entitySummary.zombies}</strong> : null}
+        </li>
+        <li className="inline-flex items-center gap-1.5">
+          <span className="h-[9px] w-[9px] rounded-[2px] bg-[#c4f45c]" aria-hidden="true" />
+          Creeper {map ? <strong className="font-mono text-[#edf6f0]">{entitySummary.creepers}</strong> : null}
+        </li>
+        <li className="inline-flex items-center gap-1.5">
+          <span className="h-[9px] w-[9px] rounded-[2px] bg-[#4fe0ff]" aria-hidden="true" />
+          Người {map ? <strong className="font-mono text-[#edf6f0]">{entitySummary.players}</strong> : null}
+        </li>
+        <li className="inline-flex items-center gap-1.5">
+          <span className="h-[9px] w-[9px] rounded-[2px] bg-[#ffc63d]" aria-hidden="true" />
+          Mốc
+        </li>
+        <li className="inline-flex items-center gap-1.5">
+          <span className="h-[9px] w-[9px] rounded-[2px] bg-[#f06be0]" aria-hidden="true" />
+          Đích
+        </li>
+      </ul>
 
-      {/* Chú thích ký hiệu bản đồ (hình khối + màu rõ ràng) */}
-      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-[#1e2e26] pt-3 text-[11px] text-[#9cb0a5]">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-2.5 bg-[#27d884]" aria-hidden="true" />
-          Bot
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-2.5 bg-[#f0706b]" aria-hidden="true" />
-          Zombie
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-2.5 bg-[#e3b341]" aria-hidden="true" />
-          Creeper / Điểm mốc
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-2.5 rounded-full bg-[#3fd8ee]" aria-hidden="true" />
-          Người chơi / Đích
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-2.5 bg-[#133444]" aria-hidden="true" />
-          Nước
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-2.5 bg-[#1a1824]" aria-hidden="true" />
-          Mái hang
-        </span>
+      <div className="mt-3.5 grid grid-cols-2 gap-3.5 px-1.5">
+        <PipBar value={map ? map.health : null} color="hp" label="Máu" />
+        <PipBar value={map ? map.food : null} color="food" label="Độ no" />
       </div>
+
+      <dl className="mt-3 grid grid-cols-3 gap-1.5">
+        <div className="min-w-0 rounded-[12px] bg-[#0a100d] px-1.5 py-2 text-center">
+          <dt className="truncate text-[11px] text-[#93ac9f]">Tọa độ X Y Z</dt>
+          <dd className="truncate font-mono text-[13px] font-medium tabular-nums text-[#edf6f0]">
+            {map ? `${Math.round(map.x)} ${Math.round(map.y)} ${Math.round(map.z)}` : '–'}
+          </dd>
+        </div>
+        <div className="min-w-0 rounded-[12px] bg-[#0a100d] px-1.5 py-2 text-center">
+          <dt className="truncate text-[11px] text-[#93ac9f]">Hướng nhìn</dt>
+          <dd className="truncate text-[13px] font-medium text-[#edf6f0]">
+            {map ? getCardinalLabel(map.yaw) : '–'}
+          </dd>
+        </div>
+        <div className="min-w-0 rounded-[12px] bg-[#0a100d] px-1.5 py-2 text-center">
+          <dt className="truncate text-[11px] text-[#93ac9f]">Đang tới</dt>
+          <dd className="truncate text-[13px] font-medium text-[#edf6f0]">{goalSummary}</dd>
+        </div>
+      </dl>
     </section>
   );
 });

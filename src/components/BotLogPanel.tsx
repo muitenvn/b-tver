@@ -1,67 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
-  AlertCircle,
-  Check,
-  CheckCircle2,
-  Clock,
-  Copy,
-  RefreshCw,
-  Square,
-  Terminal,
-  Trash2,
-  XCircle,
+  Activity,
+  Backpack,
+  Home,
+  Pause,
+  Play,
+  Shield,
+  Utensils,
+  X,
 } from 'lucide-react';
-import type { BotLogEntry, BotSessionRecord } from '../types';
-import { formatElapsedDuration, formatTimestampVi } from '../utils/storage';
+import type { BotCommandResult, BotLogEntry, BotStatusKind } from '../types';
+import { SlidingTabs } from './SlidingTabs';
 
 interface BotLogPanelProps {
   logs: BotLogEntry[];
-  history: BotSessionRecord[];
-  loading: boolean;
-  error: string | null;
-  lastSyncedAt: number | null;
-  nowMs: number;
-  onRefresh: () => void;
+  statusKind: BotStatusKind;
+  commandDraft: string;
+  commandDraftNonce: number;
+  onSendCommand: (command: string, sender?: string) => Promise<BotCommandResult | void>;
   onClearLogs: () => void;
-}
-
-function getSessionMeta(status: BotSessionRecord['status']): {
-  label: string;
-  colorClass: string;
-} {
-  switch (status) {
-    case 'running':
-      return { label: 'Đang chạy', colorClass: 'text-[#27d884]' };
-    case 'initializing':
-      return { label: 'Đang khởi tạo', colorClass: 'text-[#e3b341]' };
-    case 'completed':
-      return { label: 'Hoàn tất', colorClass: 'text-[#27d884]' };
-    case 'stopped':
-      return { label: 'Đã dừng', colorClass: 'text-[#9cb0a5]' };
-    default:
-      return { label: 'Lỗi phiên', colorClass: 'text-[#f0706b]' };
-  }
-}
-
-function SessionStatusIcon({
-  status,
-  className,
-}: {
-  status: BotSessionRecord['status'];
-  className: string;
-}) {
-  switch (status) {
-    case 'running':
-      return <CheckCircle2 className={className} aria-hidden="true" />;
-    case 'initializing':
-      return <Clock className={className} aria-hidden="true" />;
-    case 'completed':
-      return <CheckCircle2 className={className} aria-hidden="true" />;
-    case 'stopped':
-      return <Square className={className} aria-hidden="true" />;
-    default:
-      return <XCircle className={className} aria-hidden="true" />;
-  }
+  onNotify: (message: string, type?: 'info' | 'success' | 'error') => void;
 }
 
 function compactLogLine(raw: string): string | null {
@@ -71,8 +29,14 @@ function compactLogLine(raw: string): string | null {
 
   let s = line
     .replace(/^\[(\d{2}:\d{2}:\d{2})\]\s*/, '$1 ')
-    .replace(/\[ZERODECODE\]\s*Đã bật bộ lọc Zero-Decode \(([^,]+),\s*v([^)]+)\)\s*—\s*bỏ qua giải mã (\d+) loại gói tin thừa ở tầng byte thô\.?/, '[ZD] on $1 v$2 (-$3 pkt)')
-    .replace(/\[ZERODECODE\]\s*mode=([^|\s]+)\s*\|\s*rss=([\d.]+)MB\s+heap=([\d.]+)MB\s*\|\s*gói đã thấy=(\d+)\s+đã bỏ=(\d+)\s*\(([\d.]+)%\)\s*\|\s*dữ liệu bỏ=([\d.]+)KB\s*\(([\d.]+)%\)/, '[ZD] $1 rss=$2M heap=$3M drop=$5/$4($6%) $7KB($8%)')
+    .replace(
+      /\[ZERODECODE\]\s*Đã bật bộ lọc Zero-Decode \(([^,]+),\s*v([^)]+)\)\s*—\s*bỏ qua giải mã (\d+) loại gói tin thừa ở tầng byte thô\.?/,
+      '[ZD] on $1 v$2 (-$3 pkt)'
+    )
+    .replace(
+      /\[ZERODECODE\]\s*mode=([^|\s]+)\s*\|\s*rss=([\d.]+)MB\s+heap=([\d.]+)MB\s*\|\s*gói đã thấy=(\d+)\s+đã bỏ=(\d+)\s*\(([\d.]+)%\)\s*\|\s*dữ liệu bỏ=([\d.]+)KB\s*\(([\d.]+)%\)/,
+      '[ZD] $1 rss=$2M heap=$3M drop=$5/$4($6%) $7KB($8%)'
+    )
     .replace(/\[STEALTH\]\s*Đã kích hoạt lớp giao thức Vanilla \(([^)]+)\)\.?/, '[ST] $1')
     .replace(/\[ENGINE\]\s*Chế độ An toàn \(Mineflayer gọn\):\s*đã tắt (\d+) plugin thừa\.?/, '[ENG] lean -$1p')
     .replace(/\[ZERODECODE\]\s*mineflayer_lean:safe\s+/, '[ZD] lean:safe ')
@@ -82,7 +46,10 @@ function compactLogLine(raw: string): string | null {
     .replace(/\[PING\]\s*Đang kiểm tra trạng thái máy chủ\s*/, '[PING] ')
     .replace(/\[PING\]\s*Máy chủ đã trực tuyến\s*\(([^)]+)\).*$/, '[PING] ok($1)')
     .replace(/\[BOT\]\s*Đã vào game với tên "([^"]+)"\s*tại\s*\(([^)]+)\)\.?/, '[IN] "$1" ($2)')
-    .replace(/\[AREA\]\s*Nhận diện khu vực:\s*([^,(]+)\s*\(vật liệu chính:\s*([^,]+),\s*thoáng trời:\s*([^)]+)\)\.?/, '[AREA] $1|$2 sky=$3')
+    .replace(
+      /\[AREA\]\s*Nhận diện khu vực:\s*([^,(]+)\s*\(vật liệu chính:\s*([^,]+),\s*thoáng trời:\s*([^)]+)\)\.?/,
+      '[AREA] $1|$2 sky=$3'
+    )
     .replace(/\[GOAL\]\s*Mục tiêu mới:\s*di chuyển tới\s*/, '[GOAL] ')
     .replace(/\[FOOD\]\s*Chưa thấy rương thức ăn.*$/, '[FOOD] no-chest')
     .replace(/\[SESSION\]\s*Bắt đầu tính giờ phiên chơi:\s*tối đa\s*(\d+)\s*phút.*$/, '[SES] $1m')
@@ -99,14 +66,6 @@ function compactLogLine(raw: string): string | null {
     s = s.slice(0, 137) + '...';
   }
   return s;
-}
-
-function copyTextSafe(text: string): Promise<boolean> {
-  if (!text) return Promise.resolve(false);
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard.writeText(text).then(() => true).catch(() => fallbackCopy(text));
-  }
-  return Promise.resolve(fallbackCopy(text));
 }
 
 function fallbackCopy(text: string): boolean {
@@ -126,52 +85,99 @@ function fallbackCopy(text: string): boolean {
   }
 }
 
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text).then(() => true).catch(() => fallbackCopy(text));
+  }
+  return fallbackCopy(text);
+}
+
+const QUICK_ACTIONS: Array<{
+  cmd: string;
+  label: string;
+  danger?: boolean;
+  icon: typeof Pause;
+}> = [
+  { cmd: '!stop', label: 'Đứng yên', icon: Pause },
+  { cmd: '!tiep', label: 'Đi tiếp', icon: Play },
+  { cmd: '!ve', label: 'Về giao', icon: Home },
+  { cmd: '!dung', label: 'Hủy lệnh', danger: true, icon: X },
+  { cmd: '!trangthai', label: 'Trạng thái', icon: Activity },
+  { cmd: '!tui', label: 'Xem túi', icon: Backpack },
+  { cmd: '!an', label: 'Ăn ngay', icon: Utensils },
+  { cmd: '!macdo', label: 'Mặc giáp', icon: Shield },
+];
+
+const LOG_MODE_ITEMS = [
+  { value: 'short' as const, label: 'Gọn' },
+  { value: 'full' as const, label: 'Đủ' },
+];
+
+function classifyLogColor(entry: BotLogEntry): string {
+  const m = entry.message;
+  if (entry.stream === 'stderr' || /\[ERROR\]|lỗi|kick|bị đánh|chết/i.test(m)) {
+    return 'text-[#ff8f88]';
+  }
+  if (entry.stream === 'system' || /\[SYSTEM\]|\[CMD\]|\[PING\]|Khởi chạy phiên/i.test(m)) {
+    return 'text-[#8fc6ea]';
+  }
+  if (/\[IN\]|Đã vào game|Hoàn tất|trực tuyến|Đã hạ|Đã giao|thành công/i.test(m)) {
+    return 'text-[#8fe388]';
+  }
+  return 'text-[#d6dedb]';
+}
+
 export function BotLogPanel({
   logs,
-  history,
-  loading,
-  error,
-  lastSyncedAt,
-  nowMs,
-  onRefresh,
+  statusKind,
+  commandDraft,
+  commandDraftNonce,
+  onSendCommand,
   onClearLogs,
+  onNotify,
 }: BotLogPanelProps) {
   const logContainerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
+
+  const [logMode, setLogMode] = useState<'short' | 'full'>('short');
+  const [confirmClear, setConfirmClear] = useState(false);
+  const clearTimerRef = useRef<number | null>(null);
+
+  const [rawCommand, setRawCommand] = useState('');
+  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
+  const [cursor, setCursor] = useState(-1);
+  const [busy, setBusy] = useState(false);
+
+  const botReady = statusKind === 'running';
   const lastLogId = logs.length > 0 ? logs[logs.length - 1].id : null;
-  const [compactView, setCompactView] = useState(true);
-  const [copiedMode, setCopiedMode] = useState<'short' | 'full' | null>(null);
 
-  const visibleEntries = compactView
-    ? logs
-        .map((entry) => {
-          const shortMsg = compactLogLine(entry.message);
-          return shortMsg ? { ...entry, displayMessage: shortMsg } : null;
-        })
-        .filter((item): item is BotLogEntry & { displayMessage: string } => item !== null)
-    : logs.map((entry) => ({ ...entry, displayMessage: entry.message }));
-
-  const handleCopy = async (mode: 'short' | 'full') => {
-    const text =
-      mode === 'short'
-        ? logs
-            .map((entry) => compactLogLine(entry.message))
-            .filter((line): line is string => Boolean(line))
-            .join('\n')
-        : logs.map((entry) => entry.message).join('\n');
-    const ok = await copyTextSafe(text);
-    if (ok) {
-      setCopiedMode(mode);
-      window.setTimeout(() => setCopiedMode((prev) => (prev === mode ? null : prev)), 2000);
+  useEffect(() => {
+    if (commandDraftNonce === 0) return;
+    setRawCommand(commandDraft);
+    const el = inputRef.current;
+    if (el && !el.disabled) {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      el.focus({ preventScroll: true });
     }
-  };
+  }, [commandDraft, commandDraftNonce]);
 
-  const handleLogScroll = () => {
-    const el = logContainerRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    shouldAutoScrollRef.current = distanceFromBottom <= 36;
-  };
+  useEffect(() => {
+    return () => {
+      if (clearTimerRef.current) window.clearTimeout(clearTimerRef.current);
+    };
+  }, []);
+
+  const visibleEntries =
+    logMode === 'short'
+      ? logs
+          .map((entry) => {
+            const shortMsg = compactLogLine(entry.message);
+            return shortMsg ? { ...entry, displayMessage: shortMsg } : null;
+          })
+          .filter((item): item is BotLogEntry & { displayMessage: string } => item !== null)
+      : logs.map((entry) => ({ ...entry, displayMessage: entry.message }));
 
   useEffect(() => {
     if (logs.length === 0) {
@@ -182,239 +188,228 @@ export function BotLogPanel({
     if (el && shouldAutoScrollRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [lastLogId, logs.length]);
+  }, [lastLogId, logs.length, logMode]);
+
+  const handleLogScroll = () => {
+    const el = logContainerRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distance <= 40;
+  };
+
+  const handleCopy = async (mode: 'short' | 'full') => {
+    if (logs.length === 0) {
+      onNotify('Nhật ký đang trống.', 'info');
+      return;
+    }
+    const text =
+      mode === 'short'
+        ? logs
+            .map((entry) => compactLogLine(entry.message))
+            .filter((line): line is string => Boolean(line))
+            .join('\n')
+        : logs.map((entry) => entry.message).join('\n');
+    const ok = await copyTextSafe(text);
+    onNotify(
+      ok
+        ? mode === 'short'
+          ? 'Đã chép bản ngắn.'
+          : 'Đã chép bản đủ.'
+        : 'Trình duyệt chặn sao chép. Hãy bôi đen rồi chép tay.',
+      ok ? 'success' : 'error'
+    );
+  };
+
+  const handleClearClick = () => {
+    if (logs.length === 0) return;
+    if (!confirmClear) {
+      setConfirmClear(true);
+      clearTimerRef.current = window.setTimeout(() => {
+        setConfirmClear(false);
+        clearTimerRef.current = null;
+      }, 3000);
+      return;
+    }
+    if (clearTimerRef.current) {
+      window.clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = null;
+    }
+    setConfirmClear(false);
+    onClearLogs();
+    onNotify('Đã xoá nhật ký.', 'success');
+  };
+
+  const dispatchCommand = async (cmd: string) => {
+    const trimmed = cmd.trim();
+    if (!trimmed) {
+      onNotify('Nhập lệnh trước khi gửi.', 'error');
+      return false;
+    }
+    if (!botReady) {
+      onNotify('Bot chưa chạy. Bấm “Bật bot” rồi gửi lệnh.', 'error');
+      return false;
+    }
+    setBusy(true);
+    try {
+      const normalized = /^[!/]/.test(trimmed) ? trimmed : `!${trimmed}`;
+      setCmdHistory((prev) => [normalized, ...prev.filter((x) => x !== normalized)].slice(0, 20));
+      setCursor(-1);
+      const res = await onSendCommand(normalized);
+      if (res && res.ok) {
+        onNotify(res.message || `Đã gửi ${normalized}`, 'success');
+        return true;
+      }
+      if (res && !res.ok) {
+        onNotify(res.error || 'Không gửi được lệnh.', 'error');
+        return false;
+      }
+      return true;
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Lỗi gửi lệnh tới bot.', 'error');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const ok = await dispatchCommand(rawCommand);
+    if (ok) setRawCommand('');
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if ((e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || cmdHistory.length === 0) return;
+    e.preventDefault();
+    const nextCursor = Math.max(
+      -1,
+      Math.min(cmdHistory.length - 1, cursor + (e.key === 'ArrowUp' ? 1 : -1))
+    );
+    setCursor(nextCursor);
+    setRawCommand(nextCursor < 0 ? '' : cmdHistory[nextCursor]);
+  };
 
   return (
-    <div className="space-y-6">
-      {/* Nhật ký chạy trực tiếp */}
-      <section
-        id="logs"
-        className="rounded-xl border border-[#1e2e26] bg-[#0d1511] p-5"
-        aria-labelledby="logs-heading"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1e2e26] pb-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <Terminal className="h-4 w-4 shrink-0 text-[#3fd8ee]" aria-hidden="true" />
-              <h2 id="logs-heading" className="text-[16px] font-semibold text-[#e8f1ec]">
-                Nhật ký hoạt động trực tiếp
-              </h2>
-            </div>
-            <p className="mt-1 text-[13px] text-[#9cb0a5]">
-              Cập nhật mỗi 5 giây (tiết kiệm CPU)
-              {lastSyncedAt ? (
-                <>
-                  <span className="mx-1.5 text-[#5b7166]" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="font-mono tabular-nums text-[#b9cbc1]">
-                    {formatTimestampVi(new Date(lastSyncedAt).toISOString())}
-                  </span>
-                </>
-              ) : null}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setCompactView((v) => !v)}
-              className={`inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors ${
-                compactView
-                  ? 'border-[#27d884]/70 bg-[#16352a] text-[#e8f1ec]'
-                  : 'border-[#24372d] bg-[#142019] text-[#9cb0a5] hover:text-[#e8f1ec]'
-              }`}
-              title="Chuyển xem log rút gọn siêu ngắn hoặc bản đầy đủ"
-            >
-              <span>{compactView ? 'Gọn' : 'Đủ'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleCopy('short')}
-              disabled={logs.length === 0}
-              className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#27d884]/60 bg-[#16352a] px-3 py-2 text-[13px] font-medium text-[#e8f1ec] transition-colors hover:border-[#27d884] disabled:cursor-not-allowed disabled:opacity-40"
-              title="Sao chép bản log rút gọn siêu ngắn"
-            >
-              {copiedMode === 'short' ? (
-                <>
-                  <Check className="h-3.5 w-3.5 shrink-0 text-[#27d884]" aria-hidden="true" />
-                  <span className="text-[#27d884]">Đã chép</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5 shrink-0 text-[#27d884]" aria-hidden="true" />
-                  <span>Chép ngắn</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleCopy('full')}
-              disabled={logs.length === 0}
-              className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-3 py-2 text-[13px] font-medium text-[#9cb0a5] transition-colors hover:text-[#e8f1ec] disabled:cursor-not-allowed disabled:opacity-40"
-              title="Sao chép toàn bộ log gốc"
-            >
-              {copiedMode === 'full' ? (
-                <>
-                  <Check className="h-3.5 w-3.5 shrink-0 text-[#27d884]" aria-hidden="true" />
-                  <span className="text-[#27d884]">Đã chép</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>Chép đủ</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={onClearLogs}
-              disabled={logs.length === 0}
-              className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-3 py-2 text-[13px] font-medium text-[#9cb0a5] transition-colors hover:text-[#e8f1ec] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Xoá log</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={loading}
-              className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#24372d] bg-[#142019] px-3 py-2 text-[13px] font-medium text-[#e8f1ec] transition-colors hover:border-[#27d884]/60 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <RefreshCw
-                className="h-3.5 w-3.5 shrink-0"
-                aria-hidden="true"
-              />
-              <span>Làm mới</span>
-            </button>
-          </div>
+    <section
+      id="logs"
+      aria-label="Nhật ký và lệnh"
+      className="flex min-w-0 flex-col gap-2.5 rounded-[20px] border border-[#263a30] bg-[#15201b] p-2.5 sm:p-3.5 lg:sticky lg:top-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="w-[128px] shrink-0">
+          <SlidingTabs
+            items={LOG_MODE_ITEMS}
+            value={logMode}
+            onChange={(val) => setLogMode(val)}
+            ariaLabel="Độ chi tiết nhật ký"
+            size="sm"
+            roleType="group"
+          />
         </div>
 
-        {error ? (
-          <div className="mt-4 rounded-lg border border-[#f0706b]/40 bg-[#1e1212] p-4">
-            <div className="flex items-start gap-2.5">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#f0706b]" aria-hidden="true" />
-              <p className="text-[13px] leading-relaxed text-[#f6b8b5]">{error}</p>
-            </div>
-          </div>
-        ) : logs.length === 0 ? (
-          <div className="mt-4 rounded-lg border border-[#1e2e26] bg-[#070b09] px-4 py-8 text-center">
-            <p className="text-[13px] text-[#8ca397]">
-              Chưa có dòng nhật ký nào. Nhấn <strong className="text-[#e8f1ec]">BẬT BOT</strong> để xem quá trình dò server và kết nối tại đây.
-            </p>
-          </div>
-        ) : (
-          <div
-            ref={logContainerRef}
-            onScroll={handleLogScroll}
-            className="mt-4 max-h-[300px] overflow-y-auto rounded-lg border border-[#1e2e26] bg-[#070b09] p-3.5 font-mono text-[12px] leading-relaxed"
-            role="log"
-            aria-live="polite"
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleCopy('short')}
+            disabled={logs.length === 0}
+            className="min-h-[34px] cursor-pointer whitespace-nowrap rounded-[11px] border border-transparent bg-[#1f2e27] px-2.5 text-[12.5px] font-medium text-[#edf6f0] transition-colors hover:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {visibleEntries.map((entry) => (
-              <div
-                key={entry.id}
-                className={`break-words py-0.5 ${
-                  entry.stream === 'stderr'
-                    ? 'text-[#f0706b]'
-                    : entry.stream === 'system'
-                      ? 'text-[#3fd8ee]'
-                      : 'text-[#d5e4dc]'
-                }`}
-              >
-                {entry.displayMessage}
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Lịch sử phiên gần đây */}
-      <section
-        id="history"
-        className="rounded-xl border border-[#1e2e26] bg-[#0d1511] p-5"
-        aria-labelledby="history-heading"
-      >
-        <div className="border-b border-[#1e2e26] pb-4">
-          <h2 id="history-heading" className="text-[16px] font-semibold text-[#e8f1ec]">
-            Phiên chạy gần đây
-          </h2>
-          <p className="mt-1 text-[13px] text-[#9cb0a5]">
-            Lưu lịch sử các phiên bot chạy trực tiếp trên máy chủ này
-          </p>
+            Chép ngắn
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopy('full')}
+            disabled={logs.length === 0}
+            className="min-h-[34px] cursor-pointer whitespace-nowrap rounded-[11px] border border-transparent bg-[#1f2e27] px-2.5 text-[12.5px] font-medium text-[#edf6f0] transition-colors hover:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Chép đủ
+          </button>
+          <button
+            type="button"
+            onClick={handleClearClick}
+            disabled={logs.length === 0}
+            className="min-h-[34px] cursor-pointer whitespace-nowrap rounded-[11px] border border-transparent bg-[#1f2e27] px-2.5 text-[12.5px] font-medium text-[#ff8f88] transition-colors hover:border-[#ff8f88] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {confirmClear ? 'Xoá thật?' : 'Xoá'}
+          </button>
         </div>
+      </div>
 
-        {history.length === 0 ? (
-          <div className="py-7 text-center">
-            <p className="text-[13px] text-[#8ca397]">Chưa có phiên nào được khởi chạy.</p>
-          </div>
+      <div
+        ref={logContainerRef}
+        onScroll={handleLogScroll}
+        tabIndex={0}
+        role="log"
+        aria-label="Nhật ký của bot"
+        className="tc-scroll h-[230px] overflow-auto rounded-[14px] bg-[#0a100d] px-3 py-2 font-mono text-[12px] leading-[1.7] text-[#d6dedb] [contain:content] sm:h-[260px] lg:h-[clamp(320px,calc(100vh-370px),600px)] lg:text-[12.5px]"
+      >
+        {visibleEntries.length === 0 ? (
+          <p className="py-2 text-[#93ac9f]">
+            Nhật ký trống. Dòng mới sẽ hiện ở đây khi bot hoạt động.
+          </p>
         ) : (
-          <ul className="divide-y divide-[#1e2e26]">
-            {history.map((session) => {
-              const meta = getSessionMeta(session.status);
-              const active = session.status === 'running' || session.status === 'initializing';
-              const duration = active
-                ? formatElapsedDuration(session.started_at, undefined, nowMs)
-                : formatElapsedDuration(
-                    session.started_at,
-                    session.ended_at || session.started_at,
-                    nowMs
-                  );
-
-              return (
-                <li
-                  key={session.id}
-                  className="flex flex-col gap-1.5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[14px]">
-                      <span
-                        className={`inline-flex items-center gap-1.5 font-semibold ${meta.colorClass}`}
-                      >
-                        <SessionStatusIcon status={session.status} className="h-4 w-4 shrink-0" />
-                        <span>{meta.label}</span>
-                      </span>
-                      <span className="text-[#5b7166]" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="font-mono tabular-nums font-medium text-[#e8f1ec]">
-                        #{session.id}
-                      </span>
-                      <span className="text-[#5b7166]" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="font-mono text-[13px] text-[#b9cbc1]">
-                        {session.host}:{session.port}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] text-[#8ca397]">
-                      <span className="font-mono tabular-nums">
-                        Bắt đầu {formatTimestampVi(session.started_at)}
-                      </span>
-                      <span className="text-[#4d6257]" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="font-mono tabular-nums">MC {session.version}</span>
-                      <span className="text-[#4d6257]" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="font-mono tabular-nums">Giới hạn {session.play_minutes}p</span>
-                    </div>
-                  </div>
-
-                  <div className="shrink-0 font-mono text-[14px] font-medium tabular-nums text-[#e8f1ec]">
-                    {duration}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
+          visibleEntries.map((entry) => (
+            <div
+              key={entry.id}
+              className={`break-words py-[1px] [overflow-wrap:anywhere] ${classifyLogColor(entry)}`}
+            >
+              {entry.displayMessage}
+            </div>
+          ))
         )}
-      </section>
-    </div>
+      </div>
+
+      <div className="grid grid-cols-4 gap-1.5" aria-label="Lệnh nhanh">
+        {QUICK_ACTIONS.map(({ cmd, label, danger, icon: Icon }) => (
+          <button
+            key={cmd}
+            type="button"
+            disabled={!botReady || busy}
+            onClick={() => void dispatchCommand(cmd)}
+            className={`flex min-h-[58px] cursor-pointer flex-col items-center justify-center gap-1 rounded-[14px] border border-transparent bg-[#1f2e27] px-1 py-1.5 text-[11.5px] font-medium leading-tight transition-colors hover:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-40 sm:text-[12px] ${
+              danger ? 'text-[#ff8f88] hover:border-[#ff8f88]' : 'text-[#edf6f0]'
+            }`}
+          >
+            <Icon
+              className={`h-[19px] w-[19px] shrink-0 ${danger ? 'text-[#ff8f88]' : 'text-[#8fe388]'}`}
+              aria-hidden="true"
+            />
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+
+      <form onSubmit={(e) => void handleSubmit(e)} className="flex gap-2">
+        <input
+          ref={inputRef}
+          type="text"
+          maxLength={160}
+          autoComplete="off"
+          value={rawCommand}
+          onChange={(e) => setRawCommand(e.target.value)}
+          onKeyDown={handleKeyDown}
+          disabled={!botReady || busy}
+          aria-label="Nhập lệnh cho bot"
+          placeholder="Gõ lệnh, ví dụ !dao stone 32"
+          className="min-h-[44px] min-w-0 flex-1 rounded-[12px] border border-[#263a30] bg-[#0a100d] px-3 py-2 font-mono text-[13px] text-[#edf6f0] placeholder-[#77837e] focus:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-45"
+        />
+        <button
+          type="submit"
+          disabled={!botReady || busy || !rawCommand.trim()}
+          className="min-h-[44px] shrink-0 cursor-pointer whitespace-nowrap rounded-[11px] bg-[#8fe388] px-4 text-[13.5px] font-semibold text-[#08200f] transition-colors hover:bg-[#9eea97] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Gửi
+        </button>
+      </form>
+
+      <p className="hidden text-[12px] text-[#93ac9f] lg:block">
+        {botReady
+          ? 'Lệnh gửi kín từ web, không hiện trong chat công cộng. Phím ↑ ↓ gọi lại lệnh cũ.'
+          : 'Bật bot để gửi lệnh.'}
+      </p>
+      {!botReady ? (
+        <p className="text-[12px] text-[#93ac9f] lg:hidden">Bật bot để gửi lệnh.</p>
+      ) : null}
+    </section>
   );
 }
