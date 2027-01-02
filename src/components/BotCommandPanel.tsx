@@ -308,7 +308,7 @@ export function BotCommandPanel({
   return (
     <>
       {/* Thẻ nhiệm vụ hiện tại */}
-      <section className="relative rounded-[20px] border border-[#263a30] bg-[#15201b] py-4 pr-4 pl-10">
+      <section className="tc-glass relative rounded-[20px] border border-[#263a30] py-4 pr-4 pl-10">
         <span
           aria-hidden="true"
           className={`absolute top-[22px] left-[18px] h-2.5 w-2.5 rounded-full ${taskMeta.dotColor}`}
@@ -416,7 +416,7 @@ export function BotCommandPanel({
       {/* Khối 4 tab ra lệnh */}
       <section
         id="commands"
-        className="overflow-hidden rounded-[20px] border border-[#263a30] bg-[#15201b] p-3.5 sm:p-[18px]"
+        className="tc-glass overflow-hidden rounded-[20px] border border-[#263a30] p-3.5 sm:p-[18px]"
       >
         <SlidingTabs
           items={TAB_ITEMS}

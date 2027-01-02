@@ -149,30 +149,61 @@ function canExecuteMaceSmashNow(pos, velocity, target, fallDistance, surfaceDist
  * Quét tìm mặt đất đầu tiên bên dưới chân bot để tính chính xác khoảng cách rơi và thời điểm đặt đồ MLG.
  */
 function scanGroundBelow(bot, pos, getBlockSafe, isPassableBlock, maxDepth = 48) {
-  const bx = Math.floor(pos.x);
-  const bz = Math.floor(pos.z);
+  const sampleOffsets = [
+    [0, 0],
+    [0.28, 0.28],
+    [0.28, -0.28],
+    [-0.28, 0.28],
+    [-0.28, -0.28],
+  ];
+  const seenCols = new Set();
+  const cols = [];
+  for (let i = 0; i < sampleOffsets.length; i++) {
+    const cx = Math.floor(pos.x + sampleOffsets[i][0]);
+    const cz = Math.floor(pos.z + sampleOffsets[i][1]);
+    const key = `${cx},${cz}`;
+    if (seenCols.has(key)) continue;
+    seenCols.add(key);
+    cols.push([cx, cz]);
+  }
+
   const startY = Math.floor(pos.y - 0.05);
-  for (let y = startY; y >= startY - maxDepth; y--) {
-    const blk = getBlockSafe(bot, bx, y, bz);
-    if (!blk || !blk.name) continue;
-    if (ZERO_DAMAGE_GROUND_BLOCKS.has(blk.name)) {
-      return {
-        block: blk,
-        groundTopY: y + 1,
-        heightAboveGround: Math.max(0, pos.y - (y + 1)),
-        alreadySafe: true,
-      };
-    }
-    if (!isPassableBlock(blk)) {
-      return {
-        block: blk,
-        groundTopY: y + 1,
-        heightAboveGround: Math.max(0, pos.y - (y + 1)),
-        alreadySafe: false,
-      };
+  let bestUnsafe = null;
+  let bestSafe = null;
+
+  for (let ci = 0; ci < cols.length; ci++) {
+    const [bx, bz] = cols[ci];
+    for (let y = startY; y >= startY - maxDepth; y--) {
+      const blk = getBlockSafe(bot, bx, y, bz);
+      if (!blk || !blk.name) continue;
+      if (ZERO_DAMAGE_GROUND_BLOCKS.has(blk.name)) {
+        const hit = {
+          block: blk,
+          groundTopY: y + 1,
+          heightAboveGround: Math.max(0, pos.y - (y + 1)),
+          alreadySafe: true,
+        };
+        if (!bestSafe || hit.groundTopY > bestSafe.groundTopY) bestSafe = hit;
+        break;
+      }
+      if (!isPassableBlock(blk)) {
+        const hit = {
+          block: blk,
+          groundTopY: y + 1,
+          heightAboveGround: Math.max(0, pos.y - (y + 1)),
+          alreadySafe: false,
+        };
+        if (!bestUnsafe || hit.groundTopY > bestUnsafe.groundTopY) bestUnsafe = hit;
+        break;
+      }
     }
   }
-  return null;
+
+  // Nếu có góc hitbox chạm bờ cứng CAO HƠN hoặc NGANG bằng vũng nước bên dưới -> ưu tiên cảnh báo MLG theo bờ cứng!
+  if (bestUnsafe && (!bestSafe || bestUnsafe.groundTopY >= bestSafe.groundTopY)) {
+    return bestUnsafe;
+  }
+  return bestSafe || bestUnsafe || null;
 }
 
 /**
@@ -317,6 +348,7 @@ function createPvpSkillsController(bot, deps) {
   let lastPreArmAt = 0;
   let mlgBurstCount = 0;
   let mlgPreArmed = false;
+  let lastWaterPlaceSent = null; // { x, y, z, at } — chống bấm đúp múc ngược nước giữa trời khi server phản hồi set_slot chậm!
 
   // Trạng thái kỹ năng PvP nâng cao (Mace, Wind Charge, Elytra dive, Riptide, Shield-break, Pearl, Cobweb)
   let maceSwapActive = false;
@@ -1001,21 +1033,35 @@ function createPvpSkillsController(bot, deps) {
             ? existingAtLand?.name === 'powder_snow'
             : isWaterSourceBlock(existingAtLand);
 
-        if (!alreadyPlaced) {
+        const pingMs = typeof bot.player?.ping === 'number' && bot.player.ping > 0 ? Math.min(350, bot.player.ping) : 80;
+        const recentlySentSameWater =
+          itemName === 'water_bucket' &&
+          lastWaterPlaceSent &&
+          lastWaterPlaceSent.x === landX &&
+          lastWaterPlaceSent.y === landY &&
+          lastWaterPlaceSent.z === landZ &&
+          Date.now() - lastWaterPlaceSent.at < Math.max(240, pingMs + 100);
+
+        if (!alreadyPlaced && !recentlySentSameWater) {
           if (itemName === 'powder_snow_bucket') {
             // Tuyết bột đặt bằng SolidBucketItem.useOn (block_place) — KHÔNG gọi activateItem() ngay sau đó!
             if (groundInfo.block) {
               await placeFaceFastNoHang(groundInfo.block, new Vec3(0, 1, 0), 110, { forceLook: 'ignore' });
             }
           } else {
-            // Xô nước: gửi block_place lên mặt trên khối đất đích rồi gửi use_item (activateItem)
+            // Xô nước: CHỈ gửi 1 gói duy nhất (block_place lên mặt đất đích; CHỈ fallback activateItem nếu không có/lỗi placeFace)!
+            // Tránh gửi cả 2 gói liên tiếp khiến gói thứ 2 múc ngược nước vừa đặt ngay giữa không trung khi ping > 0!
+            let placedOk = false;
             if (groundInfo.block) {
-              await placeFaceFastNoHang(groundInfo.block, new Vec3(0, 1, 0), 90, { forceLook: 'ignore' });
+              placedOk = await placeFaceFastNoHang(groundInfo.block, new Vec3(0, 1, 0), 90, { forceLook: 'ignore' });
             }
-            if (bot.heldItem?.name === 'water_bucket' && typeof bot.activateItem === 'function') {
+            if (placedOk) {
+              lastWaterPlaceSent = { x: landX, y: landY, z: landZ, at: Date.now() };
+            } else if (bot.heldItem?.name === 'water_bucket' && typeof bot.activateItem === 'function') {
               try {
                 bot.activateItem();
                 bot.usingHeldItem = false;
+                lastWaterPlaceSent = { x: landX, y: landY, z: landZ, at: Date.now() };
               } catch {
                 // ignore
               }
@@ -1145,6 +1191,7 @@ function createPvpSkillsController(bot, deps) {
     if (onGround || inWater || inPowderSnow) {
       fallPeakY = null;
       mlgBurstCount = 0;
+      lastWaterPlaceSent = null;
       if (maceSwapActive) {
         maceSwapActive = false;
         if (typeof equipBestWeapon === 'function') {
@@ -1689,6 +1736,41 @@ function createPvpSkillsController(bot, deps) {
   /**
    * Mô phỏng quỹ đạo vật lý Ender Pearl chuẩn Minecraft Java (v0 = 1.5, drag = 0.99, g = 0.03/tick).
    */
+  /**
+   * Dò va chạm từng đoạn ngắn (~0.35 block/bước) cho Ender Pearl để không bao giờ xuyên tường mỏng 1 block / kính / gờ đá!
+   */
+  function tracePearlSegment(px, py, pz, nx, ny, nz) {
+    const segLen = Math.hypot(nx - px, ny - py, nz - pz);
+    const subSteps = Math.max(6, Math.ceil(segLen / 0.22));
+    let lastAirX = px;
+    let lastAirY = py;
+    let lastAirZ = pz;
+    for (let s = 1; s <= subSteps; s++) {
+      const f = s / subSteps;
+      const sx = px + (nx - px) * f;
+      const sy = py + (ny - py) * f;
+      const sz = pz + (nz - pz) * f;
+      const blk = getBlockSafe(bot, Math.floor(sx), Math.floor(sy), Math.floor(sz));
+      if (blk && isSolidBlock(blk)) {
+        return {
+          hit: true,
+          frac: f,
+          hitX: sx,
+          hitY: sy,
+          hitZ: sz,
+          airX: lastAirX,
+          airY: lastAirY,
+          airZ: lastAirZ,
+          hitBlock: blk,
+        };
+      }
+      lastAirX = sx;
+      lastAirY = sy;
+      lastAirZ = sz;
+    }
+    return { hit: false };
+  }
+
   function simulatePearlArc(startPos, yaw, pitch, maxTicks = 55) {
     let x = startPos.x;
     let y = startPos.y + 1.62;
@@ -1699,13 +1781,26 @@ function createPvpSkillsController(bot, deps) {
     let vz = -Math.cos(yaw) * cosP * 1.5;
 
     for (let t = 1; t <= maxTicks; t++) {
-      x += vx;
-      y += vy;
-      z += vz;
-      const blk = getBlockSafe(bot, Math.floor(x), Math.floor(y), Math.floor(z));
-      if (blk && isSolidBlock(blk)) {
-        return { hit: true, hitTick: t, x, y, z, hitBlock: blk };
+      const nx = x + vx;
+      const ny = y + vy;
+      const nz = z + vz;
+      const seg = tracePearlSegment(x, y, z, nx, ny, nz);
+      if (seg.hit) {
+        return {
+          hit: true,
+          hitTick: t - 1 + seg.frac,
+          x: seg.airX,
+          y: seg.airY,
+          z: seg.airZ,
+          hitX: seg.hitX,
+          hitY: seg.hitY,
+          hitZ: seg.hitZ,
+          hitBlock: seg.hitBlock,
+        };
       }
+      x = nx;
+      y = ny;
+      z = nz;
       vx *= 0.99;
       vy = vy * 0.99 - 0.03;
       vz *= 0.99;
@@ -1722,8 +1817,14 @@ function createPvpSkillsController(bot, deps) {
     const bx = Math.floor(sim.x);
     const by = Math.floor(sim.y);
     const bz = Math.floor(sim.z);
+    const atSpot = String(getBlockSafe(bot, bx, by, bz)?.name || '').toLowerCase();
+    if (atSpot.includes('lava') || atSpot === 'fire' || atSpot === 'cactus') return false;
     const above1 = String(getBlockSafe(bot, bx, by + 1, bz)?.name || '').toLowerCase();
     if (above1.includes('lava') || above1 === 'fire') return false;
+    const below1 = String(getBlockSafe(bot, bx, by - 1, bz)?.name || '').toLowerCase();
+    if (below1.includes('lava') || below1 === 'magma_block' || below1 === 'cactus' || below1 === 'fire') {
+      return false;
+    }
     // Nếu tia chưa chạm đất chắc chắn, quét xuống tối đa 6 block xem có nền an toàn (không phải vực/lava) không
     if (!sim.hit) {
       let hasSafeFloor = false;
@@ -1739,12 +1840,18 @@ function createPvpSkillsController(bot, deps) {
       }
       return hasSafeFloor;
     }
+    // Nếu trúng mặt bên của tường/mép đảo, kiểm tra 2 block ngay dưới chân vị trí dịch chuyển để không rơi thẳng xuống lava
+    const bBelow = getBlockSafe(bot, bx, by - 1, bz);
+    if (!bBelow || !isSolidBlock(bBelow)) {
+      const below2 = String(getBlockSafe(bot, bx, by - 2, bz)?.name || '').toLowerCase();
+      if (below2.includes('lava') || below2 === 'fire' || below2 === 'cactus') return false;
+    }
     return true;
   }
 
   /**
-   * Giải góc pitch ném Ender Pearl chính xác để đáp tới (targetX, targetY, targetZ) —
-   * ưu tiên quỹ đạo phẳng/nhanh để tránh câu bổng quá cao dễ trượt hoặc văng ra khỏi khu giao tranh!
+   * Giải góc pitch ném Ender Pearl chính xác theo ĐIỂM CHẠM THỰC TẾ (có raycast sub-step chống xuyên tường 1 block,
+   * hỗ trợ cả ném xuống dốc/chân lẫn ném leo cao/qua đầu, và tinh chỉnh 2 bước thô -> mịn!).
    */
   function solvePearlThrowBallistic(startPos, targetX, targetY, targetZ, opts = {}) {
     if (!startPos) return null;
@@ -1754,68 +1861,69 @@ function createPvpSkillsController(bot, deps) {
     if (horiz < 1.2) return null;
 
     const yaw = Math.atan2(-dx, -dz);
-    const minPitch = opts.minPitch !== undefined ? opts.minPitch : -0.25;
-    const maxPitch = opts.maxPitch !== undefined ? opts.maxPitch : 1.22;
-    const minClearTicks = opts.minClearTicks !== undefined ? opts.minClearTicks : 3;
+    const minPitch = opts.minPitch !== undefined ? opts.minPitch : -1.38;
+    const maxPitch = opts.maxPitch !== undefined ? opts.maxPitch : 1.52;
+    const minClearTicks = opts.minClearTicks !== undefined ? opts.minClearTicks : 2.5;
     const maxError = opts.maxError !== undefined ? opts.maxError : 2.1;
+    const maxTicks = opts.maxTicks !== undefined ? opts.maxTicks : 110;
 
-    let best = null;
-    let bestScore = Infinity;
+    function evalPearlPitch(pitch) {
+      const sim = simulatePearlArc(startPos, yaw, pitch, maxTicks);
+      if (!sim.hit) return null;
+      const err = Math.hypot(sim.x - targetX, sim.y - targetY, sim.z - targetZ);
+      if (sim.hitTick < minClearTicks && err > 1.8) return null;
+      if (!isPearlLandingSpotSafe(sim)) return null;
+      // Phạt nhẹ nếu điểm đáp bị thấp hơn mục tiêu đáng kể (ví dụ đập hông tường dưới mép bục cao)
+      const belowPenalty = Math.max(0, targetY - sim.y - 0.85) * 0.45;
+      // Ưu tiên cú ném phẳng, bay nhanh và sát đích hơn thay vì câu bổng quá cao
+      const arcScore = err + belowPenalty + Math.max(0, pitch) * 0.06 + sim.hitTick * 0.006;
+      return {
+        yaw,
+        pitch,
+        error: err,
+        score: arcScore,
+        landing: { x: sim.x, y: sim.y, z: sim.z },
+        hitTick: sim.hitTick,
+      };
+    }
 
-    for (let pitch = minPitch; pitch <= maxPitch + 1e-6; pitch += 0.035) {
-      let x = startPos.x;
-      let y = startPos.y + 1.62;
-      let z = startPos.z;
-      const cosP = Math.cos(pitch);
-      let vx = -Math.sin(yaw) * cosP * 1.5;
-      let vy = Math.sin(pitch) * 1.5;
-      let vz = -Math.cos(yaw) * cosP * 1.5;
-
-      let blockedEarly = false;
-      let closestErr = Infinity;
-      let closestPos = null;
-      let hitBlock = null;
-      let didHit = false;
-      let hitTick = 60;
-
-      for (let t = 1; t <= 60; t++) {
-        x += vx;
-        y += vy;
-        z += vz;
-        const err = Math.hypot(x - targetX, y - targetY, z - targetZ);
-        if (err < closestErr) {
-          closestErr = err;
-          closestPos = { x, y, z };
-        }
-        const blk = getBlockSafe(bot, Math.floor(x), Math.floor(y), Math.floor(z));
-        if (blk && isSolidBlock(blk)) {
-          didHit = true;
-          hitBlock = blk;
-          hitTick = t;
-          if (t < minClearTicks && err > 2.0) {
-            blockedEarly = true;
-          }
-          break;
-        }
-        vx *= 0.99;
-        vy = vy * 0.99 - 0.03;
-        vz *= 0.99;
+    // Bước 1: Quét thô toàn bộ khoảng góc (step mịn hơn ở góc dốc > 1.15 rad để không lọt mục tiêu trên bục cao!)
+    const topCandidates = [];
+    for (let pitch = minPitch; pitch <= maxPitch + 1e-6; pitch += pitch > 1.15 ? 0.015 : 0.025) {
+      const cand = evalPearlPitch(pitch);
+      if (!cand) continue;
+      const nearIdx = topCandidates.findIndex((c) => Math.abs(c.pitch - cand.pitch) < 0.06);
+      if (nearIdx >= 0) {
+        if (cand.score < topCandidates[nearIdx].score) topCandidates[nearIdx] = cand;
+      } else {
+        topCandidates.push(cand);
+        topCandidates.sort((a, b) => a.score - b.score);
+        if (topCandidates.length > 5) topCandidates.pop();
       }
+    }
 
-      if (blockedEarly || !closestPos) continue;
-      if (!isPearlLandingSpotSafe({ hit: didHit, hitBlock, x: closestPos.x, y: closestPos.y, z: closestPos.z })) {
-        continue;
-      }
-      // Điểm nhỏ hơn tốt hơn: cộng phạt nhẹ với góc quá cao để ưu tiên cú ném phẳng, bay nhanh và chuẩn!
-      const arcScore = closestErr + Math.max(0, pitch) * 0.14 + hitTick * 0.008;
-      if (arcScore < bestScore) {
-        bestScore = arcScore;
-        best = { yaw, pitch, error: closestErr, landing: closestPos, hitTick };
+    if (topCandidates.length === 0) return null;
+
+    // Bước 2: Tinh chỉnh mịn quanh các vùng tốt nhất (step 0.004 rad ≈ 0.23°) để rơi đúng mép bục / chân mục tiêu!
+    let best = topCandidates[0];
+    for (let ci = 0; ci < topCandidates.length; ci++) {
+      const center = topCandidates[ci].pitch;
+      const lo = Math.max(minPitch, center - 0.032);
+      const hi = Math.min(maxPitch, center + 0.032);
+      for (let p = lo; p <= hi + 1e-6; p += 0.004) {
+        const cand = evalPearlPitch(p);
+        if (cand && cand.score < best.score) best = cand;
       }
     }
 
     if (!best || best.error > maxError) return null;
-    return best;
+    return {
+      yaw: best.yaw,
+      pitch: best.pitch,
+      error: best.error,
+      landing: best.landing,
+      hitTick: best.hitTick,
+    };
   }
 
   /**
@@ -1951,10 +2059,11 @@ function createPvpSkillsController(bot, deps) {
     if (!pearl) return false;
 
     const solution = solvePearlThrowBallistic(pos, target.position.x, target.position.y + 0.55, target.position.z, {
-      minPitch: 0.22,
-      maxPitch: 1.24,
-      minClearTicks: 3,
+      minPitch: 0.15,
+      maxPitch: 1.52,
+      minClearTicks: 2.5,
       maxError: 2.2,
+      maxTicks: 110,
     });
     if (!solution) return false;
 
@@ -1987,9 +2096,9 @@ function createPvpSkillsController(bot, deps) {
     const predZ = target.position.z + tvz * estTicks * 0.5;
 
     const solution = solvePearlThrowBallistic(pos, predX, target.position.y + 0.4, predZ, {
-      minPitch: -0.25,
-      maxPitch: 0.72,
-      minClearTicks: 4,
+      minPitch: -1.15,
+      maxPitch: 0.85,
+      minClearTicks: 3,
       maxError: 2.0,
     });
     if (!solution) return false;
@@ -2203,9 +2312,28 @@ function createPvpSkillsController(bot, deps) {
       await waitOnePhysicsTick(55);
       flushServerLookPacket(yaw, pitch);
 
-      if (typeof bot.activateItem === 'function') {
-        bot.activateItem();
-        bot.usingHeldItem = false;
+      const livePosForPlace = bot.entity?.position;
+      const belowBlk = livePosForPlace
+        ? getBlockSafe(bot, Math.floor(livePosForPlace.x), Math.floor(livePosForPlace.y - 0.1), Math.floor(livePosForPlace.z))
+        : null;
+
+      if (chosenBucketName === 'powder_snow_bucket') {
+        // Tuyết bột BẮT BUỘC đặt bằng block_place (SolidBucketItem.useOn) — gọi activateItem() sẽ KHÔNG đặt được tuyết!
+        if (belowBlk && isSolidBlock(belowBlk)) {
+          await placeFaceFastNoHang(belowBlk, new Vec3(0, 1, 0), 120, { forceLook: 'ignore' });
+        } else {
+          return false;
+        }
+      } else {
+        // Xô nước: ưu tiên 1 gói block_place lên khối dưới chân; chỉ fallback activateItem() nếu không có khối đỡ/thất bại
+        let placedWaterOk = false;
+        if (belowBlk && isSolidBlock(belowBlk)) {
+          placedWaterOk = await placeFaceFastNoHang(belowBlk, new Vec3(0, 1, 0), 100, { forceLook: 'ignore' });
+        }
+        if (!placedWaterOk && typeof bot.activateItem === 'function') {
+          bot.activateItem();
+          bot.usingHeldItem = false;
+        }
       }
 
       const livePos = bot.entity?.position;
@@ -2265,7 +2393,10 @@ function createPvpSkillsController(bot, deps) {
     for (let i = 0; i < candidateCells.length; i++) {
       const c = candidateCells[i];
       const feetAtTarget = getBlockSafe(bot, c.x, c.y, c.z);
-      if (feetAtTarget && !isPassableBlock(feetAtTarget)) continue;
+      if (feetAtTarget && (!isPassableBlock(feetAtTarget) || feetAtTarget.name === 'cobweb')) continue;
+      const headAtTarget = getBlockSafe(bot, c.x, c.y + 1, c.z);
+      if (headAtTarget && headAtTarget.name === 'cobweb') continue;
+      if (Math.hypot(c.x + 0.5 - botPos.x, c.z + 0.5 - botPos.z) < 1.35) continue;
       const belowTarget = getBlockSafe(bot, c.x, c.y - 1, c.z);
       if (!belowTarget || !isSolidBlock(belowTarget)) continue;
       const eyeY = botPos.y + (typeof bot.entity?.eyeHeight === 'number' ? bot.entity.eyeHeight : 1.62);
@@ -2437,7 +2568,8 @@ function createPvpSkillsController(bot, deps) {
         const placedViaFace = support
           ? await placeFaceFastNoHang(support.refBlock, support.face, 140, { forceLook: 'ignore' })
           : false;
-        if ((!placedViaFace || bot.heldItem?.name === 'water_bucket') && typeof bot.activateItem === 'function') {
+        // Chỉ fallback activateItem() khi placeFaceFastNoHang thất bại / không có khối đỡ — tránh bấm đúp tự múc ngược nước giữa lúc đang chờ server set_slot!
+        if (!placedViaFace && bot.heldItem?.name === 'water_bucket' && typeof bot.activateItem === 'function') {
           try {
             bot.activateItem();
             bot.usingHeldItem = false;
@@ -3989,7 +4121,7 @@ function createPvpSkillsController(bot, deps) {
    * + giải chính xác góc nâng pitch theo cả trục ngang và trục Y (bắn lên cao / bắn xuống thấp / đón tốc độ mục tiêu 3D)
    * + kiểm tra vật cản trên đường bay để không bắn cắm vào tường/trần trước mặt!
    */
-  function simulateArrowAtPitch(startX, startY, startZ, yaw, pitch, speed, targetHoriz, maxTicks = 45, checkBlocks = false) {
+  function simulateArrowAtPitch(startX, startY, startZ, yaw, pitch, speed, targetHoriz, maxTicks = 45, checkBlocks = false, targetYForVertical = null) {
     let x = startX;
     let y = startY;
     let z = startZ;
@@ -4002,6 +4134,9 @@ function createPvpSkillsController(bot, deps) {
     let prevY = y;
     let prevZ = z;
     let prevH = 0;
+    const targetDist3D =
+      targetYForVertical !== null ? Math.hypot(targetHoriz, targetYForVertical - startY) : targetHoriz;
+
     for (let t = 1; t <= maxTicks; t++) {
       x += vx;
       y += vy;
@@ -4012,28 +4147,33 @@ function createPvpSkillsController(bot, deps) {
 
       const curH = Math.hypot(x - startX, z - startZ);
       if (checkBlocks) {
-        // Mũi tên bay ~3.0-3.15 block/tick -> phải kiểm tra 6 điểm dọc đoạn bay (~0.5 block/bước)
-        // để không bao giờ nhảy xuyên qua tường dày 1 block hoặc trần thấp!
-        const subSteps = 6;
-        const maxCheckH = Math.max(0.35, targetHoriz - 0.65);
+        const segLen = Math.hypot(x - prevX, y - prevY, z - prevZ);
+        const subSteps = Math.max(6, Math.ceil(segLen / 0.35));
+        const maxCheckDist3D = Math.max(0.2, targetDist3D - 0.55);
         for (let s = 1; s <= subSteps; s++) {
           const frac = s / subSteps;
           const sx = prevX + (x - prevX) * frac;
           const sy = prevY + (y - prevY) * frac;
           const sz = prevZ + (z - prevZ) * frac;
-          const subH = prevH + (curH - prevH) * frac;
-          if (subH >= maxCheckH) break;
-          if (subH < 0.35) continue;
-          const blk = getBlockSafe(bot, sx, sy, sz);
+          const subDist3D = Math.hypot(sx - startX, sy - startY, sz - startZ);
+          if (subDist3D >= maxCheckDist3D) break;
+          if (subDist3D < 0.25) continue;
+          const blk = getBlockSafe(bot, Math.floor(sx), Math.floor(sy), Math.floor(sz));
           if (blk && isSolidBlock(blk)) {
             return { blocked: true, ticks: t - 1 + frac, yAtTarget: sy };
           }
         }
       }
-      if (curH >= targetHoriz) {
+      if (curH >= targetHoriz && targetHoriz >= 0.35) {
         const frac = curH > prevH ? (targetHoriz - prevH) / (curH - prevH) : 1;
         const yInterp = prevY + (y - prevY) * frac;
         return { blocked: false, ticks: t - 1 + frac, yAtTarget: yInterp };
+      }
+      if (targetHoriz < 0.35 && targetYForVertical !== null) {
+        const dirY = targetYForVertical - startY;
+        if ((dirY >= 0 && y >= targetYForVertical) || (dirY < 0 && y <= targetYForVertical)) {
+          return { blocked: false, ticks: t, yAtTarget: y };
+        }
       }
       prevX = x;
       prevY = y;
@@ -4041,6 +4181,50 @@ function createPvpSkillsController(bot, deps) {
       prevH = curH;
     }
     return { blocked: false, ticks: maxTicks, yAtTarget: y };
+  }
+
+  function solveArrowPitchToTarget(startX, startY, startZ, yaw, speed, horiz, targetY, minPitch, maxPitch, maxTicks = 45) {
+    // Phương pháp lặp Newton có kẹp cos²(pitch) + chia đôi (bisection) khi đổi dấu -> hội tụ chuẩn cả góc dốc ±85°!
+    const dy = targetY - startY;
+    let pitch = Math.max(minPitch, Math.min(maxPitch, Math.atan2(dy, horiz)));
+    let lo = null;
+    let hi = null;
+    let bestPitch = pitch;
+    let bestErrAbs = Infinity;
+    let bestTicks = Math.max(1, horiz / Math.max(1.5, speed));
+
+    for (let iter = 0; iter < 12; iter++) {
+      const sim = simulateArrowAtPitch(startX, startY, startZ, yaw, pitch, speed, horiz, maxTicks, false);
+      const yErr = targetY - sim.yAtTarget;
+      const errAbs = Math.abs(yErr);
+      if (errAbs < bestErrAbs) {
+        bestErrAbs = errAbs;
+        bestPitch = pitch;
+        bestTicks = sim.ticks;
+      }
+      if (errAbs < 0.03) break;
+
+      if (yErr > 0) {
+        lo = pitch;
+      } else {
+        hi = pitch;
+      }
+
+      if (lo !== null && hi !== null && hi > lo) {
+        pitch = (lo + hi) * 0.5;
+      } else {
+        // Đạo hàm dy/dp ≈ horiz / cos²(pitch) nên bước góc phải nhân cos²(pitch) để không dao động ở góc ±60°..±85°!
+        const cosP = Math.cos(pitch);
+        const sens = Math.max(0.015, cosP * cosP);
+        const rawStep = (yErr / Math.max(0.5, horiz)) * sens * 1.15;
+        const clampedStep = Math.max(-0.22, Math.min(0.22, rawStep));
+        const nextPitch = Math.max(minPitch, Math.min(maxPitch, pitch + clampedStep));
+        if (Math.abs(nextPitch - pitch) < 1e-4) break;
+        pitch = nextPitch;
+      }
+    }
+
+    return { pitch: bestPitch, error: bestErrAbs, ticks: bestTicks };
   }
 
   function computeBallisticAim(pos, target, dist, speed = 3.0) {
@@ -4059,7 +4243,7 @@ function createPvpSkillsController(bot, deps) {
     const targetHeight = typeof target.height === 'number' && target.height > 0.5 ? target.height : 1.8;
     const aimBodyOffset = targetHeight * 0.64; // Ngắm phần ngực (~1.15 block cho người chơi 1.8m)
 
-    // Bước 1: Lặp tinh chỉnh thời gian bay mũi tên (2 vòng) để đón đúng vị trí 3D (X, Y, Z) của mục tiêu đang di chuyển!
+    // Bước 1: Lặp tinh chỉnh thời gian bay mũi tên (3 vòng) để đón đúng vị trí 3D theo trọng lực người chơi thật (g=0.08, drag=0.98)
     let flightTicks = Math.min(28, Math.max(1.5, dist / Math.max(2.0, speed)));
     let leadX = tPos.x;
     let leadY = tPos.y + aimBodyOffset;
@@ -4067,14 +4251,29 @@ function createPvpSkillsController(bot, deps) {
     let pitch = 0;
     let yaw = 0;
 
-    for (let leadIter = 0; leadIter < 2; leadIter++) {
-      const effTicks = Math.min(20, flightTicks);
-      // Giảm nhẹ hệ số đón ở cự ly xa (> 14 block) để tránh bắn vọt qua trước người chơi hay đảo hướng
-      const horizLeadFactor = dist > 14 ? 0.72 : 0.82;
+    for (let leadIter = 0; leadIter < 3; leadIter++) {
+      const effTicks = Math.min(22, flightTicks);
+      const horizLeadFactor = dist > 14 ? 0.80 : 0.88;
       leadX = tPos.x + tvx * effTicks * horizLeadFactor;
-      const predDeltaY = targetGrounded ? 0 : tvy * effTicks * 0.65 - 0.04 * effTicks * effTicks * 0.25;
-      leadY = Math.max(tPos.y + 0.5, tPos.y + aimBodyOffset + predDeltaY);
       leadZ = tPos.z + tvz * effTicks * horizLeadFactor;
+
+      let predDeltaY = 0;
+      if (!targetGrounded) {
+        let vySim = tvy;
+        let dySim = 0;
+        const steps = Math.max(1, Math.round(effTicks));
+        for (let k = 0; k < steps; k++) {
+          dySim += vySim;
+          vySim = (vySim - 0.08) * 0.98;
+          const blkUnder = getBlockSafe(bot, Math.floor(leadX), Math.floor(tPos.y + dySim - 0.05), Math.floor(leadZ));
+          if (blkUnder && isSolidBlock(blkUnder) && vySim < 0) {
+            dySim = Math.floor(tPos.y + dySim - 0.05) + 1.0 - tPos.y;
+            break;
+          }
+        }
+        predDeltaY = dySim * 0.9;
+      }
+      leadY = tPos.y + aimBodyOffset + predDeltaY;
 
       const dx = leadX - startX;
       const dy = leadY - startY;
@@ -4082,31 +4281,79 @@ function createPvpSkillsController(bot, deps) {
       const horiz = Math.hypot(dx, dz);
       yaw = horiz < 0.05 && bot.entity ? bot.entity.yaw : Math.atan2(-dx, -dz);
 
-      // Trường hợp bắn gần như thẳng đứng lên trên / xuống dưới (trục Y chiếm ưu thế!)
-      if (horiz < 0.55) {
+      if (horiz < 0.35) {
         pitch = Math.max(-1.52, Math.min(1.52, Math.atan2(dy, Math.max(0.08, horiz))));
         flightTicks = Math.abs(dy) / Math.max(2.0, speed);
         break;
       }
 
-      // Bước 2: Giải chính xác góc nâng pitch bằng phương pháp lặp tuyến tính (5 vòng -> sai số < 0.03 block!)
-      pitch = Math.max(-1.45, Math.min(1.45, Math.atan2(dy, horiz)));
-      for (let iter = 0; iter < 5; iter++) {
-        const sim = simulateArrowAtPitch(startX, startY, startZ, yaw, pitch, speed, horiz, 42, false);
-        flightTicks = sim.ticks;
-        const yErr = leadY - sim.yAtTarget;
-        if (Math.abs(yErr) < 0.035) break;
-        const dp = Math.atan2(yErr, horiz) * 0.92;
-        pitch = Math.max(-1.48, Math.min(1.48, pitch + dp));
+      const solved = solveArrowPitchToTarget(startX, startY, startZ, yaw, speed, horiz, leadY, -1.5, 1.5, 48);
+      pitch = solved.pitch;
+      flightTicks = solved.ticks;
+
+      // Nếu góc thấp chưa đủ tầm (ví dụ mục tiêu trên cao / quá xa), thử dò nhanh nhánh góc cao hơn
+      if (solved.error > 0.35) {
+        let bestHi = solved;
+        for (let pScan = Math.max(-1.4, solved.pitch + 0.08); pScan <= 1.48; pScan += 0.08) {
+          const simS = simulateArrowAtPitch(startX, startY, startZ, yaw, pScan, speed, horiz, 52, false);
+          const e = Math.abs(leadY - simS.yAtTarget);
+          if (e < bestHi.error) {
+            bestHi = { pitch: pScan, error: e, ticks: simS.ticks };
+          }
+        }
+        if (bestHi.error < solved.error) {
+          const refined = solveArrowPitchToTarget(
+            startX,
+            startY,
+            startZ,
+            yaw,
+            speed,
+            horiz,
+            leadY,
+            Math.max(-1.5, bestHi.pitch - 0.12),
+            Math.min(1.5, bestHi.pitch + 0.12),
+            52
+          );
+          pitch = refined.pitch;
+          flightTicks = refined.ticks;
+        }
       }
     }
 
-    // Bước 3: Kiểm tra đường đạn có bị tường/trần/tán cây chắn ngang hay không
+    // Bước 2: Kiểm tra vật cản dọc toàn bộ đường đạn (kể cả góc gần thẳng đứng!)
     const finalHoriz = Math.hypot(leadX - startX, leadZ - startZ);
-    const arcCheck =
-      finalHoriz >= 1.2
-        ? simulateArrowAtPitch(startX, startY, startZ, yaw, pitch, speed, finalHoriz, 42, true)
-        : { blocked: false, ticks: flightTicks };
+    const arcCheck = simulateArrowAtPitch(startX, startY, startZ, yaw, pitch, speed, finalHoriz, 52, true, leadY);
+
+    // Bước 3: Nếu đường bắn trực tiếp bị tường thấp / bờ gờ chắn và cự ly >= 3 block -> thử nhánh cầu vồng cao!
+    if (arcCheck.blocked && finalHoriz >= 3.0) {
+      const loLob = Math.max(0.28, pitch + 0.12);
+      for (let pLob = loLob; pLob <= 1.44; pLob += 0.05) {
+        const simLob = simulateArrowAtPitch(startX, startY, startZ, yaw, pLob, speed, finalHoriz, 65, true, leadY);
+        if (!simLob.blocked && Math.abs(leadY - simLob.yAtTarget) <= 0.95) {
+          const refinedLob = solveArrowPitchToTarget(
+            startX,
+            startY,
+            startZ,
+            yaw,
+            speed,
+            finalHoriz,
+            leadY,
+            Math.max(loLob - 0.04, pLob - 0.08),
+            Math.min(1.48, pLob + 0.08),
+            65
+          );
+          const verifyLob = simulateArrowAtPitch(startX, startY, startZ, yaw, refinedLob.pitch, speed, finalHoriz, 65, true, leadY);
+          if (!verifyLob.blocked && refinedLob.error <= 0.55) {
+            return {
+              yaw,
+              pitch: refinedLob.pitch,
+              flightTicks: verifyLob.ticks,
+              arcClear: true,
+            };
+          }
+        }
+      }
+    }
 
     return {
       yaw,
@@ -5806,6 +6053,7 @@ function createPvpSkillsController(bot, deps) {
     preArmEquipBusy = false;
     lastPreArmAt = 0;
     mlgBurstCount = 0;
+    lastWaterPlaceSent = null;
     mlgPreArmed = false;
     maceSwapActive = false;
     windBounceBusy = false;

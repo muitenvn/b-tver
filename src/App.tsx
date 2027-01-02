@@ -254,12 +254,14 @@ function SwitchItem({
         <span
           aria-hidden="true"
           className={`relative h-[26px] w-[46px] shrink-0 rounded-[8px] transition-colors ${
-            checked ? 'bg-[#8fe388]' : 'bg-[#56605c]'
+            checked ? 'bg-[#8fe388] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)]' : 'bg-[#56605c]'
           }`}
         >
           <span
-            className={`absolute top-[3px] h-[20px] w-[20px] rounded-[6px] transition-[left] duration-150 ${
-              checked ? 'left-[23px] bg-[#08200f]' : 'left-[3px] bg-white'
+            className={`absolute top-[3px] left-[3px] h-[20px] w-[20px] rounded-[6px] transition-transform duration-150 ${
+              checked
+                ? 'translate-x-[20px] bg-[#08200f]'
+                : 'translate-x-0 bg-white shadow-[0_1px_2px_rgba(0,0,0,0.35)]'
             }`}
           />
         </span>
@@ -658,9 +660,9 @@ export default function App() {
                 onKeyDown={handleStopKeyDown}
                 onKeyUp={handleStopKeyUp}
                 onContextMenu={(e) => e.preventDefault()}
-                className={`tc-hold-btn ${
+                className={`tc-hold-btn tc-press ${
                   holdingStop ? 'holding' : ''
-                } relative inline-flex min-h-[44px] min-w-[108px] cursor-pointer select-none touch-none items-center justify-center overflow-hidden rounded-[15px] border border-[#8a4a4d] bg-[#3a2426] px-4 text-[13.5px] font-semibold text-[#ffaaa4] transition-colors hover:border-[#ff8f88] disabled:cursor-not-allowed disabled:opacity-50 min-[901px]:min-h-[50px] min-[901px]:min-w-[140px]`}
+                } relative inline-flex min-h-[44px] min-w-[108px] cursor-pointer select-none touch-none items-center justify-center overflow-hidden rounded-[15px] border border-[#8a4a4d] bg-[#3a2426]/90 px-4 text-[13.5px] font-semibold text-[#ffaaa4] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)] hover:border-[#ff8f88] disabled:cursor-not-allowed disabled:opacity-50 min-[901px]:min-h-[50px] min-[901px]:min-w-[140px]`}
               >
                 <span
                   aria-hidden="true"
@@ -682,7 +684,7 @@ export default function App() {
                 type="button"
                 disabled={startBusy || stopBusy}
                 onClick={() => void handleStartBot()}
-                className="inline-flex min-h-[44px] min-w-[108px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[15px] bg-[#8fe388] px-5 text-[14px] font-semibold text-[#0b2b1a] transition-colors hover:bg-[#a1ec9b] disabled:cursor-not-allowed disabled:opacity-50 min-[901px]:min-h-[50px] min-[901px]:min-w-[140px]"
+                className="tc-glass-accent tc-press inline-flex min-h-[44px] min-w-[108px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[15px] px-5 text-[14px] font-semibold text-[#0b2b1a] hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50 min-[901px]:min-h-[50px] min-[901px]:min-w-[140px]"
               >
                 {startBusy ? (
                   <Loader2 className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -707,7 +709,8 @@ export default function App() {
             ariaLabel="Chọn màn hình"
             size="nav"
             roleType="navigation"
-            bgClassName="bg-[#15201b]"
+            bgClassName="tc-glass-nav"
+            frosted
           />
         </nav>
 
@@ -765,7 +768,7 @@ export default function App() {
               <div className="grid grid-cols-1 items-start gap-3.5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
                 {/* Cột trái: Máy chủ, Thời gian treo, An toàn */}
                 <div className="flex flex-col gap-3.5">
-                  <section className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-4 sm:p-[18px]">
+                  <section className="tc-glass rounded-[20px] border border-[#263a30] p-4 sm:p-[18px]">
                     <div className="flex items-center justify-between gap-2">
                       <h2 className="text-[16px] font-semibold text-[#edf6f0]">Máy chủ</h2>
                       <button
@@ -828,9 +831,9 @@ export default function App() {
                               type="button"
                               aria-pressed={active}
                               onClick={() => updateBotField('version', ver)}
-                              className={`min-h-[40px] cursor-pointer rounded-[11px] font-mono text-[13px] tabular-nums transition-colors ${
+                              className={`tc-press min-h-[40px] cursor-pointer rounded-[11px] font-mono text-[13px] tabular-nums ${
                                 active
-                                  ? 'bg-[#8fe388] font-semibold text-[#08200f]'
+                                  ? 'tc-glass-accent font-semibold text-[#08200f]'
                                   : 'bg-transparent font-medium text-[#edf6f0] hover:bg-[#1f2e27]'
                               }`}
                             >
@@ -842,7 +845,7 @@ export default function App() {
                     </div>
                   </section>
 
-                  <section className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-4 sm:p-[18px]">
+                  <section className="tc-glass rounded-[20px] border border-[#263a30] p-4 sm:p-[18px]">
                     <div className="flex items-baseline justify-between gap-2">
                       <h2 className="text-[16px] font-semibold text-[#edf6f0]">Thời gian treo</h2>
                       <span className="font-mono text-[24px] leading-none text-[#8fe388]">
@@ -859,9 +862,9 @@ export default function App() {
                             type="button"
                             aria-pressed={active}
                             onClick={() => updateBotField('play_minutes', preset.value)}
-                            className={`min-h-[40px] cursor-pointer rounded-[11px] px-1 text-[13px] transition-colors ${
+                            className={`tc-press min-h-[40px] cursor-pointer rounded-[11px] px-1 text-[13px] ${
                               active
-                                ? 'bg-[#8fe388] font-semibold text-[#08200f]'
+                                ? 'tc-glass-accent font-semibold text-[#08200f]'
                                 : 'bg-transparent font-medium text-[#edf6f0] hover:bg-[#1f2e27]'
                             }`}
                           >
@@ -890,7 +893,7 @@ export default function App() {
                     </div>
                   </section>
 
-                  <section className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-4 sm:p-[18px]">
+                  <section className="tc-glass rounded-[20px] border border-[#263a30] p-4 sm:p-[18px]">
                     <details>
                       <summary className="flex min-h-[28px] cursor-pointer list-none items-center gap-2 text-[14px] font-semibold text-[#edf6f0]">
                         <span>An toàn khi treo bot</span>
@@ -907,7 +910,7 @@ export default function App() {
 
                 {/* Cột phải: 3 nhóm công tắc đúng thứ tự, icon và nội dung ảnh mẫu */}
                 <div className="flex flex-col gap-3.5">
-                  <section className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-4 sm:p-[18px]">
+                  <section className="tc-glass rounded-[20px] border border-[#263a30] p-4 sm:p-[18px]">
                     <h2 className="mb-1 text-[16px] font-semibold text-[#edf6f0]">Khi treo máy</h2>
                     <SwitchItem
                       id="sw-attack"
@@ -968,7 +971,7 @@ export default function App() {
                     />
                   </section>
 
-                  <section className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-4 sm:p-[18px]">
+                  <section className="tc-glass rounded-[20px] border border-[#263a30] p-4 sm:p-[18px]">
                     <h2 className="mb-1 text-[16px] font-semibold text-[#edf6f0]">Sinh tồn</h2>
                     <SwitchItem
                       id="sw-mob"
@@ -988,7 +991,7 @@ export default function App() {
                     />
                   </section>
 
-                  <section className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-4 sm:p-[18px]">
+                  <section className="tc-glass rounded-[20px] border border-[#263a30] p-4 sm:p-[18px]">
                     <h2 className="mb-1 text-[16px] font-semibold text-[#edf6f0]">
                       Điều khiển và tên bot
                     </h2>
@@ -1046,7 +1049,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setPreviewName(generatePreviewUsername())}
-                            className="min-h-[38px] cursor-pointer rounded-[11px] bg-[#1f2e27] px-3.5 text-[13px] font-medium text-[#edf6f0] transition-colors hover:border-[#8fe388]"
+                            className="tc-glass-btn min-h-[38px] cursor-pointer rounded-[11px] border px-3.5 text-[13px] font-medium text-[#edf6f0]"
                           >
                             Đổi ví dụ
                           </button>
@@ -1078,7 +1081,7 @@ export default function App() {
           ) : null}
 
           {activeView === 'history' ? (
-            <section className="max-w-[720px] rounded-[20px] border border-[#263a30] bg-[#15201b] p-4 sm:p-[18px]">
+            <section className="tc-glass max-w-[720px] rounded-[20px] border border-[#263a30] p-4 sm:p-[18px]">
               <h2 className="mb-1 text-[16px] font-semibold text-[#edf6f0]">Các phiên đã chạy</h2>
 
               {history.length === 0 ? (
@@ -1126,15 +1129,20 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed top-3 left-1/2 z-50 w-[min(420px,calc(100%-24px))] -translate-x-1/2 rounded-[14px] border px-4 py-2.5 text-[13px] font-medium lg:top-auto lg:right-5 lg:bottom-5 lg:left-auto lg:w-auto lg:max-w-[380px] lg:translate-x-0 ${
-            toast.type === 'success'
-              ? 'border-[#3f6b49] bg-[#16281c] text-[#b9f3b4]'
-              : toast.type === 'error'
-                ? 'border-[#5a2f2c] bg-[#2a1716] text-[#ffb0ac]'
-                : 'border-[#263a30] bg-[#1f2e27] text-[#edf6f0]'
-          }`}
+          className="fixed top-3 left-1/2 z-50 w-[min(420px,calc(100%-24px))] -translate-x-1/2 lg:top-auto lg:right-5 lg:bottom-5 lg:left-auto lg:w-auto lg:max-w-[380px] lg:translate-x-0"
         >
-          {toast.message}
+          <div
+            key={toast.id}
+            className={`tc-glass-toast tc-toast-in rounded-[14px] border px-4 py-2.5 text-[13px] font-medium ${
+              toast.type === 'success'
+                ? 'border-[#477a54] bg-[#16281c]/88 text-[#b9f3b4]'
+                : toast.type === 'error'
+                  ? 'border-[#7a3f3b] bg-[#2a1716]/90 text-[#ffb0ac]'
+                  : 'border-[#335041] bg-[#1f2e27]/88 text-[#edf6f0]'
+            }`}
+          >
+            {toast.message}
+          </div>
         </div>
       ) : null}
     </div>

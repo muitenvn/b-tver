@@ -280,7 +280,7 @@ export const BotMap2D = memo(function BotMap2D({ map, statusKind }: BotMap2DProp
   return (
     <section
       id="map2d"
-      className="rounded-[20px] border border-[#263a30] bg-[#15201b] p-2.5 sm:p-3"
+      className="tc-glass rounded-[20px] border border-[#263a30] p-2.5 sm:p-3"
       aria-labelledby="map2d-heading"
     >
       <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5 pb-2.5">
@@ -328,7 +328,7 @@ export const BotMap2D = memo(function BotMap2D({ map, statusKind }: BotMap2DProp
                 onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
                 disabled={zoomIdx === 0}
                 aria-label="Phóng to bản đồ"
-                className="flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-[11px] border border-[#263a30] bg-[#0a100d]/90 text-[#edf6f0] transition-colors hover:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-40"
+                className="tc-glass-btn flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-[11px] border border-[#263a30] text-[#edf6f0] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Plus className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -337,7 +337,7 @@ export const BotMap2D = memo(function BotMap2D({ map, statusKind }: BotMap2DProp
                 onClick={() => setZoomIdx((i) => Math.min(ZOOM_RADII.length - 1, i + 1))}
                 disabled={zoomIdx === ZOOM_RADII.length - 1}
                 aria-label="Thu nhỏ bản đồ"
-                className="flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-[11px] border border-[#263a30] bg-[#0a100d]/90 text-[#edf6f0] transition-colors hover:border-[#8fe388] disabled:cursor-not-allowed disabled:opacity-40"
+                className="tc-glass-btn flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-[11px] border border-[#263a30] text-[#edf6f0] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Minus className="h-4 w-4" aria-hidden="true" />
               </button>

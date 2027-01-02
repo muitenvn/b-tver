@@ -33,6 +33,9 @@
     margin: 0;
     min-height: 100vh;
     background-color: var(--tc-bg);
+    background-image:
+      radial-gradient(640px 380px at 14% -4%, rgba(62, 148, 92, 0.16), transparent 68%),
+      radial-gradient(560px 360px at 88% 8%, rgba(44, 128, 118, 0.13), transparent 70%);
     color: var(--tc-ink);
     overflow-x: hidden;
   }
@@ -46,26 +49,164 @@
   }
 }
 
-/* Hiệu ứng "kính lỏng nhẹ" (chỉ dùng transform + opacity + viền sáng mỏng, không blur nặng để mượt trên mobile) */
-.tc-lens {
+/* Kính lỏng siêu nhẹ: thuần gradient 1 lớp + viền sáng mỏng (KHÔNG blur, KHÔNG bóng nặng để 60-120fps trên mobile) */
+.tc-glass {
   background: linear-gradient(
     180deg,
-    rgba(143, 227, 136, 0.22) 0%,
-    rgba(31, 58, 41, 0.9) 100%
+    rgba(29, 44, 37, 0.94) 0%,
+    rgba(20, 31, 26, 0.97) 100%
   );
-  border: 1px solid #477a54;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  transition:
-    transform 260ms cubic-bezier(0.28, 1.18, 0.45, 1),
-    width 260ms cubic-bezier(0.28, 1.18, 0.45, 1);
-  will-change: transform, width;
+  border-color: rgba(143, 227, 136, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
 }
 
-/* Chuyển tab / trang: lướt ngang nhẹ một lần, không lặp vô hạn */
+/* Thanh điều hướng nổi: lớp nền kính mờ (backdrop-filter) cô lập thành layer GPU riêng để không vẽ lại khi kéo con trượt */
+.tc-glass-nav {
+  background: transparent;
+  border-color: rgba(168, 240, 178, 0.24);
+  box-shadow:
+    0 6px 16px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  contain: layout style;
+}
+
+.tc-nav-backdrop {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(24, 38, 31, 0.8) 0%,
+    rgba(11, 19, 15, 0.88) 100%
+  );
+  -webkit-backdrop-filter: blur(10px) saturate(1.25);
+  backdrop-filter: blur(10px) saturate(1.25);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -1px 0 rgba(143, 227, 136, 0.08);
+  transform: translateZ(0);
+  contain: strict;
+}
+
+.tc-glass-toast {
+  background: rgba(16, 26, 21, 0.92);
+  -webkit-backdrop-filter: blur(6px) saturate(1.15);
+  backdrop-filter: blur(6px) saturate(1.15);
+  box-shadow:
+    0 6px 16px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+/* Phản hồi nhấn điều khiển mượt (chỉ transform + opacity + màu) */
+.tc-press {
+  transition:
+    transform 100ms ease-out,
+    border-color 120ms ease,
+    opacity 120ms ease;
+}
+.tc-press:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.tc-glass-btn {
+  background: linear-gradient(
+    180deg,
+    rgba(40, 60, 50, 0.92) 0%,
+    rgba(28, 42, 35, 0.96) 100%
+  );
+  border-color: rgba(143, 227, 136, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  transition:
+    transform 100ms ease-out,
+    border-color 120ms ease,
+    opacity 120ms ease;
+}
+.tc-glass-btn:hover:not(:disabled) {
+  border-color: rgba(143, 227, 136, 0.48);
+}
+.tc-glass-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.tc-glass-btn-danger:hover:not(:disabled) {
+  border-color: rgba(255, 143, 136, 0.65);
+}
+
+.tc-glass-accent {
+  background: linear-gradient(180deg, #9ef097 0%, #7dd677 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38);
+}
+
+/* Viên kính lỏng LiveGlass tối ưu: chỉ animate duy nhất transform (KHÔNG transition box-shadow/background để khỏi repaint lúc bấm/thả) */
+.tc-lens {
+  position: absolute;
+  z-index: 1;
+  background: linear-gradient(
+    180deg,
+    rgba(196, 252, 198, 0.24) 0%,
+    rgba(116, 206, 138, 0.18) 44%,
+    rgba(36, 78, 52, 0.62) 100%
+  );
+  border: 1px solid rgba(182, 244, 188, 0.44);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    inset 0 -1px 0 rgba(120, 232, 160, 0.2),
+    0 2px 6px rgba(0, 0, 0, 0.24);
+  transform-origin: left center;
+  transition: transform 230ms cubic-bezier(0.22, 1.14, 0.36, 1);
+  will-change: transform;
+  contain: layout style;
+}
+
+/* Khi nhấn giữ hoặc đang vuốt ngang: đổi tức thì sang giọt kính trong suốt sáng nét (0 frame repaint trung gian) */
+.tc-lens-pressed,
+.tc-lens-dragging {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.26) 0%,
+    rgba(176, 248, 206, 0.12) 48%,
+    rgba(96, 214, 174, 0.16) 78%,
+    rgba(214, 255, 224, 0.22) 100%
+  );
+  border-color: rgba(224, 255, 230, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.68),
+    inset 0 -1px 0 rgba(168, 248, 216, 0.38),
+    0 4px 10px rgba(0, 0, 0, 0.3);
+}
+
+.tc-lens-dragging {
+  transition: none !important;
+}
+
+/* Đổi màu + phóng nhẹ chữ/biểu tượng dưới giọt kính khi đang giữ/kéo (thuần GPU transform + không re-render React) */
+.tc-tab-btn {
+  transition:
+    color 90ms ease,
+    transform 150ms cubic-bezier(0.22, 1.12, 0.36, 1);
+}
+.tc-tab-btn[data-active='true'] {
+  color: #a6f5a4;
+  font-weight: 600;
+}
+.tc-tab-btn[data-active='false'] {
+  color: #9bb3a6;
+}
+.tc-tab-btn[data-active='false']:hover {
+  color: #edf6f0;
+}
+.tc-tabs-active .tc-tab-btn[data-active='true'] {
+  color: #f4fff6;
+  transform: scale(1.05);
+}
+
+/* Chuyển tab / trang: trượt ngang thuần túy mượt mà (không nhảy lên xuống, không lặp vô hạn) */
 @keyframes tc-slide-in-right {
   from {
-    opacity: 0;
-    transform: translate3d(14px, 0, 0);
+    opacity: 0.35;
+    transform: translate3d(16px, 0, 0);
   }
   to {
     opacity: 1;
@@ -75,8 +216,19 @@
 
 @keyframes tc-slide-in-left {
   from {
+    opacity: 0.35;
+    transform: translate3d(-16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes tc-toast-pop {
+  from {
     opacity: 0;
-    transform: translate3d(-14px, 0, 0);
+    transform: translate3d(0, 6px, 0);
   }
   to {
     opacity: 1;
@@ -85,11 +237,15 @@
 }
 
 .tc-slide-right {
-  animation: tc-slide-in-right 220ms cubic-bezier(0.22, 0.85, 0.32, 1) both;
+  animation: tc-slide-in-right 200ms cubic-bezier(0.22, 0.88, 0.32, 1) both;
 }
 
 .tc-slide-left {
-  animation: tc-slide-in-left 220ms cubic-bezier(0.22, 0.85, 0.32, 1) both;
+  animation: tc-slide-in-left 200ms cubic-bezier(0.22, 0.88, 0.32, 1) both;
+}
+
+.tc-toast-in {
+  animation: tc-toast-pop 160ms ease-out both;
 }
 
 /* Giữ 1,2s để tắt bot: thanh tiến độ đỏ chạy mượt bằng transform */
@@ -123,10 +279,26 @@
   border-radius: 999px;
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  .tc-glass,
+  .tc-glass-nav,
+  .tc-nav-backdrop,
+  .tc-glass-toast,
+  .tc-glass-btn {
+    background: #15201b !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tc-lens,
+  .tc-tab-btn,
+  .tc-press,
+  .tc-glass-btn,
   .tc-slide-right,
-  .tc-slide-left {
+  .tc-slide-left,
+  .tc-toast-in {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }

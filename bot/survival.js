@@ -1415,6 +1415,11 @@ function createSurvivalController(bot, deps) {
   let steerLastX = 0;
   let steerLastZ = 0;
   let lastSteerCarveAt = 0;
+  // Ghi nhớ hướng cua vòng khi gặp tường/góc để tránh lắc trái-phải liên tục tại chỗ
+  let steerLastChosenYaw = null;
+  let steerLastSide = 0;
+  let steerLastTurnAt = 0;
+  let steerWallHoldUntil = 0;
 
   function clearChasePath() {
     chasePath = [];
@@ -2318,14 +2323,16 @@ function createSurvivalController(bot, deps) {
   // ---------------------------------------------------------------------------
   // Lái địa hình 3D toàn vòng 360° trong chiến đấu (KHÔNG đâm cây/kẹt góc, KHÔNG ép openSky!)
   // ---------------------------------------------------------------------------
-  function steerTowardYaw3D(desiredYaw, allowSprint = false, overrideLook = true, allowCarve = false) {
+  function steerTowardYaw3D(desiredYaw, allowSprint = false, overrideLook = true, allowCarve = false, opts = null) {
     if (!bot.entity || !bot.entity.position) return false;
     const pos = bot.entity.position;
     const now = Date.now();
+    const avoidPos = opts && opts.avoidPos ? opts.avoidPos : null;
+    const zigzagOffset = opts && typeof opts.zigzagOffset === 'number' ? opts.zigzagOffset : 0;
 
     // Khi đang dưới nước: KHÔNG dùng kiểm tra đi bộ trên cạn (vì mọi hướng nước đều bị chặn khiến bot đứng im chết đuối!)
     if (getWaterStatus(pos).inWater) {
-      return swimTowardYaw(pos, desiredYaw, allowSprint, overrideLook);
+      return swimTowardYaw(pos, normalizeAngle(desiredYaw + zigzagOffset), allowSprint, overrideLook);
     }
 
     if (steerProgressAt === 0) {
@@ -2345,46 +2352,95 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // Quét ĐỦ 360° nhưng cắt sớm ngay khi hướng thẳng 0° hoàn toàn phẳng 3 bước (tiết kiệm >90% probe trên địa hình thoáng, kết quả toán học giống hệt!)
+    // Quét ĐỦ 360°; thoáng đường thì cắt sớm ở 0° (0 chi phí thêm), gặp tường/góc mới mở rộng bước dò thứ 4 & giữ hướng cua vòng
     const offsetsDeg = [0, 24, -24, 50, -50, 82, -82, 115, -115, 148, -148, 180];
+    const hasMomentum = steerLastChosenYaw !== null && now - steerLastTurnAt < 1400;
+    const avoidBonusMax = avoidPos ? 40 : 0;
+    const maxBonus = (hasMomentum ? 36 : 0) + avoidBonusMax;
+    let curAvoidDist = 0;
+    if (avoidPos) {
+      curAvoidDist = Math.hypot(pos.x - avoidPos.x, pos.z - avoidPos.z);
+    }
+
+    let straightClear = false;
     let best = null;
 
     for (let i = 0; i < offsetsDeg.length; i++) {
-      const absOff = Math.abs(offsetsDeg[i]);
-      const maxPossibleScore = 72 - absOff * 0.42;
-      if (best && maxPossibleScore <= best.score) break;
+      const off = offsetsDeg[i];
+      const absOff = Math.abs(off);
+      const maxPossibleScore = 90 + maxBonus - absOff * 0.42;
+      if (i > 0 && best && maxPossibleScore <= best.score) break;
 
-      const yaw = normalizeAngle(desiredYaw + (offsetsDeg[i] * Math.PI) / 180);
+      const yaw = normalizeAngle(desiredYaw + (off * Math.PI) / 180);
       const fx = -Math.sin(yaw);
       const fz = -Math.cos(yaw);
       let simY = Math.floor(pos.y + 0.15);
       let score = -absOff * 0.42;
       let firstKind = 'flat';
       let steps = 0;
+      const maxSteps = i === 0 || !straightClear ? 4 : 3;
 
-      for (let s = 0; s < 3; s++) {
-        const dist = s === 0 ? 0.9 : s === 1 ? 1.85 : 2.8;
+      for (let s = 0; s < maxSteps; s++) {
+        const dist = s === 0 ? 0.9 : s === 1 ? 1.85 : s === 2 ? 2.8 : 3.9;
         const tx = pos.x + fx * dist;
         const tz = pos.z + fz * dist;
         const col = probeColumn3D(bot, tx, simY, tz);
         if (s === 0) firstKind = col.kind;
 
+        // Kiểm tra bề rộng vai hitbox (±0.28) ở bước đầu để không kẹt vai vào góc tường/cột 1x1
+        if (
+          s === 0 &&
+          col.kind !== 'hazard' &&
+          col.kind !== 'blocked' &&
+          col.kind !== 'deep_drop' &&
+          col.kind !== 'water' &&
+          typeof getBlockSafe === 'function'
+        ) {
+          const perpX = -fz;
+          const perpZ = fx;
+          const shDist = 0.52;
+          const baseY = Math.floor(pos.y + 0.15);
+          let shoulderHit = false;
+          for (const sideSign of [-1, 1]) {
+            const sx = pos.x + fx * shDist + perpX * 0.28 * sideSign;
+            const sz = pos.z + fz * shDist + perpZ * 0.28 * sideSign;
+            const bHead = getBlockSafe(bot, sx, baseY + 1, sz);
+            const bFeet = getBlockSafe(bot, sx, baseY, sz);
+            if (isSolidBlock(bHead) || (col.kind === 'flat' && isSolidBlock(bFeet))) {
+              shoulderHit = true;
+              break;
+            }
+          }
+          if (shoulderHit) {
+            firstKind = 'blocked';
+            score = -220;
+            steps = 0;
+            break;
+          }
+        }
+
         if (col.kind === 'hazard') {
-          score = -1000;
-          steps = 0;
+          if (s < 3) {
+            score = -1000;
+            steps = 0;
+          } else {
+            score -= 30;
+          }
           break;
         }
         if (col.kind === 'blocked' || col.kind === 'deep_drop' || col.kind === 'water') {
           if (s === 0) {
             score = -500;
             steps = 0;
-          } else {
+          } else if (s < 3) {
             score -= (3 - s) * 18;
+          } else {
+            score -= 8;
           }
           break;
         }
         steps++;
-        score += 24;
+        score += s < 3 ? 24 : 18;
 
         if (col.kind === 'step_up') score -= 3;
         if (col.kind === 'step_down') score -= 6;
@@ -2392,9 +2448,73 @@ function createSurvivalController(bot, deps) {
         simY = col.nextY;
       }
 
+      if (i === 0) {
+        straightClear = avoidPos ? steps >= 4 : steps >= 3;
+        if (straightClear && now >= steerWallHoldUntil) {
+          steerLastSide = 0;
+          // Chỉ lắc zig-zag khi đường thẳng thật sự thoáng và không đang ôm cua quanh tường
+          if (zigzagOffset !== 0) {
+            const zigYaw = normalizeAngle(desiredYaw + zigzagOffset);
+            const zfx = -Math.sin(zigYaw);
+            const zfz = -Math.cos(zigYaw);
+            let zSimY = Math.floor(pos.y + 0.15);
+            let zigOk = true;
+            for (let s = 0; s < 2; s++) {
+              const zd = s === 0 ? 0.95 : 1.95;
+              const zCol = probeColumn3D(bot, pos.x + zfx * zd, zSimY, pos.z + zfz * zd);
+              if (
+                zCol.kind === 'hazard' ||
+                zCol.kind === 'blocked' ||
+                zCol.kind === 'deep_drop' ||
+                zCol.kind === 'water'
+              ) {
+                zigOk = false;
+                break;
+              }
+              zSimY = zCol.nextY;
+            }
+            if (zigOk) {
+              steerLastChosenYaw = zigYaw;
+              steerLastTurnAt = now;
+              const zFirst = probeColumn3D(bot, pos.x + zfx * 0.9, Math.floor(pos.y + 0.15), pos.z + zfz * 0.9).kind;
+              if (overrideLook) setLookTarget(zigYaw, zFirst === 'step_up' ? -0.18 : 0.02);
+              applyNonStopMovement(pos, zigYaw, zFirst, allowSprint, false);
+              return true;
+            }
+          }
+          steerLastChosenYaw = yaw;
+          steerLastTurnAt = now;
+          if (overrideLook) setLookTarget(yaw, firstKind === 'step_up' ? -0.18 : 0.02);
+          applyNonStopMovement(pos, yaw, firstKind, allowSprint, false);
+          return true;
+        }
+        if (!straightClear) {
+          steerWallHoldUntil = now + 750;
+        }
+      }
+
+      if (steps > 0) {
+        let rushingThreat = false;
+        if (avoidPos && curAvoidDist > 0.2 && curAvoidDist < 14) {
+          const lookDist = Math.min(3.0, steps * 0.9);
+          const nextDist = Math.hypot(pos.x + fx * lookDist - avoidPos.x, pos.z + fz * lookDist - avoidPos.z);
+          const delta = nextDist - curAvoidDist;
+          rushingThreat = delta < -1.1 || (curAvoidDist < 2.6 && delta < -0.15);
+          if (delta < 0) score += delta * 26;
+          else score += Math.min(20, delta * 8);
+        }
+        if (hasMomentum && !rushingThreat) {
+          const yawDiff = Math.abs(normalizeAngle(yaw - steerLastChosenYaw));
+          if (yawDiff < 0.78) score += 22 * (1 - yawDiff / 0.78);
+          else if (yawDiff > 1.85) score -= 28;
+          if (!straightClear && steerLastSide !== 0 && off !== 0) {
+            score += Math.sign(off) === steerLastSide ? 14 : -14;
+          }
+        }
+      }
+
       if (!best || score > best.score) {
-        best = { yaw, score, firstKind, steps };
-        if (i === 0 && steps === 3 && score === 72) break;
+        best = { yaw, score, firstKind, steps, off };
       }
     }
 
@@ -2406,6 +2526,12 @@ function createSurvivalController(bot, deps) {
         return true;
       }
       return false;
+    }
+
+    steerLastChosenYaw = best.yaw;
+    steerLastTurnAt = now;
+    if (best.off !== 0) {
+      steerLastSide = Math.sign(best.off);
     }
 
     if (overrideLook) {
@@ -3302,7 +3428,9 @@ function createSurvivalController(bot, deps) {
         'AVOID_HAZARD',
         `Tránh vùng nguy hiểm (${threats.hazardEntities[0].entity.name}) — bước ra ngoài bán kính an toàn.`
       );
-      steerTowardYaw3D(awayHazYaw, true, true, false);
+      steerTowardYaw3D(awayHazYaw, true, true, false, {
+        avoidPos: threats.hazardEntities[0].entity?.position || null,
+      });
       return true;
     }
 
@@ -3318,7 +3446,10 @@ function createSurvivalController(bot, deps) {
         'FLEE_EXTREME',
         `Phát hiện quái siêu nguy hiểm (${threats.extremeThreats[0].entity.name}) — không giao chiến, chạy thoát ngay!`
       );
-      steerTowardYaw3D(normalizeAngle(awayExtYaw + rangedZigZagDir * 0.4), true, true, false);
+      steerTowardYaw3D(awayExtYaw, true, true, false, {
+        avoidPos: threats.extremeThreats[0].entity?.position || null,
+        zigzagOffset: rangedZigZagDir * 0.4,
+      });
       return true;
     }
 
@@ -3358,7 +3489,9 @@ function createSurvivalController(bot, deps) {
               ? 'Có Creeper lẫn trong bầy quái — kéo giãn tách Creeper khỏi tầm nổ trước khi phản công!'
               : 'Creeper đang phồng/áp sát — chạy giãn cách an toàn ngắt ngòi nổ!'
         );
-        steerTowardYaw3D(awayYaw, true, true, false);
+        steerTowardYaw3D(awayYaw, true, true, false, {
+          avoidPos: closestCreeper.entity?.position || null,
+        });
         return true;
       }
     }
@@ -4470,6 +4603,10 @@ function createSurvivalController(bot, deps) {
     lastProjectileFlipAt = 0;
     lastStageLogged = '';
     steerProgressAt = 0;
+    steerLastChosenYaw = null;
+    steerLastSide = 0;
+    steerLastTurnAt = 0;
+    steerWallHoldUntil = 0;
     waterDiggingBusy = false;
     waterEscapeTrackAt = 0;
     unreachableTargets.clear();
@@ -4498,6 +4635,10 @@ function createSurvivalController(bot, deps) {
     postHitBackUntil = 0;
     waterDiggingBusy = false;
     waterEscapeTrackAt = 0;
+    steerLastChosenYaw = null;
+    steerLastSide = 0;
+    steerLastTurnAt = 0;
+    steerWallHoldUntil = 0;
     clearChasePath();
   }
 

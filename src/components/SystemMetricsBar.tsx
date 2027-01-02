@@ -54,7 +54,7 @@ export function SystemMetricsBar({ metrics, statusKind }: SystemMetricsBarProps)
       className="mb-3 grid grid-cols-2 gap-2 min-[901px]:mb-3.5 min-[901px]:gap-3"
     >
       {/* CPU */}
-      <div className="min-w-0 rounded-[16px] border border-[#263a30] bg-[#15201b] px-3 py-2.5 min-[901px]:px-4 min-[901px]:py-3">
+      <div className="tc-glass min-w-0 rounded-[16px] border border-[#263a30] px-3 py-2.5 min-[901px]:px-4 min-[901px]:py-3">
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-[#93ac9f]">
             <Cpu className="h-3.5 w-3.5 shrink-0 text-[#8fe388]" aria-hidden="true" />
@@ -77,7 +77,7 @@ export function SystemMetricsBar({ metrics, statusKind }: SystemMetricsBarProps)
       </div>
 
       {/* RAM */}
-      <div className="min-w-0 rounded-[16px] border border-[#263a30] bg-[#15201b] px-3 py-2.5 min-[901px]:px-4 min-[901px]:py-3">
+      <div className="tc-glass min-w-0 rounded-[16px] border border-[#263a30] px-3 py-2.5 min-[901px]:px-4 min-[901px]:py-3">
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-[#93ac9f]">
             <MemoryStick className="h-3.5 w-3.5 shrink-0 text-[#8fe388]" aria-hidden="true" />
