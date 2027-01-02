@@ -113,6 +113,7 @@ function compactLogLine(raw: string): string | null {
     .replace(/^\[PING\]\s*Chưa kết nối được tới máy chủ\s*\(([^)]*)\).*$/, '[PING] fail: $1')
     .replace(/^\[PING\]\s*Chờ\s*(\d+)\s*giây rồi kiểm tra lại\.?$/, '[PING] wait $1s')
     .replace(/^\[BOT\]\s*Đã vào game với tên "([^"]+)"\s*tại\s*\(([^)]+)\)\.?$/, '[IN] "$1" ($2)')
+    .replace(/^\[BOT\]\s*Đã vào game với tên "([^"]+)"\s*\(([^)]+)\)\.?$/, '[IN] "$1" $2')
     .replace(/^\[BOT\]\s*Nhân vật đã chết.*$/, '[BOT] chết')
     .replace(/^\[BOT\]\s*Đang gọi bot\.respawn\(\).*$/, '[BOT] respawn')
     .replace(/^\[SESSION\]\s*Bắt đầu tính giờ phiên chơi:\s*tối đa\s*(\d+)\s*phút.*$/, '[SES] $1m')

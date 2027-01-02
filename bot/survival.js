@@ -1117,12 +1117,22 @@ function createSurvivalController(bot, deps) {
 
   // Trạng thái PvP quản trị viên:
   // - pvpRetaliationEnabled: bật qua lệnh !pvp -> ai đánh bot đều bị quật lại (kể cả quản trị viên nếu đang Sinh tồn, trừ khi quản trị viên đang Sáng tạo!)
-  // - pvpHuntTargetName: mục tiêu bị chỉ định qua lệnh !danh <tên> / !pvp <tên>
+  // - pvpHuntTargetName / pvpHuntTargetList: mục tiêu bị chỉ định qua lệnh !danh <tên> / !pvp <tên> / !pvp team / !pvp ffa
   let pvpRetaliationEnabled = false;
   let pvpHuntTargetName = null;
+  let pvpHuntTargetList = [];
+  let pvpHuntMode = 'single'; // 'single' | 'team' | 'ffa'
   let pvpRetaliateTargetName = null;
   let pvpRetaliateUntil = 0;
   const lastPlayerSwingAt = new Map();
+
+  function normalizeTargetKey(name) {
+    return String(name || '').trim().replace(/^\.+/, '').toLowerCase();
+  }
+
+  function hasActivePvpHunt() {
+    return Boolean(pvpHuntTargetName || pvpHuntTargetList.length > 0);
+  }
 
   let lastFastWeaponEquipAt = 0;
 
@@ -1582,22 +1592,37 @@ function createSurvivalController(bot, deps) {
   function getActivePvpEnemyEntry(pos) {
     if (!pos || !bot.players) return null;
     const now = Date.now();
+    const selfKey = normalizeTargetKey(bot.username);
+    const candidateSet = new Set();
     const candidates = [];
-    if (pvpHuntTargetName) candidates.push(pvpHuntTargetName);
-    if (pvpRetaliationEnabled && pvpRetaliateTargetName && now < pvpRetaliateUntil) {
-      candidates.push(pvpRetaliateTargetName);
+    const pushCand = (n) => {
+      const k = normalizeTargetKey(n);
+      if (!k || (selfKey && k === selfKey) || candidateSet.has(k)) return;
+      candidateSet.add(k);
+      candidates.push(k);
+    };
+    if (pvpHuntTargetList.length > 0) {
+      for (let i = 0; i < pvpHuntTargetList.length; i++) pushCand(pvpHuntTargetList[i]);
+    } else if (pvpHuntTargetName) {
+      pushCand(pvpHuntTargetName);
     }
+    if (pvpRetaliationEnabled && pvpRetaliateTargetName && now < pvpRetaliateUntil) {
+      pushCand(pvpRetaliateTargetName);
+    }
+    let best = null;
     for (let i = 0; i < candidates.length; i++) {
-      const targetLower = String(candidates[i]).toLowerCase();
+      const targetKey = candidates[i];
       for (const [name, p] of Object.entries(bot.players)) {
-        if (name.toLowerCase() !== targetLower) continue;
+        if (normalizeTargetKey(name) !== targetKey) continue;
         if (!p || !p.entity || !p.entity.position) continue;
         if (isPlayerCreativeOrSpectator(bot, name)) continue;
         const dist = Math.hypot(p.entity.position.x - pos.x, p.entity.position.z - pos.z);
-        return { entity: p.entity, name, dist, isPlayer: true };
+        if (!best || dist < best.dist) {
+          best = { entity: p.entity, name, dist, isPlayer: true };
+        }
       }
     }
-    return null;
+    return best;
   }
 
   async function equipBestGearIfAvailable(options = {}) {
@@ -2870,7 +2895,7 @@ function createSurvivalController(bot, deps) {
 
   function isInActivePvp(now = Date.now()) {
     return Boolean(
-      pvpHuntTargetName ||
+      hasActivePvpHunt() ||
       (pvpRetaliationEnabled && pvpRetaliateTargetName && now < pvpRetaliateUntil)
     );
   }
@@ -3592,7 +3617,7 @@ function createSurvivalController(bot, deps) {
       !loadout.hasAnyOffense &&
       !loadout.hasTotem &&
       !loadout.hasArmor &&
-      (health <= 14 || enemyGearNow.armed || !pvpHuntTargetName)
+      (health <= 14 || enemyGearNow.armed || !hasActivePvpHunt())
     );
 
     const lowHpNoSustainRetreat = Boolean(
@@ -3721,15 +3746,19 @@ function createSurvivalController(bot, deps) {
       }
     }
 
-    // 2.5. Giải quyết mục tiêu PvP Người chơi (từ lệnh quản trị viên !danh <tên> HOẶC chế độ phản công !pvp)
+    // 2.5. Giải quyết mục tiêu PvP Người chơi (từ lệnh !danh/!pvp đơn, !pvp team/ffa đa mục tiêu, HOẶC phản công !pvp)
     function resolveActivePvpPlayerTarget() {
+      const selfKey = normalizeTargetKey(bot.username);
       const checkCandidate = (nameHint, isHunt) => {
         if (!nameHint || !bot.players) return null;
-        const lower = nameHint.toLowerCase();
+        const hintKey = normalizeTargetKey(nameHint);
+        if (!hintKey || (selfKey && hintKey === selfKey)) {
+          return null;
+        }
         let matchedName = null;
         let matchedPlayer = null;
         for (const [n, p] of Object.entries(bot.players)) {
-          if (n.toLowerCase() === lower) {
+          if (normalizeTargetKey(n) === hintKey) {
             matchedName = n;
             matchedPlayer = p;
             break;
@@ -3737,27 +3766,20 @@ function createSurvivalController(bot, deps) {
         }
         if (!matchedPlayer) {
           if (isHunt) {
-            const endedName = pvpHuntTargetName;
-            pvpHuntTargetName = null;
-            log('PVP', `Mục tiêu ${endedName} đã thoát server — kết thúc lệnh PvP.`);
-            if (typeof onPvpHuntEnded === 'function') onPvpHuntEnded(endedName, 'đã thoát khỏi máy chủ');
-          } else {
-            pvpRetaliateTargetName = null;
-            pvpRetaliateUntil = 0;
+            return { dropped: true, reason: 'đã thoát khỏi máy chủ', name: nameHint };
           }
+          pvpRetaliateTargetName = null;
+          pvpRetaliateUntil = 0;
           return null;
         }
         // Tuyệt đối KHÔNG đánh người chơi đang ở chế độ Sáng tạo / Khán giả (đặc biệt là quản trị viên!)
         if (isPlayerCreativeOrSpectator(bot, matchedName)) {
           if (isHunt) {
-            pvpHuntTargetName = null;
-            log('PVP', `${matchedName} đang ở chế độ Sáng tạo — hủy lệnh tấn công.`);
-            if (typeof onPvpHuntEnded === 'function') onPvpHuntEnded(matchedName, 'đang ở chế độ Sáng tạo');
-          } else {
-            pvpRetaliateTargetName = null;
-            pvpRetaliateUntil = 0;
-            log('PVP', `${matchedName} chuyển sang chế độ Sáng tạo — dừng đánh trả.`);
+            return { dropped: true, reason: 'đang ở chế độ Sáng tạo', name: matchedName };
           }
+          pvpRetaliateTargetName = null;
+          pvpRetaliateUntil = 0;
+          log('PVP', `${matchedName} chuyển sang chế độ Sáng tạo — dừng đánh trả.`);
           return null;
         }
         const ent = matchedPlayer.entity;
@@ -3781,13 +3803,48 @@ function createSurvivalController(bot, deps) {
         };
       };
 
-      if (pvpHuntTargetName) {
-        const hunt = checkCandidate(pvpHuntTargetName, true);
-        if (hunt) return hunt;
+      const huntList = pvpHuntTargetList.length > 0
+        ? pvpHuntTargetList
+        : (pvpHuntTargetName ? [pvpHuntTargetName] : []);
+
+      if (huntList.length > 0) {
+        let bestHunt = null;
+        const kept = [];
+        const droppedEntries = [];
+        for (let i = 0; i < huntList.length; i++) {
+          const hint = huntList[i];
+          const res = checkCandidate(hint, true);
+          if (res && res.dropped) {
+            droppedEntries.push(res);
+            continue;
+          }
+          kept.push(hint);
+          if (res && (!bestHunt || res.dist < bestHunt.dist)) {
+            bestHunt = res;
+          }
+        }
+        if (droppedEntries.length > 0) {
+          pvpHuntTargetList = kept;
+          pvpHuntTargetName = bestHunt ? bestHunt.name : (kept[0] || null);
+          if (kept.length === 0) {
+            const lastDrop = droppedEntries[droppedEntries.length - 1];
+            pvpHuntMode = 'single';
+            log('PVP', `Tất cả mục tiêu đã rời/chuyển Sáng tạo (cuối: ${lastDrop.name}) — kết thúc lệnh PvP.`);
+            if (typeof onPvpHuntEnded === 'function') onPvpHuntEnded(lastDrop.name, lastDrop.reason);
+          } else {
+            for (const d of droppedEntries) {
+              log('PVP', `Loại ${d.name} khỏi danh sách PvP (${d.reason}), còn ${kept.length} mục tiêu.`);
+            }
+          }
+        } else if (bestHunt) {
+          pvpHuntTargetName = bestHunt.name;
+        }
+        if (bestHunt) return bestHunt;
       }
+
       if (pvpRetaliationEnabled && pvpRetaliateTargetName && now < pvpRetaliateUntil) {
         const ret = checkCandidate(pvpRetaliateTargetName, false);
-        if (ret) return ret;
+        if (ret && !ret.dropped) return ret;
       } else if (pvpRetaliateTargetName && now >= pvpRetaliateUntil) {
         pvpRetaliateTargetName = null;
       }
@@ -4534,6 +4591,8 @@ function createSurvivalController(bot, deps) {
     pvpRetaliationEnabled = Boolean(enabled);
     if (!pvpRetaliationEnabled) {
       pvpHuntTargetName = null;
+      pvpHuntTargetList = [];
+      pvpHuntMode = 'single';
       pvpRetaliateTargetName = null;
       pvpRetaliateUntil = 0;
       lastPlayerSwingAt.clear();
@@ -4550,19 +4609,52 @@ function createSurvivalController(bot, deps) {
     return pvpRetaliationEnabled;
   }
 
-  function setPvpHuntTarget(playerName) {
-    pvpHuntTargetName = playerName ? String(playerName).trim() : null;
-    if (pvpHuntTargetName) {
+  function setPvpHuntTargets(names, mode = 'team') {
+    const selfKey = normalizeTargetKey(bot.username);
+    const seen = new Set();
+    const cleaned = [];
+    const arr = Array.isArray(names) ? names : [];
+    for (let i = 0; i < arr.length; i++) {
+      const n = String(arr[i] || '').trim();
+      const k = normalizeTargetKey(n);
+      if (!k || (selfKey && k === selfKey) || seen.has(k)) continue;
+      seen.add(k);
+      cleaned.push(n);
+      if (cleaned.length >= 16) break;
+    }
+    pvpHuntTargetList = cleaned;
+    pvpHuntMode = mode === 'ffa' ? 'ffa' : mode === 'team' ? 'team' : 'single';
+    pvpHuntTargetName = cleaned[0] || null;
+    if (cleaned.length > 0) {
       activeMobId = null;
       clearChasePath();
-      log('PVP', `Nhận lệnh quản trị viên: khóa mục tiêu PvP toàn lực vào "${pvpHuntTargetName}"!`);
+      log('PVP', `Khóa ${cleaned.length} mục tiêu PvP (${pvpHuntMode.toUpperCase()}): ${cleaned.join(', ')}`);
     }
-    return pvpHuntTargetName;
+    return [...pvpHuntTargetList];
+  }
+
+  function setPvpHuntTarget(playerName) {
+    const clean = playerName ? String(playerName).trim() : null;
+    if (!clean) {
+      pvpHuntTargetName = null;
+      pvpHuntTargetList = [];
+      pvpHuntMode = 'single';
+      return null;
+    }
+    const selfKey = normalizeTargetKey(bot.username);
+    if (selfKey && normalizeTargetKey(clean) === selfKey) {
+      log('PVP', `Từ chối tự khóa mục tiêu vào chính bot (${bot.username}).`);
+      return null;
+    }
+    const list = setPvpHuntTargets([clean], 'single');
+    return list[0] || null;
   }
 
   function clearPvpTargets(reason = '') {
-    const had = Boolean(pvpHuntTargetName || pvpRetaliateTargetName);
+    const had = Boolean(hasActivePvpHunt() || pvpRetaliateTargetName || activeMobId !== null);
     pvpHuntTargetName = null;
+    pvpHuntTargetList = [];
+    pvpHuntMode = 'single';
     pvpRetaliateTargetName = null;
     pvpRetaliateUntil = 0;
     activeMobId = null;
@@ -4580,6 +4672,8 @@ function createSurvivalController(bot, deps) {
     shieldDisabledUntil = 0;
     pvpSkills.reset();
     pvpHuntTargetName = null;
+    pvpHuntTargetList = [];
+    pvpHuntMode = 'single';
     pvpRetaliateTargetName = null;
     pvpRetaliateUntil = 0;
     lastPlayerSwingAt.clear();
@@ -4618,6 +4712,8 @@ function createSurvivalController(bot, deps) {
     shieldDisabledUntil = 0;
     pvpSkills.reset();
     pvpHuntTargetName = null;
+    pvpHuntTargetList = [];
+    pvpHuntMode = 'single';
     pvpRetaliateTargetName = null;
     pvpRetaliateUntil = 0;
     isEating = false;
@@ -4648,7 +4744,7 @@ function createSurvivalController(bot, deps) {
     if (
       isEating ||
       activeMobId !== null ||
-      Boolean(pvpHuntTargetName) ||
+      hasActivePvpHunt() ||
       (pvpRetaliationEnabled && Boolean(pvpRetaliateTargetName) && now < pvpRetaliateUntil) ||
       pvpSkills.isBusy() ||
       now < retreatUntil ||
@@ -4683,6 +4779,7 @@ function createSurvivalController(bot, deps) {
     getPvpConfig: () => pvpSkills.getPvpConfig(),
     forceEatNow,
     setPvpHuntTarget,
+    setPvpHuntTargets,
     clearPvpTargets,
     addAdminOwner,
     removeAdminOwner,
@@ -4692,6 +4789,8 @@ function createSurvivalController(bot, deps) {
     getPvpState: () => ({
       pvpMode: pvpRetaliationEnabled,
       huntTarget: pvpHuntTargetName,
+      huntTargets: [...pvpHuntTargetList],
+      huntMode: pvpHuntMode,
       retaliateTarget: pvpRetaliateTargetName,
       pvpStyle: pvpSkills.getPvpConfig().style,
     }),
@@ -4701,13 +4800,13 @@ function createSurvivalController(bot, deps) {
     isBusy: () =>
       isEating ||
       activeMobId !== null ||
-      Boolean(pvpHuntTargetName) ||
+      hasActivePvpHunt() ||
       pvpSkills.isBusy() ||
       Date.now() < retreatUntil,
     isCombatUrgent: () =>
       isEating ||
       activeMobId !== null ||
-      Boolean(pvpHuntTargetName) ||
+      hasActivePvpHunt() ||
       Boolean(pvpRetaliateTargetName) ||
       pvpSkills.isBusy() ||
       Date.now() < retreatUntil,

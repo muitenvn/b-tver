@@ -750,12 +750,16 @@ function checkBotSelectorMatch(
     return { ok: true };
   }
 
-  if (lockedName && normalizePlayerKey(lockedName) !== reqKey) {
-    return {
-      ok: false,
-      wrongBot: true,
-      error: `Luồng "${getInstanceId()}" (${getInstanceLabel()}) đang khóa riêng cho bot "${lockedName}", không nhận "${clean}".`,
-    };
+  if (lockedName) {
+    if (normalizePlayerKey(lockedName) !== reqKey) {
+      return {
+        ok: false,
+        wrongBot: true,
+        error: `Luồng "${getInstanceId()}" (${getInstanceLabel()}) đang khóa riêng cho bot "${lockedName}", không nhận "${clean}".`,
+      };
+    }
+    // Tên bot khớp với khóa luồng nhưng bot đang tắt -> để endpoint xử lý trả 409 "Bot chưa chạy" (wrong_bot: false)
+    return { ok: true };
   }
 
   if (options?.allowWhenStopped) {
@@ -763,6 +767,41 @@ function checkBotSelectorMatch(
   }
 
   return { ok: false, error: `Hiện không có bot "${clean}" đang chạy trên luồng "${getInstanceId()}".` };
+}
+
+function sendBotMismatch(
+  res: Response,
+  botCheck: { ok: false; error: string; wrongBot?: boolean },
+  extra?: Record<string, unknown>
+): void {
+  res.status(botCheck.wrongBot ? 409 : 404).json({
+    ok: false,
+    wrong_bot: Boolean(botCheck.wrongBot),
+    instance_id: getInstanceId(),
+    instance_label: getInstanceLabel(),
+    active_bot_name: getActiveBotName(),
+    locked_bot_name: getLockedBotName(),
+    status: runtimeStatus,
+    error: botCheck.error,
+    bots: getActiveBotsList(),
+    state: null,
+    ...(extra || {}),
+  });
+}
+
+let cachedRuntimeGuards: {
+  parseDirectedCommand: (raw: string) => { selector: string | null; command: string; hasPrefix: boolean };
+  matchesInstanceOrBot: (
+    selector: string,
+    ctx: { instanceId?: string; botName?: string | null; lockedBotName?: string | null; preferredBotName?: string | null }
+  ) => { ok: boolean; wrongBot: boolean; reason: string | null };
+} | null = null;
+
+function getRuntimeGuards() {
+  if (!cachedRuntimeGuards) {
+    cachedRuntimeGuards = requireFromEsm('./bot/runtimeGuards.js');
+  }
+  return cachedRuntimeGuards!;
 }
 
 function normalizeModState(raw: ModBotState | null): ModBotState | null {
@@ -1485,6 +1524,26 @@ async function createServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
+  app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in (err as object)) {
+      res.status(400).json({
+        ok: false,
+        status: runtimeStatus,
+        error: 'JSON không hợp lệ hoặc bị lỗi cú pháp.',
+      });
+      return;
+    }
+    const errObj = err as { type?: string; status?: number };
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({
+        ok: false,
+        status: runtimeStatus,
+        error: 'Kích thước dữ liệu gửi lên vượt giới hạn (tối đa 64KB).',
+      });
+      return;
+    }
+    next(err);
+  });
 
   function startBotSession(
     cfg: BotConfigPayload
@@ -2116,12 +2175,7 @@ async function createServer() {
     const requestedBot = extractRequestedBotName(null, req.query as Record<string, unknown>);
     const botCheck = checkBotSelectorMatch(requestedBot);
     if (requestedBot && !botCheck.ok) {
-      res.status(404).json({
-        ok: false,
-        status: runtimeStatus,
-        error: botCheck.error,
-        bots: getActiveBotsList(),
-      });
+      sendBotMismatch(res, botCheck);
       return;
     }
     const commands = getCommandRegistryCatalog();
@@ -2168,14 +2222,7 @@ async function createServer() {
     const requestedBot = extractRequestedBotName(null, req.query as Record<string, unknown>);
     const botCheck = checkBotSelectorMatch(requestedBot);
     if (!botCheck.ok) {
-      res.status(404).json({
-        ok: false,
-        status: runtimeStatus,
-        error: botCheck.error,
-        bots: getActiveBotsList(),
-        bots_detail: getActiveBotsDetail(),
-        state: null,
-      });
+      sendBotMismatch(res, botCheck, { bots_detail: getActiveBotsDetail() });
       return;
     }
     lastModPingAt = Date.now();
@@ -2211,9 +2258,19 @@ async function createServer() {
   // 4. Gửi lệnh 2 chiều từ Mod -> Bot và nhận kết quả thực thi thật (status/ok/message/error/state)
   app.post('/api/mod/command', requireModAuth, async (req: Request, res: Response) => {
     if (!checkModRateLimit(req, res, 90)) return;
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const cleanedCommand = sanitizeCommandInput(body.command);
-    if (!cleanedCommand) {
+    const bodyObjRaw = req.body;
+    if (!bodyObjRaw || typeof bodyObjRaw !== 'object' || Array.isArray(bodyObjRaw)) {
+      res.status(400).json({
+        ok: false,
+        status: runtimeStatus,
+        error: 'Body JSON phải là object hợp lệ.',
+        state: latestModState,
+      });
+      return;
+    }
+    const body = bodyObjRaw as Record<string, unknown>;
+    const rawCleanedCommand = sanitizeCommandInput(body.command);
+    if (!rawCleanedCommand) {
       res.status(400).json({
         ok: false,
         status: runtimeStatus,
@@ -2236,14 +2293,34 @@ async function createServer() {
 
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(body, req.query as Record<string, unknown>));
     if (!botCheck.ok) {
-      res.status(404).json({
-        ok: false,
-        status: runtimeStatus,
-        error: botCheck.error,
-        bots: getActiveBotsList(),
-        state: null,
-      });
+      sendBotMismatch(res, botCheck);
       return;
+    }
+
+    const guards = getRuntimeGuards();
+    const directed = guards.parseDirectedCommand(rawCleanedCommand);
+    let cleanedCommand = rawCleanedCommand;
+    if (directed.hasPrefix) {
+      if (!directed.command) {
+        res.status(400).json({
+          ok: false,
+          status: runtimeStatus,
+          error: `Thiếu lệnh sau "${directed.selector ? `@${directed.selector}` : '@'}".`,
+          state: latestModState,
+        });
+        return;
+      }
+      const targetMatch = guards.matchesInstanceOrBot(directed.selector || '', {
+        instanceId: getInstanceId(),
+        botName: getActiveBotName(),
+        lockedBotName: getLockedBotName(),
+        preferredBotName: getPreferredBotName(),
+      });
+      if (!targetMatch.ok) {
+        sendBotMismatch(res, { ok: false, wrongBot: true, error: targetMatch.reason || 'Sai luồng/bot đích.' });
+        return;
+      }
+      cleanedCommand = directed.command;
     }
 
     lastModPingAt = Date.now();
@@ -2260,7 +2337,7 @@ async function createServer() {
     if (!checkModRateLimit(req, res, 60)) return;
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(null, req.query as Record<string, unknown>));
     if (!botCheck.ok) {
-      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      sendBotMismatch(res, botCheck);
       return;
     }
     if (!activeChild) {
@@ -2288,7 +2365,7 @@ async function createServer() {
     if (!checkModRateLimit(req, res, 60)) return;
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(null, req.query as Record<string, unknown>));
     if (!botCheck.ok) {
-      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      sendBotMismatch(res, botCheck);
       return;
     }
     if (!activeChild) {
@@ -2313,7 +2390,7 @@ async function createServer() {
     if (!checkModRateLimit(req, res, 90)) return;
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(null, req.query as Record<string, unknown>));
     if (!botCheck.ok) {
-      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      sendBotMismatch(res, botCheck);
       return;
     }
     if (!activeChild) {
@@ -2393,7 +2470,7 @@ async function createServer() {
     }
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(body, req.query as Record<string, unknown>));
     if (!botCheck.ok) {
-      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      sendBotMismatch(res, botCheck);
       return;
     }
     if (!activeChild) {
@@ -2419,7 +2496,7 @@ async function createServer() {
     }
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(body, req.query as Record<string, unknown>));
     if (!botCheck.ok) {
-      res.status(404).json({ ok: false, status: runtimeStatus, error: botCheck.error, bots: getActiveBotsList() });
+      sendBotMismatch(res, botCheck);
       return;
     }
 
@@ -2524,14 +2601,43 @@ async function createServer() {
 
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(body, req.query as Record<string, unknown>));
     if (!botCheck.ok) {
-      res.status(404).json({
-        ok: false,
-        status: runtimeStatus,
-        error: botCheck.error,
-        bots: getActiveBotsList(),
-        state: null,
-      });
+      sendBotMismatch(res, botCheck);
       return;
+    }
+
+    const guards = getRuntimeGuards();
+    const preparedCommands: string[] = [];
+    for (const rawItem of body.commands) {
+      const cleanedRaw = sanitizeCommandInput(rawItem);
+      if (!cleanedRaw) {
+        preparedCommands.push('');
+        continue;
+      }
+      const directed = guards.parseDirectedCommand(cleanedRaw);
+      if (directed.hasPrefix) {
+        if (!directed.command) {
+          res.status(400).json({
+            ok: false,
+            status: runtimeStatus,
+            error: `Thiếu lệnh sau "${directed.selector ? `@${directed.selector}` : '@'}".`,
+            state: latestModState,
+          });
+          return;
+        }
+        const targetMatch = guards.matchesInstanceOrBot(directed.selector || '', {
+          instanceId: getInstanceId(),
+          botName: getActiveBotName(),
+          lockedBotName: getLockedBotName(),
+          preferredBotName: getPreferredBotName(),
+        });
+        if (!targetMatch.ok) {
+          sendBotMismatch(res, { ok: false, wrongBot: true, error: targetMatch.reason || 'Sai luồng/bot đích.' });
+          return;
+        }
+        preparedCommands.push(directed.command);
+      } else {
+        preparedCommands.push(cleanedRaw);
+      }
     }
 
     if (!activeChild || !activeChild.stdin || !activeChild.stdin.writable) {
@@ -2547,8 +2653,7 @@ async function createServer() {
 
     lastModPingAt = Date.now();
     const results: CommandDispatchResult[] = [];
-    for (const rawItem of body.commands) {
-      const cleaned = sanitizeCommandInput(rawItem);
+    for (const cleaned of preparedCommands) {
       if (!cleaned) {
         results.push({
           ok: false,
@@ -2764,14 +2869,8 @@ async function createServer() {
     if (!checkModRateLimit(req, res, 15)) return;
     const bodyObj = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(bodyObj, req.query as Record<string, unknown>));
-    if (!botCheck.ok && activeChild) {
-      res.status(404).json({
-        ok: false,
-        status: runtimeStatus,
-        error: botCheck.error,
-        bots: getActiveBotsList(),
-        state: latestModState,
-      });
+    if (!botCheck.ok && (activeChild || botCheck.wrongBot)) {
+      sendBotMismatch(res, botCheck);
       return;
     }
     if (!activeChild) {
@@ -2799,14 +2898,8 @@ async function createServer() {
     if (!checkModRateLimit(req, res, 10)) return;
     const bodyObj = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const botCheck = checkBotSelectorMatch(extractRequestedBotName(bodyObj, req.query as Record<string, unknown>));
-    if (!botCheck.ok && activeChild) {
-      res.status(404).json({
-        ok: false,
-        status: runtimeStatus,
-        error: botCheck.error,
-        bots: getActiveBotsList(),
-        state: latestModState,
-      });
+    if (!botCheck.ok && (activeChild || botCheck.wrongBot)) {
+      sendBotMismatch(res, botCheck);
       return;
     }
 

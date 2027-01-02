@@ -1207,22 +1207,24 @@ async function main() {
   }
 }
 
-process.on('SIGINT', () => {
-  shuttingDown = true;
-  if (activeClient) {
-    try { activeClient.end('SIGINT'); } catch { /* ignore */ }
-  }
-  setTimeout(() => process.exit(0), 500);
-});
-process.on('SIGTERM', () => {
-  shuttingDown = true;
-  if (activeClient) {
-    try { activeClient.end('SIGTERM'); } catch { /* ignore */ }
-  }
-  setTimeout(() => process.exit(0), 500);
-});
+if (require.main === module) {
+  process.on('SIGINT', () => {
+    shuttingDown = true;
+    if (activeClient) {
+      try { activeClient.end('SIGINT'); } catch { /* ignore */ }
+    }
+    setTimeout(() => process.exit(0), 500);
+  });
+  process.on('SIGTERM', () => {
+    shuttingDown = true;
+    if (activeClient) {
+      try { activeClient.end('SIGTERM'); } catch { /* ignore */ }
+    }
+    setTimeout(() => process.exit(0), 500);
+  });
 
-main().catch((err) => {
-  log('FATAL', err?.stack || String(err));
-  process.exit(1);
-});
+  main().catch((err) => {
+    log('FATAL', err?.stack || String(err));
+    process.exit(1);
+  });
+}

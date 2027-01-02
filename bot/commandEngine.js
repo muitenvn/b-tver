@@ -23,6 +23,11 @@
 
 const { digBlockReliably } = require('./digHelper');
 const {
+  parseDirectedCommand,
+  matchesInstanceOrBot,
+  parsePlayerTargetList,
+} = require('./runtimeGuards');
+const {
   normalizeAngle,
   getBlockSafe,
   isHazardBlock,
@@ -492,15 +497,36 @@ function parseIntStrict(token, min, max) {
  * Bộ phân tích cú pháp lệnh tường minh, dùng chung cho Web Console và Chat Minecraft.
  */
 function parseCommandText(rawInput, context = {}) {
-  const trimmed = String(rawInput || '').replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
-  if (!trimmed || trimmed.length > 256) {
+  const initialTrimmed = String(rawInput || '').replace(/[\r\n\0-\x1f\x7f]/g, ' ').trim();
+  if (!initialTrimmed || initialTrimmed.length > 256) {
     return { ok: false, error: 'Lệnh trống hoặc quá dài (tối đa 256 ký tự).' };
+  }
+
+  const directed = parseDirectedCommand(initialTrimmed);
+  const targetSelector = directed.selector;
+  const trimmed = directed.hasPrefix ? directed.command : initialTrimmed;
+  if (directed.hasPrefix && !trimmed) {
+    return { ok: false, error: `Thiếu lệnh sau "${targetSelector ? `@${targetSelector}` : '@'}".` };
+  }
+
+  if (targetSelector && context.botName) {
+    const selMatch = matchesInstanceOrBot(targetSelector, {
+      instanceId: context.instanceId || '',
+      botName: context.botName,
+    });
+    if (!selMatch.ok) {
+      return context.fromChat
+        ? { ok: false, ignore: true }
+        : { ok: false, wrongBot: true, targetSelector, error: selMatch.reason };
+    }
   }
 
   // Nếu từ chat Minecraft thì bắt buộc có dấu ! ở đầu để không bắt nhầm hội thoại bình thường
   if (context.fromChat && !trimmed.startsWith('!')) {
     return { ok: false, ignore: true };
   }
+
+  const withSelector = (res) => (targetSelector && res && res.ok ? { ...res, targetSelector } : res);
 
   // Cho phép gửi thẳng lệnh chat / slash command thông qua !chat <nội_dung> (giữ nguyên khoảng trắng & dấu "/" đầu)
   const rawChatMatch = trimmed.match(/^[!/]?(?:chat|noi|say)(?:\s+([\s\S]*))?$/i);
@@ -554,7 +580,7 @@ function parseCommandText(rawInput, context = {}) {
     verb === 'clear_task' ||
     verb === 'cleartask'
   ) {
-    return { ok: true, action: 'stop' };
+    return withSelector({ ok: true, action: 'stop' });
   }
 
   // 1b. Cho bot đi lại bình thường sau khi đứng yên (!tiep / !resume)
@@ -873,24 +899,58 @@ function parseCommandText(rawInput, context = {}) {
     return { ok: true, action: 'tpcancel' };
   }
 
-  // 4c. Lệnh PvP (CHỈ QUẢN TRỊ VIÊN): !pvp [on|off|bat|tat|<ten>], !danh <ten>, !attack <ten>
+  // 4c. Lệnh PvP (CHỈ QUẢN TRỊ VIÊN): !pvp [on|off|team <ds>|ffa <ds>|<ten>], !danh <ten>, !attack <ten>
   if (verb === 'pvp') {
     if (tokens.length === 1) {
-      return { ok: true, action: 'pvp_toggle' };
+      return withSelector({ ok: true, action: 'pvp_toggle' });
     }
     const arg1Norm = stripDiacriticsLower(tokens[1]);
     if (arg1Norm === 'on' || arg1Norm === 'bat' || arg1Norm === 'mo' || arg1Norm === 'enable' || arg1Norm === '1') {
-      return { ok: true, action: 'pvp_mode', enabled: true };
+      return withSelector({ ok: true, action: 'pvp_mode', enabled: true });
     }
     if (arg1Norm === 'off' || arg1Norm === 'tat' || arg1Norm === 'dung' || arg1Norm === 'disable' || arg1Norm === '0') {
-      return { ok: true, action: 'pvp_mode', enabled: false };
+      return withSelector({ ok: true, action: 'pvp_mode', enabled: false });
+    }
+    if (arg1Norm === 'team' || arg1Norm === 'nhom' || arg1Norm === 'doi') {
+      const rest = tokens.slice(2).join(' ');
+      const parsedList = parsePlayerTargetList(rest, 16);
+      if (parsedList.valid.length === 0) {
+        return {
+          ok: false,
+          error: 'Cú pháp: !pvp team <tên1,tên2,...> (ít nhất 1 mục tiêu hợp lệ 3–16 ký tự).',
+        };
+      }
+      return withSelector({
+        ok: true,
+        action: 'pvp_team',
+        mode: 'team',
+        targets: parsedList.valid,
+        invalidTargets: parsedList.invalid,
+      });
+    }
+    if (arg1Norm === 'ffa' || arg1Norm === 'loanchien') {
+      const rest = tokens.slice(2).join(' ');
+      const parsedList = parsePlayerTargetList(rest, 16);
+      if (parsedList.valid.length === 0) {
+        return {
+          ok: false,
+          error: 'Cú pháp: !pvp ffa <bot1,bot2,...> (ít nhất 1 tên hợp lệ 3–16 ký tự).',
+        };
+      }
+      return withSelector({
+        ok: true,
+        action: 'pvp_ffa',
+        mode: 'ffa',
+        targets: parsedList.valid,
+        invalidTargets: parsedList.invalid,
+      });
     }
     if (PLAYER_NAME_REGEX.test(tokens[1])) {
-      return { ok: true, action: 'pvp_attack', targetPlayer: tokens[1] };
+      return withSelector({ ok: true, action: 'pvp_attack', targetPlayer: tokens[1] });
     }
     return {
       ok: false,
-      error: 'Cú pháp PvP: !pvp (bật/tắt phản công), !pvp on, !pvp off hoặc !danh <tên_người_chơi>.',
+      error: 'Cú pháp PvP: !pvp [on|off|team <ds>|ffa <ds>|<tên>] hoặc !danh <tên_người_chơi>.',
     };
   }
 
@@ -2433,7 +2493,11 @@ function createCommandEngine(bot, deps) {
       lastChatCmdBySender.set(senderKey, now);
     }
 
-    const parsed = parseCommandText(rawText, { fromChat });
+    const parsed = parseCommandText(rawText, {
+      fromChat,
+      botName: bot.username || '',
+      instanceId: process.env.BOT_INSTANCE_ID || process.env.BOT_CHANNEL || '',
+    });
     if (!parsed.ok) {
       if (!parsed.ignore) {
         log('CMD', `Lệnh không hợp lệ (${meta.source || 'web'}): ${parsed.error}`);
@@ -2920,6 +2984,8 @@ function createCommandEngine(bot, deps) {
       parsed.action === 'pvp_toggle' ||
       parsed.action === 'pvp_mode' ||
       parsed.action === 'pvp_attack' ||
+      parsed.action === 'pvp_team' ||
+      parsed.action === 'pvp_ffa' ||
       parsed.action === 'pvp_style'
     ) {
       const auth = isAdminAuthorizedForPvp(fromChat, sender, meta.source);
@@ -2984,7 +3050,7 @@ function createCommandEngine(bot, deps) {
 
       if (parsed.action === 'pvp_attack') {
         const requestedTarget = parsed.targetPlayer;
-        if (bot.username && requestedTarget.toLowerCase() === String(bot.username).toLowerCase()) {
+        if (bot.username && isSamePlayerName(requestedTarget, bot.username)) {
           return { ok: false, error: 'Bot không thể tự tấn công chính mình.' };
         }
         const found = findOnlinePlayerEntry(requestedTarget);
@@ -3018,6 +3084,66 @@ function createCommandEngine(bot, deps) {
         return {
           ok: true,
           message: `Đã khóa mục tiêu PvP toàn lực vào ${found.name}! Gõ !stop để dừng.`,
+        };
+      }
+
+      if (parsed.action === 'pvp_team' || parsed.action === 'pvp_ffa') {
+        const mode = parsed.action === 'pvp_ffa' ? 'ffa' : 'team';
+        const rawTargets = Array.isArray(parsed.targets) ? parsed.targets : [];
+        const liveTargets = [];
+        const skippedSelf = [];
+        const skippedOffline = [];
+        const skippedCreative = [];
+        for (const t of rawTargets) {
+          if (bot.username && isSamePlayerName(t, bot.username)) {
+            skippedSelf.push(t);
+            continue;
+          }
+          const found = findOnlinePlayerEntry(t);
+          if (!found) {
+            skippedOffline.push(t);
+            continue;
+          }
+          if (isPlayerCreativeOrSpectator(bot, found.name)) {
+            skippedCreative.push(found.name);
+            continue;
+          }
+          if (!liveTargets.some((n) => isSamePlayerName(n, found.name))) {
+            liveTargets.push(found.name);
+          }
+        }
+        if (liveTargets.length === 0) {
+          const reasons = [];
+          if (skippedSelf.length) reasons.push(`bỏ qua chính bot (${skippedSelf.join(',')})`);
+          if (skippedOffline.length) reasons.push(`offline (${skippedOffline.join(',')})`);
+          if (skippedCreative.length) reasons.push(`Sáng tạo (${skippedCreative.join(',')})`);
+          return {
+            ok: false,
+            error: `Không có mục tiêu ${mode.toUpperCase()} hợp lệ đang online${reasons.length ? `: ${reasons.join('; ')}` : '.'}`,
+          };
+        }
+        clearCmdPath();
+        const appliedList = typeof surv.setPvpHuntTargets === 'function'
+          ? surv.setPvpHuntTargets(liveTargets, mode)
+          : (surv.setPvpHuntTarget(liveTargets[0]) ? [liveTargets[0]] : []);
+        activeTask = {
+          id: nextTaskId++,
+          type: 'pvp',
+          state: 'fighting',
+          summary: `Đang PvP ${mode.toUpperCase()} (${appliedList.length} mục tiêu: ${appliedList.join(', ')})`,
+          targetPlayer: appliedList[0] || null,
+          targetPlayers: appliedList,
+          pvpMode: mode,
+          requester: sender || primaryOwnerName || null,
+          goalPos: null,
+          startedAt: now,
+          lastProgressAt: now,
+          lastProgressPos: { x: pos.x, z: pos.z },
+        };
+        notifyChanged();
+        return {
+          ok: true,
+          message: `Đã bật PvP ${mode.toUpperCase()} với ${appliedList.length} mục tiêu: ${appliedList.join(', ')}. Gõ !dung để dừng ngay.`,
         };
       }
     }
@@ -4268,7 +4394,10 @@ function createCommandEngine(bot, deps) {
       const hadTask = Boolean(activeTask && activeTask.type !== 'hold');
       const surv = typeof getSurvivalController === 'function' ? getSurvivalController() : null;
       if (surv && typeof surv.clearPvpTargets === 'function') {
-        surv.clearPvpTargets('Đã hủy khóa mục tiêu PvP theo lệnh !stop');
+        surv.clearPvpTargets('Đã hủy khóa mục tiêu PvP theo lệnh !dung/!stop');
+      }
+      if (surv && typeof surv.clearActiveMobTarget === 'function') {
+        surv.clearActiveMobTarget();
       }
       suppressDroppedPickupUntil = 0;
       clearCmdPath(true);
@@ -4276,6 +4405,13 @@ function createCommandEngine(bot, deps) {
         bot.clearControlStates();
       } catch {
         // ignore
+      }
+      for (const key of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) {
+        try {
+          bot.setControlState(key, false);
+        } catch {
+          // ignore
+        }
       }
       activeTask = {
         id: nextTaskId++,
